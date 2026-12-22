@@ -1,8 +1,8 @@
 /*
  * Vulkan Compute Hybrid Offload — Bit-Exact 8-bit TPL Source Search (Preset 5)
  *
- * Offloads Preset-5 16x16 full-pel DC_PRED SAD + Inter SAD + 16x16 N4 DCT + quantize_fp
- * in 1 zero-copy BDA command buffer submission per frame.
+ * Zero-copy BDA + zero per-frame malloc: caller packs directly into mapped GPU staging
+ * buffer under per-stage sync.lock and reads results directly back.
  */
 #include "vk_hybrid_internal.h"
 #include "tpl_src_search_spv.h"
@@ -28,26 +28,6 @@ typedef struct TplPC {
     int32_t  dequant_dc;
     int32_t  dequant_ac;
 } TplPC;
-
-typedef struct TplGpuBlock {
-    uint32_t org_xy;
-    uint32_t num_cands;
-    uint32_t stats_idx;
-    uint32_t pad;
-    uint32_t cands[VK_TPL_MAX_CANDS * 2];
-} TplGpuBlock;
-
-typedef struct TplGpuResult {
-    int64_t  srcrf_dist;
-    uint32_t mv_xy;
-    int32_t  best_rf_idx;
-    uint32_t best_mode;
-    uint32_t pad;
-} TplGpuResult;
-
-static inline uint32_t pack_mv_i16(int16_t mx, int16_t my) {
-    return ((uint32_t)(uint16_t)mx) | (((uint32_t)(uint16_t)my) << 16u);
-}
 
 bool vk_hybrid_tpl_init(VkHybridContext* ctx) {
     VkHybridTplState* st = &ctx->tpl;
@@ -132,7 +112,8 @@ bool vk_hybrid_tpl_init(VkHybridContext* ctx) {
         return false;
     }
 
-    if (!vk_hybrid_ensure_buffer(ctx, &st->buf_ref_y_bda, (VkDeviceSize)(VK_TPL_MAX_REFS + 1) * sizeof(uint64_t))) {
+    if (!vk_hybrid_ensure_buffer(ctx, &st->buf_ref_y_bda, (VkDeviceSize)(VK_TPL_MAX_REFS + 1) * sizeof(uint64_t)) ||
+        !vk_hybrid_sync_init(ctx, &st->sync, 2)) {
         vk_hybrid_tpl_destroy(ctx);
         return false;
     }
@@ -145,6 +126,7 @@ bool vk_hybrid_tpl_init(VkHybridContext* ctx) {
 void vk_hybrid_tpl_destroy(VkHybridContext* ctx) {
     VkHybridTplState* st = &ctx->tpl;
     if (ctx->device != VK_NULL_HANDLE) {
+        vk_hybrid_sync_destroy(ctx, &st->sync);
         vk_hybrid_destroy_buffer(ctx, &st->buf_ref_y_bda);
         vk_hybrid_destroy_buffer(ctx, &st->buf_blocks);
         vk_hybrid_destroy_buffer(ctx, &st->buf_results);
@@ -153,7 +135,9 @@ void vk_hybrid_tpl_destroy(VkHybridContext* ctx) {
         if (st->desc_pool) vkDestroyDescriptorPool(ctx->device, st->desc_pool, NULL);
         if (st->dsl) vkDestroyDescriptorSetLayout(ctx->device, st->dsl, NULL);
     }
-    memset(st, 0, sizeof(*st));
+    st->ready             = false;
+    st->cap_blocks        = 0;
+    st->descriptors_dirty = true;
 }
 
 static void tpl_update_descriptors(VkHybridContext* ctx) {
@@ -177,7 +161,42 @@ static void tpl_update_descriptors(VkHybridContext* ctx) {
     st->descriptors_dirty = false;
 }
 
-bool vk_hybrid_tpl_src_search_frame(VkHybridContext* ctx, const VkHybridTplParams* p) {
+bool vk_hybrid_tpl_lock_buffers(VkHybridContext* ctx, uint32_t max_blocks,
+                                VkHybridTplGpuBlock** out_blocks, const VkHybridTplGpuResult** out_results) {
+    if (!ctx || max_blocks == 0) {
+        return false;
+    }
+    VkHybridTplState* st = &ctx->tpl;
+    pthread_mutex_lock(&st->sync.lock);
+    if (!st->ready && !vk_hybrid_tpl_init(ctx)) {
+        pthread_mutex_unlock(&st->sync.lock);
+        return false;
+    }
+    if (max_blocks > st->cap_blocks) {
+        uint32_t cap = max_blocks + 512u;
+        if (!vk_hybrid_ensure_buffer(ctx, &st->buf_blocks, (VkDeviceSize)cap * sizeof(VkHybridTplGpuBlock)) ||
+            !vk_hybrid_ensure_buffer(ctx, &st->buf_results, (VkDeviceSize)cap * sizeof(VkHybridTplGpuResult))) {
+            pthread_mutex_unlock(&st->sync.lock);
+            return false;
+        }
+        st->cap_blocks        = cap;
+        st->descriptors_dirty = true;
+    }
+    if (st->descriptors_dirty) {
+        tpl_update_descriptors(ctx);
+    }
+    *out_blocks  = (VkHybridTplGpuBlock*)st->buf_blocks.mapped;
+    *out_results = (const VkHybridTplGpuResult*)st->buf_results.mapped;
+    return true;
+}
+
+void vk_hybrid_tpl_unlock_buffers(VkHybridContext* ctx) {
+    if (ctx) {
+        pthread_mutex_unlock(&ctx->tpl.sync.lock);
+    }
+}
+
+bool vk_hybrid_tpl_dispatch_locked(VkHybridContext* ctx, const VkHybridTplParams* p, double pack_ms) {
     if (!ctx || !p || p->num_blocks == 0 || p->num_refs > VK_TPL_MAX_REFS) {
         return false;
     }
@@ -207,31 +226,9 @@ bool vk_hybrid_tpl_src_search_frame(VkHybridContext* ctx, const VkHybridTplParam
         }
     }
 
-    pthread_mutex_lock(&ctx->lock);
-
     VkHybridTplState* st = &ctx->tpl;
-    if (!st->ready && !vk_hybrid_tpl_init(ctx)) {
-        pthread_mutex_unlock(&ctx->lock);
-        return false;
-    }
-
-    if (p->num_blocks > st->cap_blocks) {
-        uint32_t cap = p->num_blocks + 512u;
-        if (!vk_hybrid_ensure_buffer(ctx, &st->buf_blocks, (VkDeviceSize)cap * sizeof(TplGpuBlock)) ||
-            !vk_hybrid_ensure_buffer(ctx, &st->buf_results, (VkDeviceSize)cap * sizeof(TplGpuResult))) {
-            pthread_mutex_unlock(&ctx->lock);
-            return false;
-        }
-        st->cap_blocks        = cap;
-        st->descriptors_dirty = true;
-    }
-    if (st->descriptors_dirty) {
-        tpl_update_descriptors(ctx);
-    }
-
     double t0 = ctx->enable_stats ? vk_hybrid_now_ms() : 0.0;
 
-    // 1. Resolve zero-copy BDAs using shared import LRU cache
     bool      pinned[VK_HOST_IMPORT_SLOTS] = {false};
     uint64_t* y_bdas                       = (uint64_t*)st->buf_ref_y_bda.mapped;
     const uint32_t src_slot                = VK_TPL_MAX_REFS;
@@ -239,7 +236,6 @@ bool vk_hybrid_tpl_src_search_frame(VkHybridContext* ctx, const VkHybridTplParam
     const uint8_t* src_orig = p->src.y - (ptrdiff_t)p->src.border * (ptrdiff_t)p->src.y_stride - p->src.border;
     if (!vk_hybrid_resolve_host_bda(ctx, p->src.y_alloc_raw, p->src.y_alloc_sz, src_orig,
                                     pinned, &y_bdas[src_slot], NULL)) {
-        pthread_mutex_unlock(&ctx->lock);
         return false;
     }
     for (uint32_t r = 0; r < VK_TPL_MAX_REFS; r++) {
@@ -250,40 +246,26 @@ bool vk_hybrid_tpl_src_search_frame(VkHybridContext* ctx, const VkHybridTplParam
         const uint8_t* r_orig = p->refs[r].y - (ptrdiff_t)ref_pad * (ptrdiff_t)ref_stride - ref_pad;
         if (!vk_hybrid_resolve_host_bda(ctx, p->refs[r].y_alloc_raw, p->refs[r].y_alloc_sz, r_orig,
                                         pinned, &y_bdas[r], NULL)) {
-            pthread_mutex_unlock(&ctx->lock);
             return false;
-        }
-    }
-
-    // 2. Pack compact block descriptors
-    TplGpuBlock* dst_b = (TplGpuBlock*)st->buf_blocks.mapped;
-    for (uint32_t i = 0; i < p->num_blocks; i++) {
-        const VkHybridTplBlock* sb = &p->blocks[i];
-        dst_b[i].org_xy    = ((uint32_t)sb->org_x) | (((uint32_t)sb->org_y) << 16u);
-        dst_b[i].num_cands = sb->num_cands;
-        dst_b[i].stats_idx = sb->stats_idx;
-        dst_b[i].pad       = 0;
-        for (uint32_t c = 0; c < sb->num_cands; c++) {
-            dst_b[i].cands[c * 2u + 0u] = ((uint32_t)sb->cands[c].ref_slot) | (((uint32_t)sb->cands[c].rf_idx) << 8u);
-            dst_b[i].cands[c * 2u + 1u] = pack_mv_i16(sb->cands[c].mv_x_fp, sb->cands[c].mv_y_fp);
         }
     }
 
     double t1 = ctx->enable_stats ? vk_hybrid_now_ms() : 0.0;
 
-    // 3. Submit 1 compute dispatch
-    vkResetCommandBuffer(ctx->cmd_buf, 0);
+    VkCommandBuffer cmd = st->sync.cmd_buf;
+    VkFence         fnc = st->sync.fence;
+    VkQueryPool     qp  = st->sync.query_pool;
+
+    vkResetCommandBuffer(cmd, 0);
     VkCommandBufferBeginInfo cbbi = {0};
     cbbi.sType                    = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     cbbi.flags                    = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    if (vkBeginCommandBuffer(ctx->cmd_buf, &cbbi) != VK_SUCCESS) {
-        pthread_mutex_unlock(&ctx->lock);
+    if (vkBeginCommandBuffer(cmd, &cbbi) != VK_SUCCESS) {
         return false;
     }
-
-    if (ctx->query_pool != VK_NULL_HANDLE) {
-        vkCmdResetQueryPool(ctx->cmd_buf, ctx->query_pool, 0, 2);
-        vkCmdWriteTimestamp(ctx->cmd_buf, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, ctx->query_pool, 0);
+    if (qp != VK_NULL_HANDLE) {
+        vkCmdResetQueryPool(cmd, qp, 0, 2);
+        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, qp, 0);
     }
 
     TplPC pc = {0};
@@ -305,62 +287,37 @@ bool vk_hybrid_tpl_src_search_frame(VkHybridContext* ctx, const VkHybridTplParam
     pc.dequant_dc         = p->dequant[0];
     pc.dequant_ac         = p->dequant[1];
 
-    vkCmdBindPipeline(ctx->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, st->pipe);
-    vkCmdBindDescriptorSets(ctx->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, st->pl, 0, 1, &st->ds, 0, NULL);
-    vkCmdPushConstants(ctx->cmd_buf, st->pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
-    vkCmdDispatch(ctx->cmd_buf, p->num_blocks, 1, 1);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, st->pipe);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, st->pl, 0, 1, &st->ds, 0, NULL);
+    vkCmdPushConstants(cmd, st->pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+    vkCmdDispatch(cmd, p->num_blocks, 1, 1);
 
-    if (ctx->query_pool != VK_NULL_HANDLE) {
-        vkCmdWriteTimestamp(ctx->cmd_buf, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, ctx->query_pool, 1);
+    if (qp != VK_NULL_HANDLE) {
+        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, qp, 1);
     }
-
-    if (vkEndCommandBuffer(ctx->cmd_buf) != VK_SUCCESS) {
-        pthread_mutex_unlock(&ctx->lock);
+    if (vkEndCommandBuffer(cmd) != VK_SUCCESS) {
         return false;
     }
 
-    vkResetFences(ctx->device, 1, &ctx->fence);
-    VkSubmitInfo si       = {0};
-    si.sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-    si.commandBufferCount = 1;
-    si.pCommandBuffers    = &ctx->cmd_buf;
-    if (vkQueueSubmit(ctx->queue, 1, &si, ctx->fence) != VK_SUCCESS) {
-        pthread_mutex_unlock(&ctx->lock);
-        return false;
-    }
-    if (vkWaitForFences(ctx->device, 1, &ctx->fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
-        pthread_mutex_unlock(&ctx->lock);
+    vkResetFences(ctx->device, 1, &fnc);
+    if (vk_hybrid_queue_submit(ctx, cmd, fnc) != VK_SUCCESS ||
+        vkWaitForFences(ctx->device, 1, &fnc, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
         return false;
     }
 
     double t2 = ctx->enable_stats ? vk_hybrid_now_ms() : 0.0;
-
-    if (ctx->enable_stats && ctx->query_pool != VK_NULL_HANDLE) {
-        uint64_t ts[2] = {0, 0};
-        if (vkGetQueryPoolResults(ctx->device, ctx->query_pool, 0, 2, sizeof(ts), ts, sizeof(uint64_t),
-                                  VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
-            ctx->stats.tpl_gpu_ms += (double)(ts[1] - ts[0]) * ctx->timestamp_period_ns * 1e-6;
-        }
-    }
-
-    const TplGpuResult* src_r = (const TplGpuResult*)st->buf_results.mapped;
-    for (uint32_t i = 0; i < p->num_blocks; i++) {
-        p->out_results[i].srcrf_dist  = src_r[i].srcrf_dist;
-        p->out_results[i].mv_x        = (int16_t)(src_r[i].mv_xy & 0xFFFFu);
-        p->out_results[i].mv_y        = (int16_t)(src_r[i].mv_xy >> 16u);
-        p->out_results[i].best_rf_idx = src_r[i].best_rf_idx;
-        p->out_results[i].best_mode   = (uint8_t)src_r[i].best_mode;
-    }
-
-    double t3 = ctx->enable_stats ? vk_hybrid_now_ms() : 0.0;
     if (ctx->enable_stats) {
+        if (qp != VK_NULL_HANDLE) {
+            uint64_t ts[2] = {0, 0};
+            if (vkGetQueryPoolResults(ctx->device, qp, 0, 2, sizeof(ts), ts, sizeof(uint64_t),
+                                      VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+                ctx->stats.tpl_gpu_ms += (double)(ts[1] - ts[0]) * ctx->timestamp_period_ns * 1e-6;
+            }
+        }
         ctx->stats.tpl_dispatches++;
-        ctx->stats.tpl_blocks      += (uint64_t)p->num_blocks;
-        ctx->stats.tpl_upload_ms   += (t1 - t0);
-        ctx->stats.tpl_wait_ms     += (t2 - t1);
-        ctx->stats.tpl_readback_ms += (t3 - t2);
+        ctx->stats.tpl_blocks    += (uint64_t)p->num_blocks;
+        ctx->stats.tpl_upload_ms += pack_ms + (t1 - t0);
+        ctx->stats.tpl_wait_ms   += (t2 - t1);
     }
-
-    pthread_mutex_unlock(&ctx->lock);
     return true;
 }

@@ -308,3 +308,46 @@ Inspection of `OriginalBin_LTO_PGO_off/libSvtAv1Enc.so.4.3.1` revealed **`585` `
   2. **Eliminate TPL per-frame `calloc`/`malloc` (`~913 KiB/f`) + switch `tpl_src_search.comp` SAD to HW `dp4a`** (and evaluate keeping `tpl_src_search` CPU-side on AVX-512 Preset 5 vs Preset 2 where TPL is 8.1%).
   3. **Fix combined-mode contention (`h_v0.4_all`):** remove global `ctx->lock` serialization with per-stage command buffers/fences + pipelined async submit/wait, and investigate A64 BDA overhead in `mctf_subpel.comp` (`7.82 ms/f` solo vs `10.71 ms/f` combined vs `6.76 ms/f` pre-BDA).
   4. **Consider #1/#9 (HME/ME + PA preprocessing)** as the next high-share target (>15% CPU share) on Tiger Lake-LP.
+
+---
+
+## 8. `h_v0.5` Implementation Status & Verified Benchmarks
+
+### Changes Completed in `h_v0.5`
+1. **True 1:1 Baseline Parity (`OriginalBin_LTO_PGO_off` rebuilt from `997cac9`):**
+   - Rebuilt via temporary `git worktree` with `CC=gcc CXX=g++ ./build.sh release --disable-lto --disable-pgo`.
+   - Verified **`lto_priv count: 0`** (matching `HybridBin`). Baseline shifted from `~3.60s` (LTO=ON) to **`~3.80s`** (`32.2–32.5 fps`, matching `HybridBin OFF` `3.83s`!).
+2. **Per-stage Vulkan Synchronization (`VkHybridSync`):**
+   - Replaced the single global `ctx->lock` + shared `cmd_buf`/`fence`/`query_pool` with per-stage `VkHybridSync` (`cdef`, `mctf`, `tpl`, `pa`).
+   - Kept minimal `queue_lock` only around `vkQueueSubmit` and `import_lock` around the shared 256-slot host-import LRU cache.
+   - `CDEF+MCTF` combined GPU times improved: `cdef_dir` `0.086 → 0.062 ms/f`, `cdef_mse` `5.130 → 4.316 ms/f`, `mctf_subpel` `10.713 → 7.326 ms/f`.
+3. **Zero-malloc TPL + Barrier Reduction (`--enable-tpl-hybrid`):**
+   - Added `vk_hybrid_tpl_lock_buffers` / `dispatch_locked` / `unlock_buffers` to pack directly into mapped GPU buffers (`~913 KiB/f` `calloc`/`malloc`/`free` eliminated, zero double-copy).
+   - Double-buffered `s_red[2][8]` in `tpl_src_search.comp`, cutting workgroup barriers in half inside the inter loop.
+   - **TPL upload:** `14.86 → 0.17 ms` (**`0.001 ms/f`**, `-98.9%`). **TPL GPU:** `320.71 → 187.47 ms` (**`1.562 ms/f`**, `-41.5%`). **TPL readback:** `4.57 → 0.00 ms`.
+4. **Bit-exact PA SEA Box-Sum Planes Offload (`--enable-pa-hybrid`):**
+   - Added `shaders/pa_sea_planes.comp` + `vk_hybrid_pa.c`, hooked in `pic_analysis_process.c` (`compute_sea_planes`, single-threaded scalar C on CPU even with AVX-512).
+   - GPU time: **`0.129 ms/f`** (`19.11 ms` across 148 frames).
+5. **Inspected HME L0 (`sixteenth_sad_loop`):**
+   - Already executes `svt_sad_loop_16xh_sea_avx512` using `sea_sub`/`sea_full` box sums on CPU. Left on CPU for `h_v0.5`; candidate for fused GPU `PA -> HME L0` (zero intermediate readback) in `h_v0.6`.
+
+### Preset 5 @ 1080p Benchmark Matrix vs True LTO=OFF Baseline (`ref_1080p_60.y4m`, 120f, CRF 32, `keyint=30`, `RUNS=3`, `WARMUP=1`, `SVT_AV1_STAGE_PROF=OFF`)
+
+| Config | `OriginalBin` (LTO=OFF) | `HybridBin` (LTO=OFF) | Delta | Enc FPS (`Base → Hyb`) | Bit-Exact |
+|---|---:|---:|---:|---:|---|
+| `h_v0.5_off` (`--enable-vk-hybrid 0`) | `3.9517s` | `3.8310s` | `+3.15%` | `31.107 → 32.061` | YES |
+| `h_v0.5_cdef` | `3.8008s` | `3.8620s` | `-1.58%` | `32.357 → 32.041` | YES |
+| `h_v0.5_mctf` | `3.8097s` | `4.0564s` | `-6.08%` | `32.323 → 30.734` | YES |
+| `h_v0.5_tpl` | `3.8189s` | `3.9511s` | `-3.35%` | `32.241 → 31.465` | YES |
+| **`h_v0.5_pa`** | `4.0188s` | **`3.8414s`** | **`+4.62%`** | `30.607 → 32.226` | YES |
+| **`h_v0.5_cm` (`CDEF+MCTF`)** | `3.7932s` | **`3.8088s`** | `-0.41%` | **`32.483 → 32.839`** | YES |
+| `h_v0.5_all4` (`CDEF+MCTF+TPL+PA`) | `3.8067s` | `4.0435s` | `-5.86%` | `32.463 → 30.575` | YES |
+
+- **Cool stats burst (`h_v0.5_cm`, 120f CRF 32, `--vk-hybrid-stats 1`):** `3,283 ms` (**`36.556 fps`**) — CDEF `dir=0.062 ms/f, mse=4.316 ms/f`, MCTF `upload=0.225 ms/f, subpel=7.326 ms/f, filt=5.867 ms/f`.
+- **Preset 2 sanity check (60f, CRF 32, all 4 flags):** **100% bit-exact** (`b5f6100af9f41fe099a5774a61a297abe7f28958f0bf9fa0af80d42ff32bc3b1`), `Base 11,131 ms (5.390 fps)` vs `Hyb 11,498 ms (5.218 fps)` (MCTF/TPL automatically fell back cleanly to CPU on `enable_8x8_pred=1` / `tpl_level=1`).
+- **Key Bottleneck Takeaway for `h_v0.6`:**
+  - All-4 synchronous waiting on the single Iris Xe RCS queue causes severe cross-stage queueing (`TPL wait=4.79 ms/f` vs `gpu=1.56 ms/f`, `PA wait=1.54 ms/f` vs `gpu=0.13 ms/f`).
+  - **Recommended next moves (`h_v0.6`):**
+    1. Keep **`CDEF+MCTF`** as the primary Preset 5 async pair and make **MCTF async (1-frame in flight)** to hide its `13 ms/f` GPU time behind CPU encode.
+    2. **Fuse `PA` (`sea_planes`) → `HME L0` (`--enable-me-hybrid`)** in one command buffer to avoid `PA` readback + queue wait and offload true HME search work.
+    3. **Add Preset 2–4 support** for TPL (`tpl_level==1`, where TPL is 8.1% CPU share) and MCTF (`enable_8x8_pred=1`).

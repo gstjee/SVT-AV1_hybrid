@@ -43,7 +43,23 @@ typedef struct VkHybridStats {
     double   tpl_gpu_ms;
     double   tpl_wait_ms;
     double   tpl_readback_ms;
+
+    uint64_t pa_dispatches;
+    double   pa_upload_ms;
+    double   pa_gpu_ms;
+    double   pa_wait_ms;
+    double   pa_readback_ms;
 } VkHybridStats;
+
+typedef struct VkHybridSync {
+    bool            ready;
+    pthread_mutex_t lock;
+    VkCommandPool   cmd_pool;
+    VkCommandBuffer cmd_buf;
+    VkFence         fence;
+    VkQueryPool     query_pool;
+    uint32_t        query_count;
+} VkHybridSync;
 
 #define VK_MCTF_CACHE_SLOTS 32
 #define VK_HOST_IMPORT_SLOTS 256
@@ -60,6 +76,7 @@ typedef struct VkHybridImportedBuf {
 
 typedef struct VkHybridMctfState {
     bool                  ready;
+    VkHybridSync          sync;
     VkDescriptorPool      desc_pool;
     VkDescriptorSetLayout dsl_subpel;
     VkPipelineLayout      pl_subpel;
@@ -94,6 +111,7 @@ typedef struct VkHybridMctfState {
 
 typedef struct VkHybridTplState {
     bool                  ready;
+    VkHybridSync          sync;
     VkDescriptorPool      desc_pool;
     VkDescriptorSetLayout dsl;
     VkPipelineLayout      pl;
@@ -107,8 +125,25 @@ typedef struct VkHybridTplState {
     bool           descriptors_dirty;
 } VkHybridTplState;
 
+typedef struct VkHybridPaState {
+    bool                  ready;
+    VkHybridSync          sync;
+    VkDescriptorPool      desc_pool;
+    VkDescriptorSetLayout dsl;
+    VkPipelineLayout      pl;
+    VkPipeline            pipe_hsum;
+    VkPipeline            pipe_vsum;
+    VkDescriptorSet       ds;
+
+    VkHybridBuffer buf_hsum;
+    VkHybridBuffer buf_sea;
+    size_t         cap_bytes;
+    bool           descriptors_dirty;
+} VkHybridPaState;
+
 typedef struct VkHybridCdefState {
     bool                  ready;
+    VkHybridSync          sync;
     VkDescriptorSetLayout dsl_dir;
     VkPipelineLayout      pl_dir;
     VkPipeline            pipe_dir;
@@ -138,16 +173,13 @@ typedef struct VkHybridCdefState {
 } VkHybridCdefState;
 
 struct VkHybridContext {
-    pthread_mutex_t  lock;
+    pthread_mutex_t  queue_lock;
+    pthread_mutex_t  import_lock;
     VkInstance       instance;
     VkPhysicalDevice phys_dev;
     VkDevice         device;
     uint32_t         queue_family;
     VkQueue          queue;
-    VkCommandPool    cmd_pool;
-    VkCommandBuffer  cmd_buf;
-    VkFence          fence;
-    VkQueryPool      query_pool;
     double           timestamp_period_ns;
     bool             has_timestamps;
     bool             enable_stats;
@@ -161,15 +193,19 @@ struct VkHybridContext {
     char             device_name[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE];
 
     VkPhysicalDeviceMemoryProperties mem_props;
-    // Shared zero-copy imported host buffer LRU cache (reused across MCTF + TPL)
+    // Shared zero-copy imported host buffer LRU cache (reused across MCTF + TPL + PA)
     VkHybridImportedBuf              imports[VK_HOST_IMPORT_SLOTS];
     uint64_t                         import_lru_clock;
     VkHybridCdefState                cdef;
     VkHybridMctfState                mctf;
     VkHybridTplState                 tpl;
+    VkHybridPaState                  pa;
     VkHybridStats                    stats;
 };
 
+bool           vk_hybrid_sync_init(VkHybridContext* ctx, VkHybridSync* s, uint32_t query_count);
+void           vk_hybrid_sync_destroy(VkHybridContext* ctx, VkHybridSync* s);
+VkResult       vk_hybrid_queue_submit(VkHybridContext* ctx, VkCommandBuffer cmd, VkFence fence);
 bool           vk_hybrid_ensure_buffer(VkHybridContext* ctx, VkHybridBuffer* b, VkDeviceSize needed);
 void           vk_hybrid_destroy_buffer(VkHybridContext* ctx, VkHybridBuffer* b);
 bool           vk_hybrid_import_host_buffer(VkHybridContext* ctx, const void* host_ptr, size_t size,
@@ -188,5 +224,8 @@ void vk_hybrid_mctf_destroy(VkHybridContext* ctx);
 
 bool vk_hybrid_tpl_init(VkHybridContext* ctx);
 void vk_hybrid_tpl_destroy(VkHybridContext* ctx);
+
+bool vk_hybrid_pa_init(VkHybridContext* ctx);
+void vk_hybrid_pa_destroy(VkHybridContext* ctx);
 
 #endif // VK_HYBRID_INTERNAL_H

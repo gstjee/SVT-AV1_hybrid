@@ -29,6 +29,9 @@
 #include "reference_object.h"
 #include "utility.h"
 #include "vk_stage_prof.h"
+#if SVT_AV1_HAVE_VULKAN
+#include "vk_hybrid.h"
+#endif
 #include "me_context.h"
 #include "pic_operators.h"
 #include "resize.h"
@@ -1607,7 +1610,45 @@ void svt_aom_downsample_filtering_input_picture(PictureParentControlSet* pcs, Eb
                                      sixteenth_picture_ptr->border);
 #if EN_AVX512_SUPPORT
             if (svt_aom_use_avx512) {
+#if SVT_AV1_HAVE_VULKAN
+                bool sea_done = false;
+                if (pcs->scs && pcs->scs->static_config.enable_vk_hybrid &&
+                    pcs->scs->static_config.enable_pa_hybrid && pcs->scs->enc_ctx &&
+                    pcs->scs->enc_ctx->vk_hybrid_ctx) {
+                    const int stride = sixteenth_picture_ptr->y_stride;
+                    const int b      = sixteenth_picture_ptr->border;
+                    const int h      = sixteenth_picture_ptr->height + 2 * b;
+                    const size_t size = (size_t)2 * (size_t)stride * (size_t)h;
+                    if (sixteenth_picture_ptr->sea_alloc_size < size) {
+                        EB_FREE_ARRAY(sixteenth_picture_ptr->sea_alloc);
+                        sixteenth_picture_ptr->sea_alloc_size = 0;
+                        EB_CALLOC_ARRAY_NO_CHECK(sixteenth_picture_ptr->sea_alloc, size);
+                        if (sixteenth_picture_ptr->sea_alloc) {
+                            sixteenth_picture_ptr->sea_alloc_size = size;
+                        }
+                    }
+                    if (sixteenth_picture_ptr->sea_alloc) {
+                        VkHybridPaSeaParams sp = {0};
+                        sp.y        = sixteenth_picture_ptr->y_buffer;
+                        sp.y_stride = stride;
+                        sp.width    = sixteenth_picture_ptr->width;
+                        sp.height   = sixteenth_picture_ptr->height;
+                        sp.border   = b;
+                        sp.dst_sub  = sixteenth_picture_ptr->sea_alloc;
+                        sp.dst_full = sixteenth_picture_ptr->sea_alloc + (size_t)stride * (size_t)h;
+                        if (vk_hybrid_pa_compute_sea((VkHybridContext*)pcs->scs->enc_ctx->vk_hybrid_ctx, &sp)) {
+                            sixteenth_picture_ptr->sea_sub  = sp.dst_sub + (size_t)b * (size_t)stride + b;
+                            sixteenth_picture_ptr->sea_full = sp.dst_full + (size_t)b * (size_t)stride + b;
+                            sea_done = true;
+                        }
+                    }
+                }
+                if (!sea_done) {
+                    compute_sea_planes(sixteenth_picture_ptr);
+                }
+#else
                 compute_sea_planes(sixteenth_picture_ptr);
+#endif
             }
 #endif
         }

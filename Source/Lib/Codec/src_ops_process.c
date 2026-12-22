@@ -1422,13 +1422,15 @@ static bool vk_tpl_try_src_search_gpu(EncodeContext* enc_ctx, SequenceControlSet
         return false;
     }
 
-    VkHybridTplBlock*  blocks = (VkHybridTplBlock*)calloc(max_blocks, sizeof(VkHybridTplBlock));
-    VkHybridTplResult* results = (VkHybridTplResult*)malloc(max_blocks * sizeof(VkHybridTplResult));
-    if (!blocks || !results) {
-        free(blocks);
-        free(results);
+    VkHybridContext* vk = (VkHybridContext*)enc_ctx->vk_hybrid_ctx;
+    VkHybridTplGpuBlock*        blocks  = NULL;
+    const VkHybridTplGpuResult* results = NULL;
+    if (!vk_hybrid_tpl_lock_buffers(vk, max_blocks, &blocks, &results)) {
         return false;
     }
+
+    double tp0 = scs->static_config.vk_hybrid_stats ? 0.0 : 0.0;
+    (void)tp0;
 
     VkHybridTplParams tp;
     memset(&tp, 0, sizeof(tp));
@@ -1478,11 +1480,11 @@ static bool vk_tpl_try_src_search_gpu(EncodeContext* enc_ctx, SequenceControlSet
             if (mb_origin_x + 8u > input_pic->width || mb_origin_y + 8u > input_pic->height) {
                 continue;
             }
-            VkHybridTplBlock* b = &blocks[num_blocks];
-            b->org_x     = (uint16_t)mb_origin_x;
-            b->org_y     = (uint16_t)mb_origin_y;
+            VkHybridTplGpuBlock* b = &blocks[num_blocks];
+            b->org_xy    = (mb_origin_x & 0xFFFFu) | ((mb_origin_y & 0xFFFFu) << 16u);
             b->stats_idx = (uint32_t)((mb_origin_y >> 4) * (uint32_t)aligned16_width + (mb_origin_x >> 4));
             b->num_cands = 0;
+            b->pad       = 0;
 
             if (!is_i_slice) {
                 uint32_t me_mb_offset = tpl_blk_idx_tab[1][blk_index];
@@ -1500,8 +1502,7 @@ static bool vk_tpl_try_src_search_gpu(EncodeContext* enc_ctx, SequenceControlSet
                     const uint32_t list_index    = me_cand->direction;
                     const uint32_t ref_pic_index = (list_index == 0) ? me_cand->ref_idx_l0 : me_cand->ref_idx_l1;
                     if (ref_pic_index >= 4u) {
-                        free(blocks);
-                        free(results);
+                        vk_hybrid_tpl_unlock_buffers(vk);
                         return false;
                     }
                     const int32_t ref_grp_idx = pcs->tpl_data.ref_tpl_group_idx[list_index][ref_pic_index];
@@ -1515,8 +1516,7 @@ static bool vk_tpl_try_src_search_gpu(EncodeContext* enc_ctx, SequenceControlSet
                         const EbObjectWrapper* rw = pcs->ref_pa_pic_ptr_array[list_index][ref_pic_index];
                         const EbPaReferenceObject* ro = rw ? (const EbPaReferenceObject*)rw->object_ptr : NULL;
                         if (!rpic || !ro || ro->input_padded_pic != rpic || !ro->y_alloc_raw) {
-                            free(blocks);
-                            free(results);
+                            vk_hybrid_tpl_unlock_buffers(vk);
                             return false;
                         }
                         tp.refs[slot].y_alloc_raw = ro->y_alloc_raw;
@@ -1531,47 +1531,41 @@ static bool vk_tpl_try_src_search_gpu(EncodeContext* enc_ctx, SequenceControlSet
                         tp.num_refs++;
                     }
                     if (b->num_cands >= VK_TPL_MAX_CANDS) {
-                        free(blocks);
-                        free(results);
+                        vk_hybrid_tpl_unlock_buffers(vk);
                         return false;
                     }
                     const uint32_t me_offset = me_mb_offset * pcs->pa_me_data->max_refs +
                         (list_index ? pcs->pa_me_data->max_l0 : 0) + ref_pic_index;
-                    VkHybridTplCand* tc = &b->cands[b->num_cands++];
-                    tc->ref_slot = (uint8_t)slot;
-                    tc->rf_idx   = (uint8_t)(svt_get_ref_frame_type(list_index, ref_pic_index) - 1);
-                    tc->mv_x_fp  = me_results->me_mv_array[me_offset].x;
-                    tc->mv_y_fp  = me_results->me_mv_array[me_offset].y;
-                    tc->pad      = 0;
+                    const uint32_t rf_idx = (uint32_t)(svt_get_ref_frame_type(list_index, ref_pic_index) - 1);
+                    const uint32_t nc     = b->num_cands++;
+                    b->cands[nc * 2u + 0u] = slot | (rf_idx << 8u);
+                    b->cands[nc * 2u + 1u] = ((uint32_t)(uint16_t)me_results->me_mv_array[me_offset].x) |
+                        (((uint32_t)(uint16_t)me_results->me_mv_array[me_offset].y) << 16u);
                 }
             }
             num_blocks++;
         }
     }
 
-    tp.blocks      = blocks;
-    tp.num_blocks  = num_blocks;
-    tp.out_results = results;
-
-    bool ok = vk_hybrid_tpl_src_search_frame((VkHybridContext*)enc_ctx->vk_hybrid_ctx, &tp);
+    tp.num_blocks = num_blocks;
+    bool ok = vk_hybrid_tpl_dispatch_locked(vk, &tp, 0.0);
     if (ok) {
         TplSrcStats* stats_buf = pcs->pa_me_data->tpl_src_stats_buffer;
         for (uint32_t i = 0; i < num_blocks; ++i) {
-            const VkHybridTplResult* r = &results[i];
+            const VkHybridTplGpuResult* r = &results[i];
             TplSrcStats* st = &stats_buf[blocks[i].stats_idx];
             st->srcrf_rate      = 0;
-            st->srcrf_dist      = (r->best_mode == 1) ? r->srcrf_dist : 0;
-            st->mv.x            = (r->best_rf_idx >= 0) ? r->mv_x : 0;
-            st->mv.y            = (r->best_rf_idx >= 0) ? r->mv_y : 0;
+            st->srcrf_dist      = (r->best_mode == 1u) ? r->srcrf_dist : 0;
+            st->mv.x            = (r->best_rf_idx >= 0) ? (int16_t)(r->mv_xy & 0xFFFFu) : 0;
+            st->mv.y            = (r->best_rf_idx >= 0) ? (int16_t)(r->mv_xy >> 16u) : 0;
             st->best_rf_idx     = r->best_rf_idx;
-            st->ref_frame_poc   = (r->best_rf_idx >= 0) ? ref_pocs[(r->best_rf_idx < 4) ? r->best_rf_idx : (r->best_rf_idx)] : 0;
-            st->best_mode       = (r->best_mode == 1) ? NEWMV : DC_PRED;
+            st->ref_frame_poc   = (r->best_rf_idx >= 0) ? ref_pocs[r->best_rf_idx] : 0;
+            st->best_mode       = (r->best_mode == 1u) ? NEWMV : DC_PRED;
             st->best_intra_mode = DC_PRED;
         }
         pcs->tpl_src_data_ready = 1;
     }
-    free(blocks);
-    free(results);
+    vk_hybrid_tpl_unlock_buffers(vk);
     return ok;
 }
 #endif // SVT_AV1_HAVE_VULKAN

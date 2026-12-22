@@ -166,25 +166,58 @@ typedef struct VkHybridTplResult {
     uint8_t pad[7];
 } VkHybridTplResult;
 
+typedef struct VkHybridTplGpuBlock {
+    uint32_t org_xy;
+    uint32_t num_cands;
+    uint32_t stats_idx;
+    uint32_t pad;
+    uint32_t cands[VK_TPL_MAX_CANDS * 2];
+} VkHybridTplGpuBlock;
+
+typedef struct VkHybridTplGpuResult {
+    int64_t  srcrf_dist;
+    uint32_t mv_xy;
+    int32_t  best_rf_idx;
+    uint32_t best_mode;
+    uint32_t pad;
+} VkHybridTplGpuResult;
+
 typedef struct VkHybridTplParams {
-    VkHybridTplRef          src;
-    VkHybridTplRef          refs[VK_TPL_MAX_REFS];
-    uint32_t                num_refs;
-    int32_t                 width;
-    int32_t                 height;
-    int32_t                 max_width;
-    int32_t                 max_height;
-    uint32_t                disable_intra_pred;
-    int16_t                 round_fp[2];
-    int16_t                 quant_fp[2];
-    int16_t                 dequant[2];
-    const VkHybridTplBlock* blocks;
-    uint32_t                num_blocks;
-    VkHybridTplResult*      out_results; // [num_blocks]
+    VkHybridTplRef src;
+    VkHybridTplRef refs[VK_TPL_MAX_REFS];
+    uint32_t       num_refs;
+    int32_t        width;
+    int32_t        height;
+    int32_t        max_width;
+    int32_t        max_height;
+    uint32_t       disable_intra_pred;
+    int16_t        round_fp[2];
+    int16_t        quant_fp[2];
+    int16_t        dequant[2];
+    uint32_t       num_blocks;
 } VkHybridTplParams;
 
-// Execute bit-exact 8-bit TPL Preset-5 source-search for an entire frame in 1 dispatch.
-bool vk_hybrid_tpl_src_search_frame(VkHybridContext* ctx, const VkHybridTplParams* p);
+// Zero-copy, zero-malloc API: lock mapped GPU buffers, pack blocks directly, dispatch, read results, unlock.
+bool vk_hybrid_tpl_lock_buffers(VkHybridContext* ctx, uint32_t max_blocks,
+                                VkHybridTplGpuBlock** out_blocks, const VkHybridTplGpuResult** out_results);
+bool vk_hybrid_tpl_dispatch_locked(VkHybridContext* ctx, const VkHybridTplParams* p, double pack_ms);
+void vk_hybrid_tpl_unlock_buffers(VkHybridContext* ctx);
+
+// ---------------- PA Preprocessing Offload (#9: SEA box-sum planes) ----------------
+
+typedef struct VkHybridPaSeaParams {
+    const uint8_t* y_alloc_raw;
+    size_t         y_alloc_sz;
+    const uint8_t* y;        // unpadded origin (y_buffer)
+    int32_t        y_stride;
+    int32_t        width;    // visible width
+    int32_t        height;   // visible height
+    int32_t        border;
+    uint16_t*      dst_sub;  // [stride * (height + 2*border)]
+    uint16_t*      dst_full; // [stride * (height + 2*border)]
+} VkHybridPaSeaParams;
+
+bool vk_hybrid_pa_compute_sea(VkHybridContext* ctx, const VkHybridPaSeaParams* p);
 
 #ifdef __cplusplus
 }

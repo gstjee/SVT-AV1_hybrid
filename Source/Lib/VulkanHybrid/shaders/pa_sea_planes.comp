@@ -1,0 +1,89 @@
+#version 450
+
+/*
+ * Picture Analysis (#9) — Bit-Exact SEA 8x8 Box-Sum Planes (hsum -> sea_sub, sea_full)
+ * Matches compute_sea_planes() in Source/Lib/Codec/pic_analysis_process.c verbatim.
+ *
+ * Pass 0 (horizontal 8-tap sum): reads 8-bit padded source, writes uint32-packed pair of uint16 hsum.
+ * Pass 1 (vertical 8-tap even/full sum): writes uint32-packed pairs of uint16 sea_sub & sea_full.
+ */
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(push_constant) uniform PC {
+    int width_pad;  // w = width + 2*border
+    int height_pad; // h = height + 2*border
+    int stride;     // y_stride
+    int pass;       // 0 = hsum, 1 = vsum -> sea_sub & sea_full
+} pc;
+
+layout(std430, binding = 0) readonly  buffer Src  { uint src_u32[]; };
+layout(std430, binding = 1) buffer           Hsum { uint hsum_u32[]; }; // uint16[stride * h]
+layout(std430, binding = 2) writeonly buffer Sea  { uint sea_u32[]; };  // sub then full, each uint16[stride * h]
+
+uint load_u8(uint off) {
+    return (src_u32[off >> 2u] >> ((off & 3u) * 8u)) & 0xFFu;
+}
+
+uint load_hsum_u16(uint idx) {
+    return (hsum_u32[idx >> 1u] >> ((idx & 1u) * 16u)) & 0xFFFFu;
+}
+
+void main() {
+    int x2 = int(gl_GlobalInvocationID.x) * 2;
+    int y  = int(gl_GlobalInvocationID.y);
+    if (y >= pc.height_pad) return;
+
+    int max_x = pc.width_pad - 8;
+    uint st = uint(pc.stride);
+    uint plane_u32 = (st * uint(pc.height_pad)) >> 1u;
+
+    if (pc.pass == 0) {
+        if (x2 >= pc.stride) return;
+        uint s0 = 0u, s1 = 0u;
+        uint row_off = uint(y) * st;
+        if (x2 <= max_x) {
+            for (int k = 0; k < 8; k++) s0 += load_u8(row_off + uint(x2 + k));
+        }
+        if (x2 + 1 <= max_x) {
+            for (int k = 0; k < 8; k++) s1 += load_u8(row_off + uint(x2 + 1 + k));
+        }
+        hsum_u32[(row_off + uint(x2)) >> 1u] = (s0 & 0xFFFFu) | ((s1 & 0xFFFFu) << 16u);
+    } else {
+        if (x2 >= pc.stride) return;
+        uint row_off = uint(y) * st;
+        uint out_idx = (row_off + uint(x2)) >> 1u;
+        if (y + 8 > pc.height_pad) {
+            sea_u32[out_idx]             = 0u;
+            sea_u32[plane_u32 + out_idx] = 0u;
+            return;
+        }
+        uint sub0 = 0u, full0 = 0u, sub1 = 0u, full1 = 0u;
+        if (x2 <= max_x) {
+            uint r0 = load_hsum_u16(row_off + uint(x2));
+            uint r1 = load_hsum_u16(row_off + st + uint(x2));
+            uint r2 = load_hsum_u16(row_off + 2u * st + uint(x2));
+            uint r3 = load_hsum_u16(row_off + 3u * st + uint(x2));
+            uint r4 = load_hsum_u16(row_off + 4u * st + uint(x2));
+            uint r5 = load_hsum_u16(row_off + 5u * st + uint(x2));
+            uint r6 = load_hsum_u16(row_off + 6u * st + uint(x2));
+            uint r7 = load_hsum_u16(row_off + 7u * st + uint(x2));
+            sub0  = r0 + r2 + r4 + r6;
+            full0 = sub0 + r1 + r3 + r5 + r7;
+        }
+        if (x2 + 1 <= max_x) {
+            uint qx = uint(x2 + 1);
+            uint r0 = load_hsum_u16(row_off + qx);
+            uint r1 = load_hsum_u16(row_off + st + qx);
+            uint r2 = load_hsum_u16(row_off + 2u * st + qx);
+            uint r3 = load_hsum_u16(row_off + 3u * st + qx);
+            uint r4 = load_hsum_u16(row_off + 4u * st + qx);
+            uint r5 = load_hsum_u16(row_off + 5u * st + qx);
+            uint r6 = load_hsum_u16(row_off + 6u * st + qx);
+            uint r7 = load_hsum_u16(row_off + 7u * st + qx);
+            sub1  = r0 + r2 + r4 + r6;
+            full1 = sub1 + r1 + r3 + r5 + r7;
+        }
+        sea_u32[out_idx]             = (sub0 & 0xFFFFu) | ((sub1 & 0xFFFFu) << 16u);
+        sea_u32[plane_u32 + out_idx] = (full0 & 0xFFFFu) | ((full1 & 0xFFFFu) << 16u);
+    }
+}

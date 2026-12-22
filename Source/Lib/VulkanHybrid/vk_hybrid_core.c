@@ -234,6 +234,7 @@ bool vk_hybrid_resolve_host_bda(VkHybridContext* ctx, const uint8_t* alloc_raw, 
         return false;
     }
 
+    pthread_mutex_lock(&ctx->import_lock);
     ctx->import_lru_clock++;
     uint32_t found = UINT32_MAX;
     for (uint32_t i = 0; i < VK_HOST_IMPORT_SLOTS; i++) {
@@ -264,6 +265,7 @@ bool vk_hybrid_resolve_host_bda(VkHybridContext* ctx, const uint8_t* alloc_raw, 
             }
         }
         if (victim == UINT32_MAX) {
+            pthread_mutex_unlock(&ctx->import_lock);
             return false;
         }
         if (ctx->imports[victim].valid) {
@@ -273,6 +275,7 @@ bool vk_hybrid_resolve_host_bda(VkHybridContext* ctx, const uint8_t* alloc_raw, 
         VkDeviceMemory mem = VK_NULL_HANDLE;
         uint64_t       bda = 0;
         if (!vk_hybrid_import_host_buffer(ctx, alloc_raw, alloc_sz, &buf, &mem, &bda)) {
+            pthread_mutex_unlock(&ctx->import_lock);
             return false;
         }
         ctx->imports[victim].valid     = true;
@@ -287,7 +290,78 @@ bool vk_hybrid_resolve_host_bda(VkHybridContext* ctx, const uint8_t* alloc_raw, 
         if (out_hit) *out_hit = false;
     }
     *out_bda = ctx->imports[found].bda + (uint64_t)off;
+    pthread_mutex_unlock(&ctx->import_lock);
     return true;
+}
+
+bool vk_hybrid_sync_init(VkHybridContext* ctx, VkHybridSync* s, uint32_t query_count) {
+    if (s->ready) {
+        return true;
+    }
+    VkCommandPoolCreateInfo pci = {0};
+    pci.sType                   = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+    pci.flags                   = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+    pci.queueFamilyIndex        = ctx->queue_family;
+    if (vkCreateCommandPool(ctx->device, &pci, NULL, &s->cmd_pool) != VK_SUCCESS) {
+        return false;
+    }
+    VkCommandBufferAllocateInfo cbai = {0};
+    cbai.sType                       = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    cbai.commandPool                 = s->cmd_pool;
+    cbai.level                       = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    cbai.commandBufferCount          = 1;
+    if (vkAllocateCommandBuffers(ctx->device, &cbai, &s->cmd_buf) != VK_SUCCESS) {
+        vk_hybrid_sync_destroy(ctx, s);
+        return false;
+    }
+    VkFenceCreateInfo fci = {0};
+    fci.sType             = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    if (vkCreateFence(ctx->device, &fci, NULL, &s->fence) != VK_SUCCESS) {
+        vk_hybrid_sync_destroy(ctx, s);
+        return false;
+    }
+    if (ctx->enable_stats && ctx->has_timestamps && query_count > 0) {
+        VkQueryPoolCreateInfo qpci = {0};
+        qpci.sType                 = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+        qpci.queryType             = VK_QUERY_TYPE_TIMESTAMP;
+        qpci.queryCount            = query_count;
+        if (vkCreateQueryPool(ctx->device, &qpci, NULL, &s->query_pool) != VK_SUCCESS) {
+            s->query_pool = VK_NULL_HANDLE;
+        }
+    }
+    s->query_count = query_count;
+    s->ready       = true;
+    return true;
+}
+
+void vk_hybrid_sync_destroy(VkHybridContext* ctx, VkHybridSync* s) {
+    if (ctx->device != VK_NULL_HANDLE) {
+        if (s->query_pool != VK_NULL_HANDLE) {
+            vkDestroyQueryPool(ctx->device, s->query_pool, NULL);
+            s->query_pool = VK_NULL_HANDLE;
+        }
+        if (s->fence != VK_NULL_HANDLE) {
+            vkDestroyFence(ctx->device, s->fence, NULL);
+            s->fence = VK_NULL_HANDLE;
+        }
+        if (s->cmd_pool != VK_NULL_HANDLE) {
+            vkDestroyCommandPool(ctx->device, s->cmd_pool, NULL);
+            s->cmd_pool = VK_NULL_HANDLE;
+        }
+    }
+    s->cmd_buf = VK_NULL_HANDLE;
+    s->ready   = false;
+}
+
+VkResult vk_hybrid_queue_submit(VkHybridContext* ctx, VkCommandBuffer cmd, VkFence fence) {
+    VkSubmitInfo si       = {0};
+    si.sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.commandBufferCount = 1;
+    si.pCommandBuffers    = &cmd;
+    pthread_mutex_lock(&ctx->queue_lock);
+    VkResult res = vkQueueSubmit(ctx->queue, 1, &si, fence);
+    pthread_mutex_unlock(&ctx->queue_lock);
+    return res;
 }
 
 VkShaderModule vk_hybrid_create_shader_module(VkHybridContext* ctx, const uint32_t* code, size_t byte_size) {
@@ -307,7 +381,12 @@ VkHybridContext* vk_hybrid_create(bool enable_stats) {
     if (!ctx) {
         return NULL;
     }
-    pthread_mutex_init(&ctx->lock, NULL);
+    pthread_mutex_init(&ctx->queue_lock, NULL);
+    pthread_mutex_init(&ctx->import_lock, NULL);
+    pthread_mutex_init(&ctx->cdef.sync.lock, NULL);
+    pthread_mutex_init(&ctx->mctf.sync.lock, NULL);
+    pthread_mutex_init(&ctx->tpl.sync.lock, NULL);
+    pthread_mutex_init(&ctx->pa.sync.lock, NULL);
     ctx->enable_stats = enable_stats;
 
     VkApplicationInfo app = {0};
@@ -485,47 +564,11 @@ VkHybridContext* vk_hybrid_create(bool enable_stats) {
 
     vkGetDeviceQueue(ctx->device, ctx->queue_family, 0, &ctx->queue);
 
-    VkCommandPoolCreateInfo pci = {0};
-    pci.sType                   = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
-    pci.flags                   = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
-    pci.queueFamilyIndex        = ctx->queue_family;
-    if (vkCreateCommandPool(ctx->device, &pci, NULL, &ctx->cmd_pool) != VK_SUCCESS) {
-        vk_hybrid_destroy(ctx);
-        return NULL;
-    }
-
-    VkCommandBufferAllocateInfo cbai = {0};
-    cbai.sType                       = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-    cbai.commandPool                 = ctx->cmd_pool;
-    cbai.level                       = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    cbai.commandBufferCount          = 1;
-    if (vkAllocateCommandBuffers(ctx->device, &cbai, &ctx->cmd_buf) != VK_SUCCESS) {
-        vk_hybrid_destroy(ctx);
-        return NULL;
-    }
-
-    VkFenceCreateInfo fci = {0};
-    fci.sType             = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-    if (vkCreateFence(ctx->device, &fci, NULL, &ctx->fence) != VK_SUCCESS) {
-        vk_hybrid_destroy(ctx);
-        return NULL;
-    }
-
-    if (ctx->enable_stats && ctx->has_timestamps) {
-        VkQueryPoolCreateInfo qpci = {0};
-        qpci.sType                 = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
-        qpci.queryType             = VK_QUERY_TYPE_TIMESTAMP;
-        qpci.queryCount            = 3;
-        if (vkCreateQueryPool(ctx->device, &qpci, NULL, &ctx->query_pool) != VK_SUCCESS) {
-            ctx->query_pool = VK_NULL_HANDLE;
-        }
-    }
-
-    fprintf(stderr, "[vk_hybrid] Initialized device: %s (int64=1, int8_ssbo=1, bda=%d, ext_host=%d, timestamps=%d)\n",
+    fprintf(stderr, "[vk_hybrid] Initialized device: %s (int64=1, int8_ssbo=1, bda=%d, ext_host=%d, timestamps=%d, per_stage_sync=1)\n",
             ctx->device_name,
             ctx->has_bda ? 1 : 0,
             ctx->has_ext_mem_host ? 1 : 0,
-            ctx->query_pool != VK_NULL_HANDLE ? 1 : 0);
+            (ctx->enable_stats && ctx->has_timestamps) ? 1 : 0);
     return ctx;
 }
 
@@ -593,26 +636,39 @@ void vk_hybrid_destroy(VkHybridContext* ctx) {
                 ctx->stats.tpl_readback_ms / n);
     }
 
+    if (ctx->enable_stats && ctx->stats.pa_dispatches > 0) {
+        double n = (double)ctx->stats.pa_dispatches;
+        fprintf(stderr,
+                "[vk_hybrid stats] PA: %llu frames | "
+                "upload=%.2fms (%.3fms/f) gpu=%.2fms (%.3fms/f) wait=%.2fms (%.3fms/f) readback=%.2fms (%.3fms/f)\n",
+                (unsigned long long)ctx->stats.pa_dispatches,
+                ctx->stats.pa_upload_ms,
+                ctx->stats.pa_upload_ms / n,
+                ctx->stats.pa_gpu_ms,
+                ctx->stats.pa_gpu_ms / n,
+                ctx->stats.pa_wait_ms,
+                ctx->stats.pa_wait_ms / n,
+                ctx->stats.pa_readback_ms,
+                ctx->stats.pa_readback_ms / n);
+    }
+
     if (ctx->device != VK_NULL_HANDLE) {
         vkDeviceWaitIdle(ctx->device);
+        vk_hybrid_pa_destroy(ctx);
         vk_hybrid_tpl_destroy(ctx);
         vk_hybrid_mctf_destroy(ctx);
         vk_hybrid_cdef_destroy(ctx);
         vk_hybrid_destroy_all_imports(ctx);
-        if (ctx->query_pool != VK_NULL_HANDLE) {
-            vkDestroyQueryPool(ctx->device, ctx->query_pool, NULL);
-        }
-        if (ctx->fence != VK_NULL_HANDLE) {
-            vkDestroyFence(ctx->device, ctx->fence, NULL);
-        }
-        if (ctx->cmd_pool != VK_NULL_HANDLE) {
-            vkDestroyCommandPool(ctx->device, ctx->cmd_pool, NULL);
-        }
         vkDestroyDevice(ctx->device, NULL);
     }
     if (ctx->instance != VK_NULL_HANDLE) {
         vkDestroyInstance(ctx->instance, NULL);
     }
-    pthread_mutex_destroy(&ctx->lock);
+    pthread_mutex_destroy(&ctx->pa.sync.lock);
+    pthread_mutex_destroy(&ctx->tpl.sync.lock);
+    pthread_mutex_destroy(&ctx->mctf.sync.lock);
+    pthread_mutex_destroy(&ctx->cdef.sync.lock);
+    pthread_mutex_destroy(&ctx->import_lock);
+    pthread_mutex_destroy(&ctx->queue_lock);
     free(ctx);
 }

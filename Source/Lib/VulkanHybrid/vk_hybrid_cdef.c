@@ -109,6 +109,9 @@ bool vk_hybrid_cdef_init(VkHybridContext* ctx) {
     if (vkAllocateDescriptorSets(ctx->device, &ds_ai, sets) != VK_SUCCESS) {
         return false;
     }
+    if (!vk_hybrid_sync_init(ctx, &c->sync, 3)) {
+        return false;
+    }
     c->ds_dir            = sets[0];
     c->ds_mse            = sets[1];
     c->descriptors_dirty = true;
@@ -118,6 +121,7 @@ bool vk_hybrid_cdef_init(VkHybridContext* ctx) {
 
 void vk_hybrid_cdef_destroy(VkHybridContext* ctx) {
     VkHybridCdefState* c = &ctx->cdef;
+    vk_hybrid_sync_destroy(ctx, &c->sync);
     vk_hybrid_destroy_buffer(ctx, &c->buf_y_tiles);
     vk_hybrid_destroy_buffer(ctx, &c->buf_y_ref);
     vk_hybrid_destroy_buffer(ctx, &c->buf_c_tiles);
@@ -243,15 +247,15 @@ bool vk_hybrid_cdef_search_frame(VkHybridContext* ctx, const VkHybridCdefParams*
         return true;
     }
 
-    pthread_mutex_lock(&ctx->lock);
+    VkHybridCdefState* c = &ctx->cdef;
+    pthread_mutex_lock(&c->sync.lock);
     if (!vk_hybrid_cdef_init(ctx) || !ensure_cdef_buffers(ctx, num_active)) {
-        pthread_mutex_unlock(&ctx->lock);
+        pthread_mutex_unlock(&c->sync.lock);
         free(active_map);
         return false;
     }
 
-    VkHybridCdefState* c  = &ctx->cdef;
-    double             t0 = ctx->enable_stats ? vk_hybrid_now_ms() : 0.0;
+    double t0 = ctx->enable_stats ? vk_hybrid_now_ms() : 0.0;
 
     const int32_t y_w = p->width;
     const int32_t y_h = p->height;
@@ -315,36 +319,40 @@ bool vk_hybrid_cdef_search_frame(VkHybridContext* ctx, const VkHybridCdefParams*
         .sub_chroma     = p->sub_chroma,
     };
 
-    vkResetFences(ctx->device, 1, &ctx->fence);
-    vkResetCommandBuffer(ctx->cmd_buf, 0);
+    VkCommandBuffer cmd = c->sync.cmd_buf;
+    VkFence         fnc = c->sync.fence;
+    VkQueryPool     qp  = c->sync.query_pool;
+
+    vkResetFences(ctx->device, 1, &fnc);
+    vkResetCommandBuffer(cmd, 0);
 
     VkCommandBufferBeginInfo bi = {0};
     bi.sType                    = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     bi.flags                    = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    vkBeginCommandBuffer(ctx->cmd_buf, &bi);
+    vkBeginCommandBuffer(cmd, &bi);
 
-    if (ctx->query_pool != VK_NULL_HANDLE) {
-        vkCmdResetQueryPool(ctx->cmd_buf, ctx->query_pool, 0, 3);
-        vkCmdWriteTimestamp(ctx->cmd_buf, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, ctx->query_pool, 0);
+    if (qp != VK_NULL_HANDLE) {
+        vkCmdResetQueryPool(cmd, qp, 0, 3);
+        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, qp, 0);
     }
 
     // Pass 1: find_dir + var (1 workgroup per active FB, zero register spill)
-    vkCmdBindPipeline(ctx->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, c->pipe_dir);
-    vkCmdBindDescriptorSets(ctx->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, c->pl_dir, 0, 1, &c->ds_dir, 0, NULL);
-    vkCmdPushConstants(ctx->cmd_buf, c->pl_dir, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc_dir), &pc_dir);
-    vkCmdDispatch(ctx->cmd_buf, (uint32_t)num_active, 1, 1);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c->pipe_dir);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c->pl_dir, 0, 1, &c->ds_dir, 0, NULL);
+    vkCmdPushConstants(cmd, c->pl_dir, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc_dir), &pc_dir);
+    vkCmdDispatch(cmd, (uint32_t)num_active, 1, 1);
 
     VkMemoryBarrier mb_pass = {0};
     mb_pass.sType           = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
     mb_pass.srcAccessMask   = VK_ACCESS_SHADER_WRITE_BIT;
     mb_pass.dstAccessMask   = VK_ACCESS_SHADER_READ_BIT;
-    vkCmdPipelineBarrier(ctx->cmd_buf,
+    vkCmdPipelineBarrier(cmd,
                          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                          0, 1, &mb_pass, 0, NULL, 0, NULL);
 
-    if (ctx->query_pool != VK_NULL_HANDLE) {
-        vkCmdWriteTimestamp(ctx->cmd_buf, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, ctx->query_pool, 1);
+    if (qp != VK_NULL_HANDLE) {
+        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, qp, 1);
     }
 
     // Zero uint32 atomic accumulators in host-cached coherent unified memory
@@ -352,33 +360,29 @@ bool vk_hybrid_cdef_search_frame(VkHybridContext* ctx, const VkHybridCdefParams*
     memset(c->buf_mse_uv.mapped, 0, (size_t)num_active * 64u * sizeof(uint32_t));
 
     // Pass 2: 1-row/thread dispatch (num_active_fbs * 8 x total_fs) — 8x fewer threads, packed uint loads!
-    vkCmdBindPipeline(ctx->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, c->pipe_mse);
-    vkCmdBindDescriptorSets(ctx->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, c->pl_mse, 0, 1, &c->ds_mse, 0, NULL);
-    vkCmdPushConstants(ctx->cmd_buf, c->pl_mse, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc_mse), &pc_mse);
-    vkCmdDispatch(ctx->cmd_buf, (uint32_t)num_active * 8u, (uint32_t)total_fs, 1);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c->pipe_mse);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c->pl_mse, 0, 1, &c->ds_mse, 0, NULL);
+    vkCmdPushConstants(cmd, c->pl_mse, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc_mse), &pc_mse);
+    vkCmdDispatch(cmd, (uint32_t)num_active * 8u, (uint32_t)total_fs, 1);
 
-    if (ctx->query_pool != VK_NULL_HANDLE) {
-        vkCmdWriteTimestamp(ctx->cmd_buf, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, ctx->query_pool, 2);
+    if (qp != VK_NULL_HANDLE) {
+        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qp, 2);
     }
 
     VkMemoryBarrier mb_host = {0};
     mb_host.sType           = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
     mb_host.srcAccessMask   = VK_ACCESS_SHADER_WRITE_BIT;
     mb_host.dstAccessMask   = VK_ACCESS_HOST_READ_BIT;
-    vkCmdPipelineBarrier(ctx->cmd_buf,
+    vkCmdPipelineBarrier(cmd,
                          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                          VK_PIPELINE_STAGE_HOST_BIT,
                          0, 1, &mb_host, 0, NULL, 0, NULL);
 
-    vkEndCommandBuffer(ctx->cmd_buf);
+    vkEndCommandBuffer(cmd);
 
-    VkSubmitInfo si       = {0};
-    si.sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-    si.commandBufferCount = 1;
-    si.pCommandBuffers    = &ctx->cmd_buf;
-    if (vkQueueSubmit(ctx->queue, 1, &si, ctx->fence) != VK_SUCCESS ||
-        vkWaitForFences(ctx->device, 1, &ctx->fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
-        pthread_mutex_unlock(&ctx->lock);
+    if (vk_hybrid_queue_submit(ctx, cmd, fnc) != VK_SUCCESS ||
+        vkWaitForFences(ctx->device, 1, &fnc, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
+        pthread_mutex_unlock(&c->sync.lock);
         free(active_map);
         return false;
     }
@@ -411,10 +415,10 @@ bool vk_hybrid_cdef_search_frame(VkHybridContext* ctx, const VkHybridCdefParams*
         ctx->stats.cdef_upload_ms += (t1 - t0);
         ctx->stats.cdef_wait_ms += (t2 - t1);
         ctx->stats.cdef_readback_ms += (t3 - t2);
-        if (ctx->query_pool != VK_NULL_HANDLE) {
+        if (qp != VK_NULL_HANDLE) {
             uint64_t ts[3] = {0, 0, 0};
             if (vkGetQueryPoolResults(
-                    ctx->device, ctx->query_pool, 0, 3, sizeof(ts), ts, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) ==
+                    ctx->device, qp, 0, 3, sizeof(ts), ts, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) ==
                 VK_SUCCESS) {
                 ctx->stats.cdef_dir_gpu_ms += (double)(ts[1] - ts[0]) * ctx->timestamp_period_ns * 1e-6;
                 ctx->stats.cdef_mse_gpu_ms += (double)(ts[2] - ts[1]) * ctx->timestamp_period_ns * 1e-6;
@@ -423,7 +427,7 @@ bool vk_hybrid_cdef_search_frame(VkHybridContext* ctx, const VkHybridCdefParams*
         }
     }
 
-    pthread_mutex_unlock(&ctx->lock);
+    pthread_mutex_unlock(&c->sync.lock);
     free(active_map);
     return true;
 }

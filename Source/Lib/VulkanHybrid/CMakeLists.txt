@@ -21,12 +21,14 @@ vk_compile_shader(mctf_subpel.comp mctf_subpel_spv mctf_subpel_spv.h)
 vk_compile_shader(mctf_sharp_err32.comp mctf_sharp_err32_spv mctf_sharp_err32_spv.h)
 vk_compile_shader(mctf_mc_filt.comp mctf_mc_filt_spv mctf_mc_filt_spv.h)
 vk_compile_shader(tpl_src_search.comp tpl_src_search_spv tpl_src_search_spv.h)
+vk_compile_shader(pa_sea_planes.comp pa_sea_planes_spv pa_sea_planes_spv.h)
 
 add_library(VULKAN_HYBRID OBJECT
     vk_hybrid_core.c
     vk_hybrid_cdef.c
     vk_hybrid_mctf.c
     vk_hybrid_tpl.c
+    vk_hybrid_pa.c
     vk_hybrid.h
     vk_hybrid_internal.h
     ${cdef_dir_spv.h_PATH}
@@ -35,6 +37,7 @@ add_library(VULKAN_HYBRID OBJECT
     ${mctf_sharp_err32_spv.h_PATH}
     ${mctf_mc_filt_spv.h_PATH}
     ${tpl_src_search_spv.h_PATH}
+    ${pa_sea_planes_spv.h_PATH}
 )
 
 target_include_directories(VULKAN_HYBRID PRIVATE

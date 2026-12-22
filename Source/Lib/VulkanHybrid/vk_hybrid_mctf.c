@@ -307,6 +307,10 @@ bool vk_hybrid_mctf_init(VkHybridContext* ctx) {
         return false;
     }
 
+    if (!vk_hybrid_sync_init(ctx, &st->sync, 3)) {
+        vk_hybrid_mctf_destroy(ctx);
+        return false;
+    }
     st->descriptors_dirty = true;
     st->ready             = true;
     return true;
@@ -315,6 +319,7 @@ bool vk_hybrid_mctf_init(VkHybridContext* ctx) {
 void vk_hybrid_mctf_destroy(VkHybridContext* ctx) {
     VkHybridMctfState* st = &ctx->mctf;
     if (ctx->device != VK_NULL_HANDLE) {
+        vk_hybrid_sync_destroy(ctx, &st->sync);
         vk_hybrid_destroy_buffer(ctx, &st->buf_ref_y_bda);
         vk_hybrid_destroy_buffer(ctx, &st->buf_ref_u_bda);
         vk_hybrid_destroy_buffer(ctx, &st->buf_ref_v_bda);
@@ -334,7 +339,8 @@ void vk_hybrid_mctf_destroy(VkHybridContext* ctx) {
         if (st->dsl_subpel) vkDestroyDescriptorSetLayout(ctx->device, st->dsl_subpel, NULL);
         if (st->dsl_filt) vkDestroyDescriptorSetLayout(ctx->device, st->dsl_filt, NULL);
     }
-    memset(st, 0, sizeof(*st));
+    st->ready = false;
+    st->descriptors_dirty = true;
 }
 
 static bool resolve_frame_bda(VkHybridContext* ctx, const VkHybridMctfFrame* f, bool need_chroma,
@@ -434,11 +440,10 @@ bool vk_hybrid_mctf_filter_frame(VkHybridContext* ctx, const VkHybridMctfParams*
         return true;
     }
 
-    pthread_mutex_lock(&ctx->lock);
-
     VkHybridMctfState* st = &ctx->mctf;
+    pthread_mutex_lock(&st->sync.lock);
     if (!st->ready && !vk_hybrid_mctf_init(ctx)) {
-        pthread_mutex_unlock(&ctx->lock);
+        pthread_mutex_unlock(&st->sync.lock);
         return false;
     }
 
@@ -456,7 +461,7 @@ bool vk_hybrid_mctf_filter_frame(VkHybridContext* ctx, const VkHybridMctfParams*
         int32_t cap = p->num_tasks + 1024;
         if (!vk_hybrid_ensure_buffer(ctx, &st->buf_tasks, (VkDeviceSize)cap * VK_MCTF_TASK_INTS * sizeof(int32_t)) ||
             !vk_hybrid_ensure_buffer(ctx, &st->buf_results, (VkDeviceSize)cap * VK_MCTF_RESULT_UINTS * sizeof(uint32_t))) {
-            pthread_mutex_unlock(&ctx->lock);
+            pthread_mutex_unlock(&st->sync.lock);
             return false;
         }
         st->cap_tasks         = cap;
@@ -465,7 +470,7 @@ bool vk_hybrid_mctf_filter_frame(VkHybridContext* ctx, const VkHybridMctfParams*
     if (num_sbs > st->cap_sbs) {
         int32_t cap = num_sbs + 64;
         if (!vk_hybrid_ensure_buffer(ctx, &st->buf_sb_ranges, (VkDeviceSize)cap * 2 * sizeof(uint32_t))) {
-            pthread_mutex_unlock(&ctx->lock);
+            pthread_mutex_unlock(&st->sync.lock);
             return false;
         }
         st->cap_sbs           = cap;
@@ -475,7 +480,7 @@ bool vk_hybrid_mctf_filter_frame(VkHybridContext* ctx, const VkHybridMctfParams*
         if (!vk_hybrid_ensure_buffer(ctx, &st->buf_out_y, (VkDeviceSize)out_y_bytes) ||
             !vk_hybrid_ensure_buffer(ctx, &st->buf_out_u, (VkDeviceSize)out_c_bytes) ||
             !vk_hybrid_ensure_buffer(ctx, &st->buf_out_v, (VkDeviceSize)out_c_bytes)) {
-            pthread_mutex_unlock(&ctx->lock);
+            pthread_mutex_unlock(&st->sync.lock);
             return false;
         }
         st->cap_out_y_bytes   = out_y_bytes;
@@ -496,12 +501,12 @@ bool vk_hybrid_mctf_filter_frame(VkHybridContext* ctx, const VkHybridMctfParams*
     const uint32_t src_slot                = (uint32_t)p->num_refs;
 
     if (!resolve_frame_bda(ctx, &p->src, need_c, pinned, &y_bdas[src_slot], &u_bdas[src_slot], &v_bdas[src_slot])) {
-        pthread_mutex_unlock(&ctx->lock);
+        pthread_mutex_unlock(&st->sync.lock);
         return false;
     }
     for (int32_t i = 0; i < p->num_refs; i++) {
         if (!resolve_frame_bda(ctx, &p->refs[i], need_c, pinned, &y_bdas[i], &u_bdas[i], &v_bdas[i])) {
-            pthread_mutex_unlock(&ctx->lock);
+            pthread_mutex_unlock(&st->sync.lock);
             return false;
         }
     }
@@ -527,18 +532,22 @@ bool vk_hybrid_mctf_filter_frame(VkHybridContext* ctx, const VkHybridMctfParams*
     double t1 = ctx->enable_stats ? vk_hybrid_now_ms() : 0.0;
 
     // 3. Record & submit 1 command buffer (subpel -> barrier -> mc+filt+norm)
-    vkResetCommandBuffer(ctx->cmd_buf, 0);
+    VkCommandBuffer cmd = st->sync.cmd_buf;
+    VkFence         fnc = st->sync.fence;
+    VkQueryPool     qp  = st->sync.query_pool;
+
+    vkResetCommandBuffer(cmd, 0);
     VkCommandBufferBeginInfo cbbi = {0};
     cbbi.sType                    = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     cbbi.flags                    = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    if (vkBeginCommandBuffer(ctx->cmd_buf, &cbbi) != VK_SUCCESS) {
-        pthread_mutex_unlock(&ctx->lock);
+    if (vkBeginCommandBuffer(cmd, &cbbi) != VK_SUCCESS) {
+        pthread_mutex_unlock(&st->sync.lock);
         return false;
     }
 
-    if (ctx->query_pool != VK_NULL_HANDLE) {
-        vkCmdResetQueryPool(ctx->cmd_buf, ctx->query_pool, 0, 3);
-        vkCmdWriteTimestamp(ctx->cmd_buf, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, ctx->query_pool, 0);
+    if (qp != VK_NULL_HANDLE) {
+        vkCmdResetQueryPool(cmd, qp, 0, 3);
+        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, qp, 0);
     }
 
     MctfSubpelPC pc_sub = {0};
@@ -557,34 +566,34 @@ bool vk_hybrid_mctf_filter_frame(VkHybridContext* ctx, const VkHybridMctfParams*
     pc_sub.half_pel_mode    = p->half_pel_mode;
     pc_sub.quarter_pel_mode = p->quarter_pel_mode;
 
-    vkCmdBindPipeline(ctx->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, st->pipe_subpel);
-    vkCmdBindDescriptorSets(ctx->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, st->pl_subpel, 0, 1, &st->ds_subpel, 0, NULL);
-    vkCmdPushConstants(ctx->cmd_buf, st->pl_subpel, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc_sub), &pc_sub);
-    vkCmdDispatch(ctx->cmd_buf, (uint32_t)p->num_tasks, 1, 1);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, st->pipe_subpel);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, st->pl_subpel, 0, 1, &st->ds_subpel, 0, NULL);
+    vkCmdPushConstants(cmd, st->pl_subpel, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc_sub), &pc_sub);
+    vkCmdDispatch(cmd, (uint32_t)p->num_tasks, 1, 1);
 
     VkMemoryBarrier mb0 = {0};
     mb0.sType           = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
     mb0.srcAccessMask   = VK_ACCESS_SHADER_WRITE_BIT;
     mb0.dstAccessMask   = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-    vkCmdPipelineBarrier(ctx->cmd_buf,
+    vkCmdPipelineBarrier(cmd,
                          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                          0, 1, &mb0, 0, NULL, 0, NULL);
 
-    vkCmdBindPipeline(ctx->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, st->pipe_sharp_err32);
-    vkCmdBindDescriptorSets(ctx->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, st->pl_subpel, 0, 1, &st->ds_subpel, 0, NULL);
-    vkCmdPushConstants(ctx->cmd_buf, st->pl_subpel, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc_sub), &pc_sub);
-    vkCmdDispatch(ctx->cmd_buf, (uint32_t)p->num_tasks, 1, 1);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, st->pipe_sharp_err32);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, st->pl_subpel, 0, 1, &st->ds_subpel, 0, NULL);
+    vkCmdPushConstants(cmd, st->pl_subpel, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc_sub), &pc_sub);
+    vkCmdDispatch(cmd, (uint32_t)p->num_tasks, 1, 1);
 
-    if (ctx->query_pool != VK_NULL_HANDLE) {
-        vkCmdWriteTimestamp(ctx->cmd_buf, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, ctx->query_pool, 1);
+    if (qp != VK_NULL_HANDLE) {
+        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, qp, 1);
     }
 
     VkMemoryBarrier mb = {0};
     mb.sType           = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
     mb.srcAccessMask   = VK_ACCESS_SHADER_WRITE_BIT;
     mb.dstAccessMask   = VK_ACCESS_SHADER_READ_BIT;
-    vkCmdPipelineBarrier(ctx->cmd_buf,
+    vkCmdPipelineBarrier(cmd,
                          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                          0, 1, &mb, 0, NULL, 0, NULL);
@@ -609,40 +618,36 @@ bool vk_hybrid_mctf_filter_frame(VkHybridContext* ctx, const VkHybridMctfParams*
     pc_filt.decay_v       = p->decay_fp16[2];
     pc_filt.tf_chroma     = p->tf_chroma;
 
-    vkCmdBindPipeline(ctx->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, st->pipe_filt);
-    vkCmdBindDescriptorSets(ctx->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, st->pl_filt, 0, 1, &st->ds_filt, 0, NULL);
-    vkCmdPushConstants(ctx->cmd_buf, st->pl_filt, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc_filt), &pc_filt);
-    vkCmdDispatch(ctx->cmd_buf, (uint32_t)num_sbs * 16u, 1, 1);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, st->pipe_filt);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, st->pl_filt, 0, 1, &st->ds_filt, 0, NULL);
+    vkCmdPushConstants(cmd, st->pl_filt, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc_filt), &pc_filt);
+    vkCmdDispatch(cmd, (uint32_t)num_sbs * 16u, 1, 1);
 
-    if (ctx->query_pool != VK_NULL_HANDLE) {
-        vkCmdWriteTimestamp(ctx->cmd_buf, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, ctx->query_pool, 2);
+    if (qp != VK_NULL_HANDLE) {
+        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, qp, 2);
     }
 
-    if (vkEndCommandBuffer(ctx->cmd_buf) != VK_SUCCESS) {
-        pthread_mutex_unlock(&ctx->lock);
+    if (vkEndCommandBuffer(cmd) != VK_SUCCESS) {
+        pthread_mutex_unlock(&st->sync.lock);
         return false;
     }
 
-    vkResetFences(ctx->device, 1, &ctx->fence);
-    VkSubmitInfo si       = {0};
-    si.sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-    si.commandBufferCount = 1;
-    si.pCommandBuffers    = &ctx->cmd_buf;
-    if (vkQueueSubmit(ctx->queue, 1, &si, ctx->fence) != VK_SUCCESS) {
-        pthread_mutex_unlock(&ctx->lock);
+    vkResetFences(ctx->device, 1, &fnc);
+    if (vk_hybrid_queue_submit(ctx, cmd, fnc) != VK_SUCCESS) {
+        pthread_mutex_unlock(&st->sync.lock);
         return false;
     }
-    VkResult wr = vkWaitForFences(ctx->device, 1, &ctx->fence, VK_TRUE, UINT64_MAX);
+    VkResult wr = vkWaitForFences(ctx->device, 1, &fnc, VK_TRUE, UINT64_MAX);
     if (wr != VK_SUCCESS) {
-        pthread_mutex_unlock(&ctx->lock);
+        pthread_mutex_unlock(&st->sync.lock);
         return false;
     }
 
     double t2 = ctx->enable_stats ? vk_hybrid_now_ms() : 0.0;
 
-    if (ctx->enable_stats && ctx->query_pool != VK_NULL_HANDLE) {
+    if (ctx->enable_stats && qp != VK_NULL_HANDLE) {
         uint64_t ts[3] = {0, 0, 0};
-        if (vkGetQueryPoolResults(ctx->device, ctx->query_pool, 0, 3, sizeof(ts), ts, sizeof(uint64_t),
+        if (vkGetQueryPoolResults(ctx->device, qp, 0, 3, sizeof(ts), ts, sizeof(uint64_t),
                                   VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
             double pns = ctx->timestamp_period_ns;
             ctx->stats.mctf_subpel_gpu_ms += (double)(ts[1] - ts[0]) * pns * 1e-6;
@@ -680,6 +685,6 @@ bool vk_hybrid_mctf_filter_frame(VkHybridContext* ctx, const VkHybridMctfParams*
         ctx->stats.mctf_readback_ms += (t3 - t2);
     }
 
-    pthread_mutex_unlock(&ctx->lock);
+    pthread_mutex_unlock(&st->sync.lock);
     return true;
 }
