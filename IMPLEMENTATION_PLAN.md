@@ -267,3 +267,44 @@ SVT-AV1/
 | `shaderFloat64 = false` precision mismatch | Never convert `double` solvers to `float32`; accumulate exact `int64` on iGPU and solve `double` on CPU. |
 | Cache coherency bugs on unified memory | Use `HOST_COHERENT \| HOST_CACHED` (`0x000f`) with explicit Vulkan pipeline barriers and fence waits before CPU reads. |
 | CMake/build flag drift vs baseline | Always invoke `tools/hybrid_bench/build_hybrid.sh` with LTO=OFF, PGO=OFF, Release, same compiler (`gcc`/`g++`). |
+
+---
+
+## 7. `h_v0.4` Implementation Status & Verified Benchmarks
+
+### Changes Completed in `h_v0.4`
+1. **`vk_stage_prof` gated OFF by default** (`SVT_AV1_STAGE_PROF` CMake option, default `OFF`, `-DSVT_ENABLE_STAGE_PROF=1` only when enabled; inline no-ops otherwise).
+2. **`cdef_mse.comp` packed-`uint` optimization** — 1 row/thread + `subgroupAdd` (`SIMD16`, `0:0` spills, `130 → 74` sends) + fixed `pri_base == 0 -> dir = 0` edge case.
+3. **MCTF zero-copy `VK_EXT_external_memory_host` + `bufferDeviceAddress` (BDA) + SLM + split pass:**
+   - 4 KiB-aligned large picture allocations in `pic_buffer_desc.c` (`svt_picture_buffer_desc_ctor` and `svt_picture_buffer_desc_ctor_noy8b`).
+   - Split `y8b` + `uv` host buffer ownership tracking (`y_alloc_raw`/`y_alloc_sz` + `alloc_raw`/`alloc_sz`).
+   - Shared 256-slot LRU host-import cache in `VkHybridContext` (`vk_hybrid_resolve_host_bda`).
+   - `mctf_subpel.comp`: SLM-cached aligned reference patch (`s_ref[68*18]`, `4.78 KiB`), reusing SLM across all 13 subpel candidates (`subpel_gpu`: `11.55 → 6.54 ms/f` pre-BDA; `9,670 → 7,221` instrs, `621 → 512` sends, `0:0` spills).
+   - Split `mctf_sharp_err32.comp` (`SIMD16`, `34` regs, `0:0` spills).
+   - Upload memcpy dropped **`98.92 ms (3.533 ms/f) → 3.61–7.48 ms (0.129–0.267 ms/f)` (`-92%` to `-96%`)**.
+   - *(Note: `enable_8x8_pred=1` in `temporal_filtering.c` is gated by `SVT_EFFECTIVE_TF_8X8_PRED` and disabled at Preset 5; deferred to Preset 0–4 work.)*
+4. **Bit-exact Vulkan TPL Source-Search offload (`--enable-tpl-hybrid`)**:
+   - Targets Preset 5 (`tpl_level == 4`, `dispenser_search_level == 0`, `16×16`, `FULL_PEL`, `DC_PRED` + inter SAD + `16×16 N4 DCT` top-4×4 nonzero coeffs + `quantize_fp`, `compute_rate == 0`).
+   - Reuses the shared 256-slot zero-copy BDA import cache (`y_alloc_raw`/`y_alloc_sz` saved on `EbPaReferenceObject`).
+   - GPU stats (120f CRF 32): `8,160` blocks/f, `upload=0.117 ms/f`, `gpu=1.97–2.67 ms/f`, `readback=0.035 ms/f`.
+
+### Critical Baseline Parity Finding (`OriginalBin_LTO_PGO_off` has LTO=ON!)
+Inspection of `OriginalBin_LTO_PGO_off/libSvtAv1Enc.so.4.3.1` revealed **`585` `*.lto_priv.*` symbols** (vs **`0`** in `HybridBin`), because SVT-AV1's `./build.sh release` enables LTO by default unless `--disable-lto` is explicitly passed. This accounts for the **`-5.53%` (`+211 ms`, `22.25s → 24.18s` CPU user time)** gap between `OriginalBin_LTO_PGO_off` and `HybridBin --enable-vk-hybrid 0`. Both deltas are reported below.
+
+### Preset 5 @ 1080p Benchmark Matrix (`ref_1080p_60.y4m`, 120f, CRF 32, `keyint=30`, `RUNS=3`, `WARMUP=1`, `SVT_AV1_STAGE_PROF=OFF`)
+
+| Config | `OriginalBin` (LTO=ON) | `HybridBin` (LTO=OFF) | vs `OriginalBin` | **vs `HybridBin OFF`** | Bit-Exact |
+|---|---:|---:|---:|---:|---|
+| `h_v0.4_off` (`--enable-vk-hybrid 0`) | `3.6086s` (`34.124 fps`) | `3.8197s` (`32.185 fps`) | `-5.53%` | `0.00%` | YES |
+| **`h_v0.4_cdef`** | `3.5884s` (`34.332 fps`) | **`3.7926s` (`32.563 fps`)** | `-5.38%` | **`+0.71%` (`-27 ms`)** | YES |
+| **`h_v0.4_mctf`** | `3.5957s` (`34.252 fps`) | **`3.7668s` (`32.980 fps`)** | `-4.54%` | **`+1.40%` (`-53 ms`)** | YES |
+| `h_v0.4_tpl` | `3.6012s` (`34.203 fps`) | `3.8840s` (`31.785 fps`) | `-7.28%` | `-1.66%` (`+64 ms`) | YES |
+| `h_v0.4_all` (CDEF+MCTF+TPL) | `3.6524s` (`33.718 fps`) | `4.1107s` (`30.187 fps`) | `-11.15%` | `-7.08%` (`+291 ms`) | YES |
+
+- **Bit-exactness verified across CRF 24 / 32 / 36 (60f) and CRF 32 (120f)** for CDEF solo, MCTF solo, TPL solo, and ALL 3 combined (`sha256` 100% match).
+- **120f CRF 32 SHA-256:** `9bba8ffc867e1689d1e2cadb13e356304186cb518a90e712491936d58e4b0b10`.
+- **Recommended next moves (`h_v0.5`):**
+  1. **Fix LTO baseline parity:** Either rebuild `OriginalBin_LTO_PGO_off` with `--disable-lto --disable-pgo` or enable LTO in `build_hybrid.sh` so HybridBin vs Baseline reflects true 1:1 offload gain.
+  2. **Eliminate TPL per-frame `calloc`/`malloc` (`~913 KiB/f`) + switch `tpl_src_search.comp` SAD to HW `dp4a`** (and evaluate keeping `tpl_src_search` CPU-side on AVX-512 Preset 5 vs Preset 2 where TPL is 8.1%).
+  3. **Fix combined-mode contention (`h_v0.4_all`):** remove global `ctx->lock` serialization with per-stage command buffers/fences + pipelined async submit/wait, and investigate A64 BDA overhead in `mctf_subpel.comp` (`7.82 ms/f` solo vs `10.71 ms/f` combined vs `6.76 ms/f` pre-BDA).
+  4. **Consider #1/#9 (HME/ME + PA preprocessing)** as the next high-share target (>15% CPU share) on Tiger Lake-LP.

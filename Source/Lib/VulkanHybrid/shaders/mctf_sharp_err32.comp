@@ -1,0 +1,195 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : enable
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_buffer_reference : require
+
+/*
+ * MCTF 64x64 MULTITAP_SHARP err32 recompute pass (split from mctf_subpel.comp).
+ * Early-returns immediately for all non-64x64 tasks (the vast majority).
+ */
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PC {
+    uint num_tasks;
+    uint src_slot;
+    int  width;
+    int  height;
+    int  mi_cols_px;
+    int  mi_rows_px;
+    int  slot_y_stride;
+    int  slot_y_height;
+    int  pad_y;
+    int  blk_cols;
+    uint pred_err_32_th;
+    uint early_exit_th;
+    uint half_pel_mode;
+    uint quarter_pel_mode;
+} pc;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32Buf { uint d[]; };
+
+layout(std430, binding = 0) readonly buffer RefAddrs { uint64_t ref_y_bda[]; };
+layout(std430, binding = 1) readonly buffer Tasks    { int  tasks[]; };
+layout(std430, binding = 2) buffer          Results  { uint results[]; };
+layout(std140, binding = 3) uniform Luts {
+    ivec4 k_reg[32];
+    ivec4 k_sharp[32];
+    ivec4 k_reg_pk[8];
+    ivec4 k_sharp_pk[8];
+    uvec4 expf_v[33];
+    uvec4 sqrt_v[4];
+} luts;
+
+shared int  s_im[23 * 64];
+shared int  s_red_sum[8];
+shared uint s_red_sse[8];
+shared int  s_red_sum2[8];
+shared uint s_red_sse2[8];
+
+uint funnel(uint lo, uint hi, uint sh) {
+    return (sh == 0u) ? lo : ((lo >> sh) | (hi << (32u - sh)));
+}
+
+ivec2 get_pk_sharp(int phase) {
+    ivec4 v = luts.k_sharp_pk[phase >> 1];
+    return ((phase & 1) == 0) ? v.xy : v.zw;
+}
+
+int dot8_dp4a(uint p0_s, uint p1_s, ivec2 pk, int acc_base) {
+    int s = dotPacked4x8AccSatEXT(int(p0_s), pk.x, acc_base);
+    return dotPacked4x8AccSatEXT(int(p1_s), pk.y, s);
+}
+
+void main() {
+    uint task_id = gl_WorkGroupID.x;
+    if (task_id >= pc.num_tasks) return;
+    uint rb = task_id * 44u;
+    if ((results[rb + 0u] & 1u) == 0u) return;
+
+    uint tid   = gl_LocalInvocationID.x;
+    uint sg_id = gl_SubgroupID;
+    uint tb    = task_id * 24u;
+    int  sb_idx   = tasks[tb + 0u];
+    uint ref_slot = uint(tasks[tb + 1u]);
+    int  sb_row   = sb_idx / pc.blk_cols;
+    int  sb_col   = sb_idx - sb_row * pc.blk_cols;
+    int  sb_x     = sb_col * 64;
+    int  sb_y     = sb_row * 64;
+
+    uint mv_pk = results[rb + 1u];
+    ivec2 mv64 = ivec2(bitfieldExtract(int(mv_pk), 0, 16), bitfieldExtract(int(mv_pk), 16, 16));
+
+    int spel_left  = (4 + 64) << 4;
+    int spel_right = spel_left - 16;
+    int qx = clamp(mv64.x * 2, (-sb_x * 8) * 2 - spel_left, ((pc.mi_cols_px - 64 - sb_x) * 8) * 2 + spel_right);
+    int qy = clamp(mv64.y * 2, (-sb_y * 8) * 2 - spel_left, ((pc.mi_rows_px - 64 - sb_y) * 8) * 2 + spel_right);
+    ivec2 pos = ivec2(sb_x + (qx >> 4), sb_y + (qy >> 4));
+    ivec2 sp  = ivec2(qx & 15, qy & 15);
+
+    uint stride = uint(pc.slot_y_stride);
+    U32Buf src_y = U32Buf(ref_y_bda[pc.src_slot]);
+    U32Buf ref_y = U32Buf(ref_y_bda[ref_slot]);
+
+    ivec2 pkx_s = get_pk_sharp(sp.x);
+    ivec4 fy0   = luts.k_sharp[sp.y * 2];
+    ivec4 fy1   = luts.k_sharp[sp.y * 2 + 1];
+
+    for (uint band = 0u; band < 2u; band++) {
+        int sL = 0; uint qL = 0u;
+        int sR = 0; uint qR = 0u;
+        for (uint strip = 0u; strip < 2u; strip++) {
+            uint y0 = band * 32u + strip * 16u;
+            if (sp.x != 0 && sp.y != 0) {
+                for (uint iy = 0u; iy < 23u; iy++) {
+                    uint off = uint(pc.pad_y + pos.y + int(y0 + iy) - 3) * stride + uint(pc.pad_y + pos.x + int(tid) - 3);
+                    uint sh  = (off & 3u) * 8u;
+                    uint wi  = off >> 2u;
+                    uint w0 = ref_y.d[wi]; uint w1 = ref_y.d[wi + 1u]; uint w2 = ref_y.d[wi + 2u];
+                    uint p0 = funnel(w0, w1, sh) ^ 0x80808080u;
+                    uint p1 = funnel(w1, w2, sh) ^ 0x80808080u;
+                    s_im[iy * 64u + tid] = (dot8_dp4a(p0, p1, pkx_s, 32768) + 4) >> 3;
+                }
+                barrier();
+                for (uint ry = 0u; ry < 16u; ry++) {
+                    int sum = 524288 +
+                        fy0.x * s_im[(ry + 0u) * 64u + tid] + fy0.y * s_im[(ry + 1u) * 64u + tid] +
+                        fy0.z * s_im[(ry + 2u) * 64u + tid] + fy0.w * s_im[(ry + 3u) * 64u + tid] +
+                        fy1.x * s_im[(ry + 4u) * 64u + tid] + fy1.y * s_im[(ry + 5u) * 64u + tid] +
+                        fy1.z * s_im[(ry + 6u) * 64u + tid] + fy1.w * s_im[(ry + 7u) * 64u + tid];
+                    int pv = clamp(((sum + 1024) >> 11) - 384, 0, 255);
+                    uint soff = uint(pc.pad_y + sb_y + int(y0 + ry)) * stride + uint(pc.pad_y + sb_x + int(tid));
+                    int d = pv - int((src_y.d[soff >> 2u] >> ((soff & 3u) * 8u)) & 0xFFu);
+                    if (tid < 32u) { sL += d; qL += uint(d * d); }
+                    else           { sR += d; qR += uint(d * d); }
+                }
+                barrier();
+            } else if (sp.x == 0 && sp.y == 0) {
+                for (uint ry = 0u; ry < 16u; ry++) {
+                    uint off  = uint(pc.pad_y + pos.y + int(y0 + ry)) * stride + uint(pc.pad_y + pos.x + int(tid));
+                    uint soff = uint(pc.pad_y + sb_y + int(y0 + ry)) * stride + uint(pc.pad_y + sb_x + int(tid));
+                    int pv = int((ref_y.d[off >> 2u] >> ((off & 3u) * 8u)) & 0xFFu);
+                    int d  = pv - int((src_y.d[soff >> 2u] >> ((soff & 3u) * 8u)) & 0xFFu);
+                    if (tid < 32u) { sL += d; qL += uint(d * d); }
+                    else           { sR += d; qR += uint(d * d); }
+                }
+            } else if (sp.x != 0) {
+                for (uint ry = 0u; ry < 16u; ry++) {
+                    uint off  = uint(pc.pad_y + pos.y + int(y0 + ry)) * stride + uint(pc.pad_y + pos.x + int(tid) - 3);
+                    uint soff = uint(pc.pad_y + sb_y + int(y0 + ry)) * stride + uint(pc.pad_y + sb_x + int(tid));
+                    uint sh = (off & 3u) * 8u;
+                    uint wi = off >> 2u;
+                    uint w0 = ref_y.d[wi]; uint w1 = ref_y.d[wi + 1u]; uint w2 = ref_y.d[wi + 2u];
+                    uint p0 = funnel(w0, w1, sh) ^ 0x80808080u;
+                    uint p1 = funnel(w1, w2, sh) ^ 0x80808080u;
+                    int pv = clamp((((dot8_dp4a(p0, p1, pkx_s, 16384) + 4) >> 3) + 8) >> 4, 0, 255);
+                    int d  = pv - int((src_y.d[soff >> 2u] >> ((soff & 3u) * 8u)) & 0xFFu);
+                    if (tid < 32u) { sL += d; qL += uint(d * d); }
+                    else           { sR += d; qR += uint(d * d); }
+                }
+            } else {
+                for (uint ry = 0u; ry < 16u; ry++) {
+                    uint base = uint(pc.pad_y + pos.y + int(y0 + ry) - 3) * stride + uint(pc.pad_y + pos.x + int(tid));
+                    uint soff = uint(pc.pad_y + sb_y + int(y0 + ry)) * stride + uint(pc.pad_y + sb_x + int(tid));
+                    uint o0 = base;               uint o1 = base + stride;
+                    uint o2 = base + stride * 2u; uint o3 = base + stride * 3u;
+                    uint o4 = base + stride * 4u; uint o5 = base + stride * 5u;
+                    uint o6 = base + stride * 6u; uint o7 = base + stride * 7u;
+                    int sum =
+                        fy0.x * int((ref_y.d[o0 >> 2u] >> ((o0 & 3u) * 8u)) & 0xFFu) +
+                        fy0.y * int((ref_y.d[o1 >> 2u] >> ((o1 & 3u) * 8u)) & 0xFFu) +
+                        fy0.z * int((ref_y.d[o2 >> 2u] >> ((o2 & 3u) * 8u)) & 0xFFu) +
+                        fy0.w * int((ref_y.d[o3 >> 2u] >> ((o3 & 3u) * 8u)) & 0xFFu) +
+                        fy1.x * int((ref_y.d[o4 >> 2u] >> ((o4 & 3u) * 8u)) & 0xFFu) +
+                        fy1.y * int((ref_y.d[o5 >> 2u] >> ((o5 & 3u) * 8u)) & 0xFFu) +
+                        fy1.z * int((ref_y.d[o6 >> 2u] >> ((o6 & 3u) * 8u)) & 0xFFu) +
+                        fy1.w * int((ref_y.d[o7 >> 2u] >> ((o7 & 3u) * 8u)) & 0xFFu);
+                    int pv = clamp((sum + 64) >> 7, 0, 255);
+                    int d  = pv - int((src_y.d[soff >> 2u] >> ((soff & 3u) * 8u)) & 0xFFu);
+                    if (tid < 32u) { sL += d; qL += uint(d * d); }
+                    else           { sR += d; qR += uint(d * d); }
+                }
+            }
+        }
+        int ssL = subgroupAdd(sL); uint qqL = subgroupAdd(qL);
+        int ssR = subgroupAdd(sR); uint qqR = subgroupAdd(qR);
+        if (subgroupElect()) {
+            s_red_sum[sg_id]  = ssL; s_red_sse[sg_id]  = qqL;
+            s_red_sum2[sg_id] = ssR; s_red_sse2[sg_id] = qqR;
+        }
+        barrier();
+        int totSL = 0; uint totQL = 0u;
+        int totSR = 0; uint totQR = 0u;
+        for (uint s = 0u; s < gl_NumSubgroups; s++) {
+            totSL += s_red_sum[s];  totQL += s_red_sse[s];
+            totSR += s_red_sum2[s]; totQR += s_red_sse2[s];
+        }
+        if (tid == 0u) {
+            uint aL = uint(abs(totSL)); uint hL, lL; umulExtended(aL, aL, hL, lL);
+            uint aR = uint(abs(totSR)); uint hR, lR; umulExtended(aR, aR, hR, lR);
+            results[rb + 21u + band * 2u]      = totQL - ((hL << 22u) | (lL >> 10u));
+            results[rb + 21u + band * 2u + 1u] = totQR - ((hR << 22u) | (lR >> 10u));
+        }
+        barrier();
+    }
+}

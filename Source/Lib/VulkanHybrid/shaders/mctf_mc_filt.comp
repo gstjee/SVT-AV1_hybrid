@@ -3,6 +3,7 @@
 #extension GL_KHR_shader_subgroup_shuffle : enable
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : enable
 #extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_buffer_reference : require
 
 /*
  * MCTF Fused Final MC (MULTITAP_SHARP) + Planewise Filter + Normalization (OD_DIVU)
@@ -31,9 +32,11 @@ layout(push_constant) uniform PC {
     uint tf_chroma;
 } pc;
 
-layout(std430, binding = 0) readonly  buffer RefPoolY { uint ref_y[]; };
-layout(std430, binding = 1) readonly  buffer RefPoolU { uint ref_u[]; };
-layout(std430, binding = 2) readonly  buffer RefPoolV { uint ref_v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32Buf { uint d[]; };
+
+layout(std430, binding = 0) readonly  buffer RefAddrsY { uint64_t ref_y_bda[]; };
+layout(std430, binding = 1) readonly  buffer RefAddrsU { uint64_t ref_u_bda[]; };
+layout(std430, binding = 2) readonly  buffer RefAddrsV { uint64_t ref_v_bda[]; };
 layout(std430, binding = 3) readonly  buffer Tasks    { int  tasks[]; };
 layout(std430, binding = 4) readonly  buffer Results  { uint results[]; };
 layout(std430, binding = 5) readonly  buffer SbRanges { uint sb_ranges[]; };
@@ -118,25 +121,26 @@ uint funnel(uint lo, uint hi, uint sh) {
     return (sh == 0u) ? lo : ((lo >> sh) | (hi << (32u - sh)));
 }
 
-uint load_u32_y(uint byte_off) {
+uint load_u32_buf(U32Buf b, uint byte_off) {
     uint wi = byte_off >> 2u;
     uint sh = (byte_off & 3u) * 8u;
-    uint w0 = ref_y[wi];
+    uint w0 = b.d[wi];
     if (sh == 0u) return w0;
-    return (w0 >> sh) | (ref_y[wi + 1u] << (32u - sh));
+    return (w0 >> sh) | (b.d[wi + 1u] << (32u - sh));
 }
 
-uvec4 mc_y_sharp(uint ref_base, ivec2 pos, ivec2 sp, uint ly, uint lx4) {
+uvec4 mc_y_sharp(uint64_t ref_bda, ivec2 pos, ivec2 sp, uint ly, uint lx4) {
+    U32Buf ref_y = U32Buf(ref_bda);
     uint stride = uint(pc.slot_y_stride);
     if (sp.x == 0 && sp.y == 0) {
-        uint rp = load_u32_y(ref_base + uint(pc.pad_y + pos.y + int(ly)) * stride + uint(pc.pad_y + pos.x + int(lx4 * 4u)));
+        uint rp = load_u32_buf(ref_y, uint(pc.pad_y + pos.y + int(ly)) * stride + uint(pc.pad_y + pos.x + int(lx4 * 4u)));
         return uvec4(rp & 0xFFu, (rp >> 8u) & 0xFFu, (rp >> 16u) & 0xFFu, (rp >> 24u) & 0xFFu);
     } else if (sp.x != 0 && sp.y == 0) {
         ivec2 pkx = get_pk_sharp(sp.x);
-        uint off = ref_base + uint(pc.pad_y + pos.y + int(ly)) * stride + uint(pc.pad_y + pos.x + int(lx4 * 4u) - 3);
+        uint off = uint(pc.pad_y + pos.y + int(ly)) * stride + uint(pc.pad_y + pos.x + int(lx4 * 4u) - 3);
         uint sh = (off & 3u) * 8u;
         uint wi = off >> 2u;
-        uint w0 = ref_y[wi]; uint w1 = ref_y[wi + 1u]; uint w2 = ref_y[wi + 2u]; uint w3 = ref_y[wi + 3u];
+        uint w0 = ref_y.d[wi]; uint w1 = ref_y.d[wi + 1u]; uint w2 = ref_y.d[wi + 2u]; uint w3 = ref_y.d[wi + 3u];
         uint p0 = funnel(w0, w1, sh) ^ 0x80808080u;
         uint p1 = funnel(w1, w2, sh) ^ 0x80808080u;
         uint p2 = funnel(w2, w3, sh) ^ 0x80808080u;
@@ -152,9 +156,9 @@ uvec4 mc_y_sharp(uint ref_base, ivec2 pos, ivec2 sp, uint ly, uint lx4) {
         ivec4 fy1 = luts.k_sharp[sp.y * 2 + 1];
         int fy[8] = int[8](fy0.x, fy0.y, fy0.z, fy0.w, fy1.x, fy1.y, fy1.z, fy1.w);
         ivec4 sums = ivec4(0);
-        uint base = ref_base + uint(pc.pad_y + pos.y + int(ly) - 3) * stride + uint(pc.pad_y + pos.x + int(lx4 * 4u));
+        uint base = uint(pc.pad_y + pos.y + int(ly) - 3) * stride + uint(pc.pad_y + pos.x + int(lx4 * 4u));
         for (int k = 0; k < 8; k++) {
-            uint rp = load_u32_y(base + uint(k) * stride);
+            uint rp = load_u32_buf(ref_y, base + uint(k) * stride);
             int fk = fy[k];
             sums.x += fk * int(rp & 0xFFu);
             sums.y += fk * int((rp >> 8u) & 0xFFu);
@@ -167,10 +171,10 @@ uvec4 mc_y_sharp(uint ref_base, ivec2 pos, ivec2 sp, uint ly, uint lx4) {
         ivec4 fy0 = luts.k_sharp[sp.y * 2];
         ivec4 fy1 = luts.k_sharp[sp.y * 2 + 1];
         for (uint iy = ly; iy < 23u; iy += 16u) {
-            uint off = ref_base + uint(pc.pad_y + pos.y + int(iy) - 3) * stride + uint(pc.pad_y + pos.x + int(lx4 * 4u) - 3);
+            uint off = uint(pc.pad_y + pos.y + int(iy) - 3) * stride + uint(pc.pad_y + pos.x + int(lx4 * 4u) - 3);
             uint sh = (off & 3u) * 8u;
             uint wi = off >> 2u;
-            uint w0 = ref_y[wi]; uint w1 = ref_y[wi + 1u]; uint w2 = ref_y[wi + 2u]; uint w3 = ref_y[wi + 3u];
+            uint w0 = ref_y.d[wi]; uint w1 = ref_y.d[wi + 1u]; uint w2 = ref_y.d[wi + 2u]; uint w3 = ref_y.d[wi + 3u];
             uint p0 = funnel(w0, w1, sh) ^ 0x80808080u;
             uint p1 = funnel(w1, w2, sh) ^ 0x80808080u;
             uint p2 = funnel(w2, w3, sh) ^ 0x80808080u;
@@ -198,34 +202,30 @@ uvec4 mc_y_sharp(uint ref_base, ivec2 pos, ivec2 sp, uint ly, uint lx4) {
     }
 }
 
-uint mc_c_sharp(bool is_v, uint ref_base, ivec2 pos, ivec2 sp, uint cy, uint cx) {
+uint mc_c_sharp(uint64_t ref_bda, ivec2 pos, ivec2 sp, uint cy, uint cx) {
+    U32Buf ref_c = U32Buf(ref_bda);
     uint stride = uint(pc.slot_c_stride);
     if (sp.x == 0 && sp.y == 0) {
-        uint off = ref_base + uint(pc.pad_c + pos.y + int(cy)) * stride + uint(pc.pad_c + pos.x + int(cx));
-        uint w = is_v ? ref_v[off >> 2u] : ref_u[off >> 2u];
-        return (w >> ((off & 3u) * 8u)) & 0xFFu;
+        uint off = uint(pc.pad_c + pos.y + int(cy)) * stride + uint(pc.pad_c + pos.x + int(cx));
+        return (ref_c.d[off >> 2u] >> ((off & 3u) * 8u)) & 0xFFu;
     } else if (sp.x != 0 && sp.y == 0) {
         ivec2 pkx = get_pk_sharp(sp.x);
-        uint off = ref_base + uint(pc.pad_c + pos.y + int(cy)) * stride + uint(pc.pad_c + pos.x + int(cx) - 3);
+        uint off = uint(pc.pad_c + pos.y + int(cy)) * stride + uint(pc.pad_c + pos.x + int(cx) - 3);
         uint sh = (off & 3u) * 8u;
         uint wi = off >> 2u;
-        uint w0 = is_v ? ref_v[wi]      : ref_u[wi];
-        uint w1 = is_v ? ref_v[wi + 1u] : ref_u[wi + 1u];
-        uint w2 = is_v ? ref_v[wi + 2u] : ref_u[wi + 2u];
+        uint w0 = ref_c.d[wi]; uint w1 = ref_c.d[wi + 1u]; uint w2 = ref_c.d[wi + 2u];
         uint p0 = funnel(w0, w1, sh) ^ 0x80808080u;
         uint p1 = funnel(w1, w2, sh) ^ 0x80808080u;
-        int sum = dot8_dp4a(p0, p1, pkx, 16384);
-        return uint(clamp((((sum + 4) >> 3) + 8) >> 4, 0, 255));
+        return uint(clamp((((dot8_dp4a(p0, p1, pkx, 16384) + 4) >> 3) + 8) >> 4, 0, 255));
     } else if (sp.x == 0 && sp.y != 0) {
         ivec4 fy0 = luts.k_sharp[sp.y * 2];
         ivec4 fy1 = luts.k_sharp[sp.y * 2 + 1];
         int fy[8] = int[8](fy0.x, fy0.y, fy0.z, fy0.w, fy1.x, fy1.y, fy1.z, fy1.w);
-        uint base = ref_base + uint(pc.pad_c + pos.y + int(cy) - 3) * stride + uint(pc.pad_c + pos.x + int(cx));
+        uint base = uint(pc.pad_c + pos.y + int(cy) - 3) * stride + uint(pc.pad_c + pos.x + int(cx));
         int sum = 0;
         for (int k = 0; k < 8; k++) {
             uint off = base + uint(k) * stride;
-            uint w = is_v ? ref_v[off >> 2u] : ref_u[off >> 2u];
-            sum += fy[k] * int((w >> ((off & 3u) * 8u)) & 0xFFu);
+            sum += fy[k] * int((ref_c.d[off >> 2u] >> ((off & 3u) * 8u)) & 0xFFu);
         }
         return uint(clamp((sum + 64) >> 7, 0, 255));
     } else {
@@ -233,16 +233,13 @@ uint mc_c_sharp(bool is_v, uint ref_base, ivec2 pos, ivec2 sp, uint cy, uint cx)
         ivec4 fy0 = luts.k_sharp[sp.y * 2];
         ivec4 fy1 = luts.k_sharp[sp.y * 2 + 1];
         for (uint iy = cy; iy < 15u; iy += 8u) {
-            uint off = ref_base + uint(pc.pad_c + pos.y + int(iy) - 3) * stride + uint(pc.pad_c + pos.x + int(cx) - 3);
+            uint off = uint(pc.pad_c + pos.y + int(iy) - 3) * stride + uint(pc.pad_c + pos.x + int(cx) - 3);
             uint sh = (off & 3u) * 8u;
             uint wi = off >> 2u;
-            uint w0 = is_v ? ref_v[wi]      : ref_u[wi];
-            uint w1 = is_v ? ref_v[wi + 1u] : ref_u[wi + 1u];
-            uint w2 = is_v ? ref_v[wi + 2u] : ref_u[wi + 2u];
+            uint w0 = ref_c.d[wi]; uint w1 = ref_c.d[wi + 1u]; uint w2 = ref_c.d[wi + 2u];
             uint p0 = funnel(w0, w1, sh) ^ 0x80808080u;
             uint p1 = funnel(w1, w2, sh) ^ 0x80808080u;
-            int sum = dot8_dp4a(p0, p1, pkx, 32768);
-            s_im_c[iy * 8u + cx] = (sum + 4) >> 3;
+            s_im_c[iy * 8u + cx] = (dot8_dp4a(p0, p1, pkx, 32768) + 4) >> 3;
         }
         barrier();
         int sum = 524288 +
@@ -284,19 +281,15 @@ void main() {
     uint cy  = tid >> 3u;
     uint cx  = tid & 7u;
 
-    uint slot_y_bytes = uint(pc.slot_y_stride) * uint(pc.slot_y_height);
-    uint slot_c_bytes = uint(pc.slot_c_stride) * uint(pc.slot_c_height);
-    uint src_y_base   = pc.src_slot * slot_y_bytes;
-    uint src_c_base   = pc.src_slot * slot_c_bytes;
-
-    uint src_yw = ref_y[((src_y_base + uint(pc.pad_y + quad_yy + int(ly)) * uint(pc.slot_y_stride) + uint(pc.pad_y + quad_yx)) >> 2u) + lx4];
+    U32Buf src_y_buf = U32Buf(ref_y_bda[pc.src_slot]);
+    uint src_yw = src_y_buf.d[((uint(pc.pad_y + quad_yy + int(ly)) * uint(pc.slot_y_stride) + uint(pc.pad_y + quad_yx)) >> 2u) + lx4];
     uvec4 sy = uvec4(src_yw & 0xFFu, (src_yw >> 8u) & 0xFFu, (src_yw >> 16u) & 0xFFu, (src_yw >> 24u) & 0xFFu);
 
     uint su = 0u, sv = 0u;
     if (pc.tf_chroma != 0u) {
-        uint c_off = src_c_base + uint(pc.pad_c + quad_cy + int(cy)) * uint(pc.slot_c_stride) + uint(pc.pad_c + quad_cx + int(cx));
-        su = (ref_u[c_off >> 2u] >> ((c_off & 3u) * 8u)) & 0xFFu;
-        sv = (ref_v[c_off >> 2u] >> ((c_off & 3u) * 8u)) & 0xFFu;
+        uint c_off = uint(pc.pad_c + quad_cy + int(cy)) * uint(pc.slot_c_stride) + uint(pc.pad_c + quad_cx + int(cx));
+        su = (U32Buf(ref_u_bda[pc.src_slot]).d[c_off >> 2u] >> ((c_off & 3u) * 8u)) & 0xFFu;
+        sv = (U32Buf(ref_v_bda[pc.src_slot]).d[c_off >> 2u] >> ((c_off & 3u) * 8u)) & 0xFFu;
     }
 
     uvec4 acc_y = sy * 1000u; uint cnt_y = 1000u;
@@ -337,7 +330,7 @@ void main() {
         ivec2 pos_y, sp_y;
         clamp_mv_plane(mv, p_ox, p_oy, p_bsize, 0, pos_y, sp_y);
         pos_y += ivec2(quad_yx - p_ox, quad_yy - p_oy);
-        uvec4 py = mc_y_sharp(ref_slot * slot_y_bytes, pos_y, sp_y, ly, lx4);
+        uvec4 py = mc_y_sharp(ref_y_bda[ref_slot], pos_y, sp_y, ly, lx4);
         ivec4 dy = ivec4(sy) - ivec4(py);
         uint win_err_y = reduce_sse(uint(dy.x * dy.x + dy.y * dy.y + dy.z * dy.z + dy.w * dy.w));
         uint w_y = compute_weight(win_err_y, blk_err_fp8, d_factor_fp8, decay_y_eff);
@@ -348,16 +341,15 @@ void main() {
             ivec2 pos_c, sp_c;
             clamp_mv_plane(mv, p_ox, p_oy, p_bsize, 1, pos_c, sp_c);
             pos_c += ivec2(quad_cx - (p_ox >> 1), quad_cy - (p_oy >> 1));
-            uint ref_c_base = ref_slot * slot_c_bytes;
 
-            uint pu = mc_c_sharp(false, ref_c_base, pos_c, sp_c, cy, cx);
+            uint pu = mc_c_sharp(ref_u_bda[ref_slot], pos_c, sp_c, cy, cx);
             int du = int(su) - int(pu);
             uint sse_u = reduce_sse(uint(du * du));
             uint w_u = compute_weight(((sse_u << 2u) * 5u + win_err_y) / 6u, blk_err_fp8, d_factor_fp8, decay_u_eff);
             acc_u += pu * w_u;
             cnt_u += w_u;
 
-            uint pv = mc_c_sharp(true, ref_c_base, pos_c, sp_c, cy, cx);
+            uint pv = mc_c_sharp(ref_v_bda[ref_slot], pos_c, sp_c, cy, cx);
             int dv = int(sv) - int(pv);
             uint sse_v = reduce_sse(uint(dv * dv));
             uint w_v = compute_weight(((sse_v << 2u) * 5u + win_err_y) / 6u, blk_err_fp8, d_factor_fp8, decay_v_eff);

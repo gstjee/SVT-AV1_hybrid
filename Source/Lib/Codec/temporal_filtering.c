@@ -4160,10 +4160,24 @@ EbErrorType svt_av1_init_temporal_filtering(PictureParentControlSet** pcs_list, 
                         job->ref_idx_map[i] = -1;
                         continue;
                     }
-                    EbPictureBufferDesc* rp = pcs_list[i]->enhanced_unscaled_pic;
-                    job->ref_idx_map[i]     = ridx;
-                    job->refs[ridx].pic_num  = pcs_list[i]->picture_number;
-                    job->refs[ridx].y        = rp->y_buffer;
+                    const EbPictureBufferDesc* rp = pcs_list[i]->enhanced_unscaled_pic;
+                    const EbPictureBufferDesc* yp = (pcs_list[i]->y8b_wrapper && pcs_list[i]->y8b_wrapper->object_ptr)
+                        ? (const EbPictureBufferDesc*)((const EbBufferHeaderType*)pcs_list[i]->y8b_wrapper->object_ptr)->p_buffer
+                        : rp;
+                    const size_t y_tot_sz = (yp && yp->buffer_alloc_raw)
+                        ? (size_t)yp->buffer_alloc_sz + (size_t)(yp->buffer_alloc - yp->buffer_alloc_raw)
+                        : 0;
+                    const EbPictureBufferDesc* yowner = (yp && yp->buffer_alloc_raw && rp->y_buffer >= yp->buffer_alloc_raw &&
+                                                         rp->y_buffer < yp->buffer_alloc_raw + y_tot_sz)
+                        ? yp
+                        : rp;
+                    job->ref_idx_map[i]         = ridx;
+                    job->refs[ridx].pic_num     = pcs_list[i]->picture_number;
+                    job->refs[ridx].y_alloc_raw = yowner->buffer_alloc_raw;
+                    job->refs[ridx].y_alloc_sz  = (size_t)yowner->buffer_alloc_sz + (size_t)(yowner->buffer_alloc - yowner->buffer_alloc_raw);
+                    job->refs[ridx].alloc_raw   = rp->buffer_alloc_raw;
+                    job->refs[ridx].alloc_sz    = (size_t)rp->buffer_alloc_sz + (size_t)(rp->buffer_alloc - rp->buffer_alloc_raw);
+                    job->refs[ridx].y           = rp->y_buffer;
                     job->refs[ridx].y_stride = rp->y_stride;
                     job->refs[ridx].u        = rp->u_buffer;
                     job->refs[ridx].u_stride = rp->u_stride;
@@ -4247,10 +4261,24 @@ EbErrorType svt_av1_init_temporal_filtering(PictureParentControlSet** pcs_list, 
                         cur += c;
                     }
                 }
-                EbPictureBufferDesc* cpic = centre_pcs->enhanced_unscaled_pic;
+                const EbPictureBufferDesc* cpic = centre_pcs->enhanced_unscaled_pic;
+                const EbPictureBufferDesc* cyp  = (centre_pcs->y8b_wrapper && centre_pcs->y8b_wrapper->object_ptr)
+                    ? (const EbPictureBufferDesc*)((const EbBufferHeaderType*)centre_pcs->y8b_wrapper->object_ptr)->p_buffer
+                    : cpic;
+                const size_t cy_tot_sz = (cyp && cyp->buffer_alloc_raw)
+                    ? (size_t)cyp->buffer_alloc_sz + (size_t)(cyp->buffer_alloc - cyp->buffer_alloc_raw)
+                    : 0;
+                const EbPictureBufferDesc* cyowner = (cyp && cyp->buffer_alloc_raw && cpic->y_buffer >= cyp->buffer_alloc_raw &&
+                                                      cpic->y_buffer < cyp->buffer_alloc_raw + cy_tot_sz)
+                    ? cyp
+                    : cpic;
                 VkHybridMctfParams mp;
                 memset(&mp, 0, sizeof(mp));
                 mp.src.pic_num      = centre_pcs->picture_number;
+                mp.src.y_alloc_raw  = cyowner->buffer_alloc_raw;
+                mp.src.y_alloc_sz   = (size_t)cyowner->buffer_alloc_sz + (size_t)(cyowner->buffer_alloc - cyowner->buffer_alloc_raw);
+                mp.src.alloc_raw    = cpic->buffer_alloc_raw;
+                mp.src.alloc_sz     = (size_t)cpic->buffer_alloc_sz + (size_t)(cpic->buffer_alloc - cpic->buffer_alloc_raw);
                 mp.src.y            = cpic->y_buffer;
                 mp.src.y_stride     = cpic->y_stride;
                 mp.src.u            = cpic->u_buffer;

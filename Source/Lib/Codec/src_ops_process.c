@@ -29,6 +29,9 @@
 #include "intra_prediction.h"
 #include "motion_estimation.h"
 #include "vk_stage_prof.h"
+#if SVT_AV1_HAVE_VULKAN
+#include "vk_hybrid.h"
+#endif
 #include "enc_dec_results.h"
 #include "rd_cost.h"
 #include "rc_process.h"
@@ -1391,6 +1394,188 @@ static void tpl_dispenser_st(EncodeContext* enc_ctx, SequenceControlSet* scs, Pi
  ************************************************/
 
 #if CONFIG_ENABLE_TPL
+#if SVT_AV1_HAVE_VULKAN
+static bool vk_tpl_try_src_search_gpu(EncodeContext* enc_ctx, SequenceControlSet* scs,
+                                      PictureParentControlSet* pcs, int32_t qIndex) {
+    if (!scs->static_config.enable_vk_hybrid || !scs->static_config.enable_tpl_hybrid || !enc_ctx->vk_hybrid_ctx) {
+        return false;
+    }
+    if (pcs->tpl_src_data_ready != 0 || scs->tpl_lad_mg == 0 || !pcs->pa_me_data ||
+        !pcs->pa_me_data->tpl_src_stats_buffer) {
+        return false;
+    }
+    const TplControls* c = &pcs->tpl_ctrls;
+    if (c->dispenser_search_level != 0 || c->subsample_tx != 0 || c->pf_shape != N4_SHAPE ||
+        !c->use_sad_in_src_search || c->intra_mode_end != DC_PRED || c->subpel_depth != FULL_PEL ||
+        c->compute_rate != 0) {
+        return false;
+    }
+    EbPictureBufferDesc* input_pic = pcs->enhanced_pic;
+    if (!input_pic || input_pic->bit_depth != EB_EIGHT_BIT) {
+        return false;
+    }
+    const uint8_t disable_intra_pred = (uint8_t)(c->disable_intra_pred_nref &&
+                                                 (pcs->temporal_layer_index == pcs->hierarchical_levels));
+    const int aligned16_width = (pcs->aligned_width + 15) >> 4;
+    const uint32_t max_blocks = pcs->b64_total_count * 16u;
+    if (max_blocks == 0) {
+        return false;
+    }
+
+    VkHybridTplBlock*  blocks = (VkHybridTplBlock*)calloc(max_blocks, sizeof(VkHybridTplBlock));
+    VkHybridTplResult* results = (VkHybridTplResult*)malloc(max_blocks * sizeof(VkHybridTplResult));
+    if (!blocks || !results) {
+        free(blocks);
+        free(results);
+        return false;
+    }
+
+    VkHybridTplParams tp;
+    memset(&tp, 0, sizeof(tp));
+
+    const EbPictureBufferDesc* syp = (pcs->y8b_wrapper && pcs->y8b_wrapper->object_ptr)
+        ? (const EbPictureBufferDesc*)((const EbBufferHeaderType*)pcs->y8b_wrapper->object_ptr)->p_buffer
+        : input_pic;
+    const size_t sy_tot_sz = (syp && syp->buffer_alloc_raw)
+        ? (size_t)syp->buffer_alloc_sz + (size_t)(syp->buffer_alloc - syp->buffer_alloc_raw)
+        : 0;
+    const EbPictureBufferDesc* syowner = (syp && syp->buffer_alloc_raw && input_pic->y_buffer >= syp->buffer_alloc_raw &&
+                                          input_pic->y_buffer < syp->buffer_alloc_raw + sy_tot_sz)
+        ? syp
+        : input_pic;
+    tp.src.y_alloc_raw = syowner->buffer_alloc_raw;
+    tp.src.y_alloc_sz  = (size_t)syowner->buffer_alloc_sz + (size_t)(syowner->buffer_alloc - syowner->buffer_alloc_raw);
+    tp.src.y           = input_pic->y_buffer;
+    tp.src.y_stride    = (int32_t)input_pic->y_stride;
+    tp.src.max_width   = (int32_t)input_pic->max_width;
+    tp.src.max_height  = (int32_t)input_pic->max_height;
+    tp.src.border      = (int32_t)input_pic->border;
+    tp.width           = (int32_t)input_pic->width;
+    tp.height          = (int32_t)input_pic->height;
+    tp.max_width       = (int32_t)input_pic->max_width;
+    tp.max_height      = (int32_t)input_pic->max_height;
+    tp.disable_intra_pred = disable_intra_pred;
+    tp.round_fp[0]     = scs->enc_ctx->quants_8bit.y_round_fp[qIndex][0];
+    tp.round_fp[1]     = scs->enc_ctx->quants_8bit.y_round_fp[qIndex][1];
+    tp.quant_fp[0]     = scs->enc_ctx->quants_8bit.y_quant_fp[qIndex][0];
+    tp.quant_fp[1]     = scs->enc_ctx->quants_8bit.y_quant_fp[qIndex][1];
+    tp.dequant[0]      = scs->enc_ctx->deq_8bit.y_dequant_qtx[qIndex][0];
+    tp.dequant[1]      = scs->enc_ctx->deq_8bit.y_dequant_qtx[qIndex][1];
+
+    uint64_t ref_pocs[VK_TPL_MAX_REFS] = {0};
+    bool     ref_used[VK_TPL_MAX_REFS] = {false};
+    uint32_t num_blocks = 0;
+    const bool is_i_slice = (pcs->slice_type == I_SLICE);
+
+    for (uint32_t sb_index = 0; sb_index < pcs->b64_total_count; ++sb_index) {
+        const B64Geom* b64_geom = &scs->b64_geom[sb_index];
+        const MeSbResults* me_results = pcs->pa_me_data->me_results[sb_index];
+        for (uint32_t blk_index = 5; blk_index <= 20; ++blk_index) {
+            const uint32_t z_blk_index = tpl_blk_idx_tab[0][blk_index];
+            const CodedBlockStats* blk_stats_ptr = svt_aom_get_coded_blk_stats(z_blk_index);
+            const uint32_t mb_origin_x = b64_geom->org_x + blk_stats_ptr->org_x;
+            const uint32_t mb_origin_y = b64_geom->org_y + blk_stats_ptr->org_y;
+            if (mb_origin_x + 8u > input_pic->width || mb_origin_y + 8u > input_pic->height) {
+                continue;
+            }
+            VkHybridTplBlock* b = &blocks[num_blocks];
+            b->org_x     = (uint16_t)mb_origin_x;
+            b->org_y     = (uint16_t)mb_origin_y;
+            b->stats_idx = (uint32_t)((mb_origin_y >> 4) * (uint32_t)aligned16_width + (mb_origin_x >> 4));
+            b->num_cands = 0;
+
+            if (!is_i_slice) {
+                uint32_t me_mb_offset = tpl_blk_idx_tab[1][blk_index];
+                if (!pcs->enable_me_16x16) {
+                    me_mb_offset = (me_mb_offset - 1) / 4;
+                }
+                const MeCandidate* me_block_results =
+                    &me_results->me_candidate_array[me_mb_offset * pcs->pa_me_data->max_cand];
+                const uint8_t total_me_cnt = me_results->total_me_candidate_index[me_mb_offset];
+                for (uint32_t ci = 0; ci < total_me_cnt; ++ci) {
+                    const MeCandidate* me_cand = &me_block_results[ci];
+                    if (me_cand->direction > 1) {
+                        continue;
+                    }
+                    const uint32_t list_index    = me_cand->direction;
+                    const uint32_t ref_pic_index = (list_index == 0) ? me_cand->ref_idx_l0 : me_cand->ref_idx_l1;
+                    if (ref_pic_index >= 4u) {
+                        free(blocks);
+                        free(results);
+                        return false;
+                    }
+                    const int32_t ref_grp_idx = pcs->tpl_data.ref_tpl_group_idx[list_index][ref_pic_index];
+                    if (ref_grp_idx > 0 && pcs->tpl_data.base_pcs->tpl_valid_pic[ref_grp_idx] == 0) {
+                        continue;
+                    }
+                    const uint32_t slot = list_index * 4u + ref_pic_index;
+                    if (!ref_used[slot]) {
+                        const EbPictureBufferDesc* rpic =
+                            (const EbPictureBufferDesc*)pcs->tpl_data.tpl_ref_ds_ptr_array[list_index][ref_pic_index].picture_ptr;
+                        const EbObjectWrapper* rw = pcs->ref_pa_pic_ptr_array[list_index][ref_pic_index];
+                        const EbPaReferenceObject* ro = rw ? (const EbPaReferenceObject*)rw->object_ptr : NULL;
+                        if (!rpic || !ro || ro->input_padded_pic != rpic || !ro->y_alloc_raw) {
+                            free(blocks);
+                            free(results);
+                            return false;
+                        }
+                        tp.refs[slot].y_alloc_raw = ro->y_alloc_raw;
+                        tp.refs[slot].y_alloc_sz  = ro->y_alloc_sz;
+                        tp.refs[slot].y           = rpic->y_buffer;
+                        tp.refs[slot].y_stride    = (int32_t)rpic->y_stride;
+                        tp.refs[slot].max_width   = (int32_t)rpic->max_width;
+                        tp.refs[slot].max_height  = (int32_t)rpic->max_height;
+                        tp.refs[slot].border      = (int32_t)rpic->border;
+                        ref_pocs[slot] = pcs->tpl_data.tpl_ref_ds_ptr_array[list_index][ref_pic_index].picture_number;
+                        ref_used[slot] = true;
+                        tp.num_refs++;
+                    }
+                    if (b->num_cands >= VK_TPL_MAX_CANDS) {
+                        free(blocks);
+                        free(results);
+                        return false;
+                    }
+                    const uint32_t me_offset = me_mb_offset * pcs->pa_me_data->max_refs +
+                        (list_index ? pcs->pa_me_data->max_l0 : 0) + ref_pic_index;
+                    VkHybridTplCand* tc = &b->cands[b->num_cands++];
+                    tc->ref_slot = (uint8_t)slot;
+                    tc->rf_idx   = (uint8_t)(svt_get_ref_frame_type(list_index, ref_pic_index) - 1);
+                    tc->mv_x_fp  = me_results->me_mv_array[me_offset].x;
+                    tc->mv_y_fp  = me_results->me_mv_array[me_offset].y;
+                    tc->pad      = 0;
+                }
+            }
+            num_blocks++;
+        }
+    }
+
+    tp.blocks      = blocks;
+    tp.num_blocks  = num_blocks;
+    tp.out_results = results;
+
+    bool ok = vk_hybrid_tpl_src_search_frame((VkHybridContext*)enc_ctx->vk_hybrid_ctx, &tp);
+    if (ok) {
+        TplSrcStats* stats_buf = pcs->pa_me_data->tpl_src_stats_buffer;
+        for (uint32_t i = 0; i < num_blocks; ++i) {
+            const VkHybridTplResult* r = &results[i];
+            TplSrcStats* st = &stats_buf[blocks[i].stats_idx];
+            st->srcrf_rate      = 0;
+            st->srcrf_dist      = (r->best_mode == 1) ? r->srcrf_dist : 0;
+            st->mv.x            = (r->best_rf_idx >= 0) ? r->mv_x : 0;
+            st->mv.y            = (r->best_rf_idx >= 0) ? r->mv_y : 0;
+            st->best_rf_idx     = r->best_rf_idx;
+            st->ref_frame_poc   = (r->best_rf_idx >= 0) ? ref_pocs[(r->best_rf_idx < 4) ? r->best_rf_idx : (r->best_rf_idx)] : 0;
+            st->best_mode       = (r->best_mode == 1) ? NEWMV : DC_PRED;
+            st->best_intra_mode = DC_PRED;
+        }
+        pcs->tpl_src_data_ready = 1;
+    }
+    free(blocks);
+    free(results);
+    return ok;
+}
+#endif // SVT_AV1_HAVE_VULKAN
+
 static void tpl_mc_flow_dispenser(EncodeContext* enc_ctx, SequenceControlSet* scs, int32_t* base_rdmult,
                                   PictureParentControlSet* pcs, int32_t frame_idx,
                                   SourceBasedOperationsContext* context_ptr) {
@@ -1421,6 +1606,10 @@ static void tpl_mc_flow_dispenser(EncodeContext* enc_ctx, SequenceControlSet* sc
     }
     *base_rdmult = svt_aom_compute_rd_mult_based_on_qindex(EB_EIGHT_BIT, pcs->update_type, qIndex) /
         TPL_RDMULT_SCALING_FACTOR;
+
+#if SVT_AV1_HAVE_VULKAN
+    vk_tpl_try_src_search_gpu(enc_ctx, scs, pcs, qIndex);
+#endif
 
     {
         {

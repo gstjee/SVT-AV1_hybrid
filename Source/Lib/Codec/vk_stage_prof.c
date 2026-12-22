@@ -1,5 +1,7 @@
 #include "vk_stage_prof.h"
 
+#ifdef SVT_ENABLE_STAGE_PROF
+
 uint64_t g_svt_prof_ns[SVT_PROF_COUNT];
 uint64_t g_svt_prof_calls[SVT_PROF_COUNT];
 int      g_svt_prof_enabled = -1;
@@ -59,3 +61,5 @@ void svt_stage_prof_init(void) {
         atexit(svt_stage_prof_print);
     }
 }
+
+#endif // SVT_ENABLE_STAGE_PROF

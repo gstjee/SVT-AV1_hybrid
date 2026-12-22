@@ -4660,6 +4660,7 @@ static void copy_api_from_app(SequenceControlSet* scs, EbSvtAv1EncConfiguration*
     scs->static_config.enable_pa_hybrid         = config_struct->enable_pa_hybrid;
     scs->static_config.enable_me_hybrid         = config_struct->enable_me_hybrid;
     scs->static_config.enable_mctf_hybrid       = config_struct->enable_mctf_hybrid;
+    scs->static_config.enable_tpl_hybrid        = config_struct->enable_tpl_hybrid;
     scs->static_config.enable_wiener_hybrid     = config_struct->enable_wiener_hybrid;
     scs->static_config.enable_dlf_hybrid        = config_struct->enable_dlf_hybrid;
     scs->static_config.enable_sgr_hybrid        = config_struct->enable_sgr_hybrid;

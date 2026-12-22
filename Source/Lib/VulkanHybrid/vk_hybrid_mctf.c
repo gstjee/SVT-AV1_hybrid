@@ -7,6 +7,7 @@
  */
 #include "vk_hybrid_internal.h"
 #include "mctf_subpel_spv.h"
+#include "mctf_sharp_err32_spv.h"
 #include "mctf_mc_filt_spv.h"
 
 #include <stdio.h>
@@ -222,6 +223,10 @@ bool vk_hybrid_mctf_init(VkHybridContext* ctx) {
         return true;
     }
 
+    if (!ctx->has_ext_mem_host || !ctx->has_bda) {
+        return false;
+    }
+
     // Subpel: 3 storage buffers + 1 uniform LUT buffer
     VkDescriptorSetLayoutBinding b_sub[4];
     memset(b_sub, 0, sizeof(b_sub));
@@ -286,9 +291,15 @@ bool vk_hybrid_mctf_init(VkHybridContext* ctx) {
     st->ds_filt   = sets[1];
 
     if (!create_ubo_luts(ctx, &st->buf_luts) ||
+        !vk_hybrid_ensure_buffer(ctx, &st->buf_ref_y_bda, (VkDeviceSize)VK_MCTF_CACHE_SLOTS * sizeof(uint64_t)) ||
+        !vk_hybrid_ensure_buffer(ctx, &st->buf_ref_u_bda, (VkDeviceSize)VK_MCTF_CACHE_SLOTS * sizeof(uint64_t)) ||
+        !vk_hybrid_ensure_buffer(ctx, &st->buf_ref_v_bda, (VkDeviceSize)VK_MCTF_CACHE_SLOTS * sizeof(uint64_t)) ||
         !create_compute_pipeline(ctx->device, st->dsl_subpel, sizeof(MctfSubpelPC),
                                  mctf_subpel_spv, sizeof(mctf_subpel_spv),
                                  &st->pl_subpel, &st->pipe_subpel) ||
+        !create_compute_pipeline(ctx->device, st->dsl_subpel, sizeof(MctfSubpelPC),
+                                 mctf_sharp_err32_spv, sizeof(mctf_sharp_err32_spv),
+                                 &st->pl_subpel, &st->pipe_sharp_err32) ||
         !create_compute_pipeline(ctx->device, st->dsl_filt, sizeof(MctfFiltPC),
                                  mctf_mc_filt_spv, sizeof(mctf_mc_filt_spv),
                                  &st->pl_filt, &st->pipe_filt)) {
@@ -304,9 +315,9 @@ bool vk_hybrid_mctf_init(VkHybridContext* ctx) {
 void vk_hybrid_mctf_destroy(VkHybridContext* ctx) {
     VkHybridMctfState* st = &ctx->mctf;
     if (ctx->device != VK_NULL_HANDLE) {
-        vk_hybrid_destroy_buffer(ctx, &st->buf_pool_y);
-        vk_hybrid_destroy_buffer(ctx, &st->buf_pool_u);
-        vk_hybrid_destroy_buffer(ctx, &st->buf_pool_v);
+        vk_hybrid_destroy_buffer(ctx, &st->buf_ref_y_bda);
+        vk_hybrid_destroy_buffer(ctx, &st->buf_ref_u_bda);
+        vk_hybrid_destroy_buffer(ctx, &st->buf_ref_v_bda);
         vk_hybrid_destroy_buffer(ctx, &st->buf_luts);
         vk_hybrid_destroy_buffer(ctx, &st->buf_tasks);
         vk_hybrid_destroy_buffer(ctx, &st->buf_results);
@@ -315,6 +326,7 @@ void vk_hybrid_mctf_destroy(VkHybridContext* ctx) {
         vk_hybrid_destroy_buffer(ctx, &st->buf_out_u);
         vk_hybrid_destroy_buffer(ctx, &st->buf_out_v);
         if (st->pipe_subpel) vkDestroyPipeline(ctx->device, st->pipe_subpel, NULL);
+        if (st->pipe_sharp_err32) vkDestroyPipeline(ctx->device, st->pipe_sharp_err32, NULL);
         if (st->pipe_filt) vkDestroyPipeline(ctx->device, st->pipe_filt, NULL);
         if (st->pl_subpel) vkDestroyPipelineLayout(ctx->device, st->pl_subpel, NULL);
         if (st->pl_filt) vkDestroyPipelineLayout(ctx->device, st->pl_filt, NULL);
@@ -325,97 +337,49 @@ void vk_hybrid_mctf_destroy(VkHybridContext* ctx) {
     memset(st, 0, sizeof(*st));
 }
 
-static void upload_frame_to_slot(VkHybridMctfState* st, uint32_t slot, const VkHybridMctfFrame* f,
-                                 int32_t frame_w, int32_t frame_h, bool upload_chroma) {
-    const int32_t max_yw = frame_w + 2 * VK_MCTF_PAD_Y;
-    const int32_t max_yh = frame_h + 2 * VK_MCTF_PAD_Y;
-    const int32_t copy_yw = (st->slot_mi_cols_px + 2 * VK_MCTF_PAD_Y < max_yw) ? (st->slot_mi_cols_px + 2 * VK_MCTF_PAD_Y) : max_yw;
-    const int32_t copy_yh = (st->slot_mi_rows_px + 2 * VK_MCTF_PAD_Y < max_yh) ? (st->slot_mi_rows_px + 2 * VK_MCTF_PAD_Y) : max_yh;
-    uint8_t* dst_y = (uint8_t*)st->buf_pool_y.mapped + (size_t)slot * (size_t)st->slot_y_stride * (size_t)st->slot_y_height;
-    const uint8_t* src_y = f->y - VK_MCTF_PAD_Y * f->y_stride - VK_MCTF_PAD_Y;
-    for (int32_t r = 0; r < copy_yh; r++) {
-        memcpy(dst_y + (size_t)r * (size_t)st->slot_y_stride,
-               src_y + (size_t)r * (size_t)f->y_stride,
-               (size_t)copy_yw);
+static bool resolve_frame_bda(VkHybridContext* ctx, const VkHybridMctfFrame* f, bool need_chroma,
+                              bool* pinned, uint64_t* out_y_bda, uint64_t* out_u_bda, uint64_t* out_v_bda) {
+    if ((f->y_stride & 3) != 0 || (f->u_stride & 3) != 0 || (f->v_stride & 3) != 0 || f->u_stride != f->v_stride) {
+        return false;
     }
-
-    if (upload_chroma) {
-        const int32_t max_cw = (frame_w >> 1) + 2 * VK_MCTF_PAD_C;
-        const int32_t max_ch = (frame_h >> 1) + 2 * VK_MCTF_PAD_C;
-        const int32_t copy_cw = ((st->slot_mi_cols_px >> 1) + 2 * VK_MCTF_PAD_C < max_cw) ? ((st->slot_mi_cols_px >> 1) + 2 * VK_MCTF_PAD_C) : max_cw;
-        const int32_t copy_ch = ((st->slot_mi_rows_px >> 1) + 2 * VK_MCTF_PAD_C < max_ch) ? ((st->slot_mi_rows_px >> 1) + 2 * VK_MCTF_PAD_C) : max_ch;
-        size_t c_slot_sz = (size_t)st->slot_c_stride * (size_t)st->slot_c_height;
-        uint8_t* dst_u = (uint8_t*)st->buf_pool_u.mapped + (size_t)slot * c_slot_sz;
-        uint8_t* dst_v = (uint8_t*)st->buf_pool_v.mapped + (size_t)slot * c_slot_sz;
-        const uint8_t* src_u = f->u - VK_MCTF_PAD_C * f->u_stride - VK_MCTF_PAD_C;
-        const uint8_t* src_v = f->v - VK_MCTF_PAD_C * f->v_stride - VK_MCTF_PAD_C;
-        for (int32_t r = 0; r < copy_ch; r++) {
-            memcpy(dst_u + (size_t)r * (size_t)st->slot_c_stride,
-                   src_u + (size_t)r * (size_t)f->u_stride,
-                   (size_t)copy_cw);
-            memcpy(dst_v + (size_t)r * (size_t)st->slot_c_stride,
-                   src_v + (size_t)r * (size_t)f->v_stride,
-                   (size_t)copy_cw);
+    const uint8_t* y_orig = f->y - (ptrdiff_t)VK_MCTF_PAD_Y * (ptrdiff_t)f->y_stride - VK_MCTF_PAD_Y;
+    const uint8_t* y_raw  = f->y_alloc_raw ? f->y_alloc_raw : f->alloc_raw;
+    const size_t   y_sz   = f->y_alloc_raw ? f->y_alloc_sz : f->alloc_sz;
+    bool hit = false;
+    if (!vk_hybrid_resolve_host_bda(ctx, y_raw, y_sz, y_orig, pinned, out_y_bda, &hit)) {
+        return false;
+    }
+    if (hit) ctx->stats.mctf_cache_hits++; else ctx->stats.mctf_cache_misses++;
+    if (need_chroma) {
+        const uint8_t* u_orig = f->u - (ptrdiff_t)VK_MCTF_PAD_C * (ptrdiff_t)f->u_stride - VK_MCTF_PAD_C;
+        const uint8_t* v_orig = f->v - (ptrdiff_t)VK_MCTF_PAD_C * (ptrdiff_t)f->v_stride - VK_MCTF_PAD_C;
+        if (!vk_hybrid_resolve_host_bda(ctx, f->alloc_raw, f->alloc_sz, u_orig, pinned, out_u_bda, &hit)) {
+            return false;
         }
-    }
-}
-
-static uint32_t cache_get_or_upload(VkHybridContext* ctx, const VkHybridMctfFrame* f,
-                                    int32_t frame_w, int32_t frame_h, bool upload_chroma, const bool* pinned) {
-    VkHybridMctfState* st = &ctx->mctf;
-    st->lru_clock++;
-    for (uint32_t i = 0; i < VK_MCTF_CACHE_SLOTS; i++) {
-        if (st->cache[i].valid && st->cache[i].pic_num == f->pic_num) {
-            st->cache[i].last_use = st->lru_clock;
-            ctx->stats.mctf_cache_hits++;
-            return i;
+        if (hit) ctx->stats.mctf_cache_hits++; else ctx->stats.mctf_cache_misses++;
+        if (!vk_hybrid_resolve_host_bda(ctx, f->alloc_raw, f->alloc_sz, v_orig, pinned, out_v_bda, &hit)) {
+            return false;
         }
+        if (hit) ctx->stats.mctf_cache_hits++; else ctx->stats.mctf_cache_misses++;
+    } else {
+        *out_u_bda = 0;
+        *out_v_bda = 0;
     }
-    // Evict invalid slot first, otherwise oldest unpinned slot
-    uint32_t victim = UINT32_MAX;
-    uint64_t best_lu = UINT64_MAX;
-    for (uint32_t i = 0; i < VK_MCTF_CACHE_SLOTS; i++) {
-        if (pinned && pinned[i]) continue;
-        if (!st->cache[i].valid) {
-            victim = i;
-            break;
-        }
-        if (st->cache[i].last_use < best_lu) {
-            best_lu = st->cache[i].last_use;
-            victim  = i;
-        }
-    }
-    if (victim == UINT32_MAX) {
-        return UINT32_MAX;
-    }
-    upload_frame_to_slot(st, victim, f, frame_w, frame_h, upload_chroma);
-    st->cache[victim].valid    = true;
-    st->cache[victim].pic_num  = f->pic_num;
-    st->cache[victim].last_use = st->lru_clock;
-    ctx->stats.mctf_cache_misses++;
-    return victim;
-}
-
-static void cache_invalidate(VkHybridMctfState* st, uint64_t pic_num) {
-    for (uint32_t i = 0; i < VK_MCTF_CACHE_SLOTS; i++) {
-        if (st->cache[i].valid && st->cache[i].pic_num == pic_num) {
-            st->cache[i].valid = false;
-        }
-    }
+    return true;
 }
 
 static void update_descriptors(VkHybridContext* ctx) {
     VkHybridMctfState* st = &ctx->mctf;
     VkDescriptorBufferInfo bi_sub[4] = {
-        {st->buf_pool_y.buf, 0, VK_WHOLE_SIZE},
+        {st->buf_ref_y_bda.buf, 0, VK_WHOLE_SIZE},
         {st->buf_tasks.buf, 0, VK_WHOLE_SIZE},
         {st->buf_results.buf, 0, VK_WHOLE_SIZE},
         {st->buf_luts.buf, 0, sizeof(MctfLuts)},
     };
     VkDescriptorBufferInfo bi_filt[10] = {
-        {st->buf_pool_y.buf, 0, VK_WHOLE_SIZE},
-        {st->buf_pool_u.buf, 0, VK_WHOLE_SIZE},
-        {st->buf_pool_v.buf, 0, VK_WHOLE_SIZE},
+        {st->buf_ref_y_bda.buf, 0, VK_WHOLE_SIZE},
+        {st->buf_ref_u_bda.buf, 0, VK_WHOLE_SIZE},
+        {st->buf_ref_v_bda.buf, 0, VK_WHOLE_SIZE},
         {st->buf_tasks.buf, 0, VK_WHOLE_SIZE},
         {st->buf_results.buf, 0, VK_WHOLE_SIZE},
         {st->buf_sb_ranges.buf, 0, VK_WHOLE_SIZE},
@@ -453,8 +417,15 @@ bool vk_hybrid_mctf_filter_frame(VkHybridContext* ctx, const VkHybridMctfParams*
     if (p->src.border < VK_MCTF_PAD_Y) {
         return false;
     }
+    const int32_t stride_y = p->src.y_stride;
+    const int32_t stride_c = p->src.u_stride;
+    const bool    need_c   = (p->tf_chroma != 0u);
+    if ((stride_y & 3) != 0 || (stride_c & 3) != 0 || p->src.u_stride != p->src.v_stride) {
+        return false;
+    }
     for (int32_t i = 0; i < p->num_refs; i++) {
-        if (p->refs[i].border < VK_MCTF_PAD_Y) {
+        if (p->refs[i].border < VK_MCTF_PAD_Y || p->refs[i].y_stride != stride_y ||
+            p->refs[i].u_stride != stride_c || p->refs[i].v_stride != stride_c) {
             return false;
         }
     }
@@ -471,35 +442,15 @@ bool vk_hybrid_mctf_filter_frame(VkHybridContext* ctx, const VkHybridMctfParams*
         return false;
     }
 
-    const int32_t num_sbs = p->blk_cols * p->blk_rows;
-    const int32_t out_y_w = p->blk_cols * 64;
-    const int32_t out_y_h = p->blk_rows * 64;
-    const int32_t out_c_w = p->blk_cols * 32;
-    const int32_t out_c_h = p->blk_rows * 32;
+    const int32_t num_sbs      = p->blk_cols * p->blk_rows;
+    const int32_t out_y_w      = p->blk_cols * 64;
+    const int32_t out_y_h      = p->blk_rows * 64;
+    const int32_t out_c_w      = p->blk_cols * 32;
+    const int32_t out_c_h      = p->blk_rows * 32;
     const int32_t out_y_stride = align4(out_y_w);
     const int32_t out_c_stride = align4(out_c_w);
     const int32_t out_y_bytes  = out_y_stride * out_y_h;
     const int32_t out_c_bytes  = out_c_stride * out_c_h;
-
-    if (st->slot_mi_cols_px != out_y_w || st->slot_mi_rows_px != out_y_h) {
-        st->slot_mi_cols_px = out_y_w;
-        st->slot_mi_rows_px = out_y_h;
-        st->slot_y_stride   = align4(out_y_w + 2 * VK_MCTF_PAD_Y + VK_MCTF_EXTRA_ROW_BYTES);
-        st->slot_y_height   = out_y_h + 2 * VK_MCTF_PAD_Y + VK_MCTF_EXTRA_ROWS;
-        st->slot_c_stride   = align4(out_c_w + 2 * VK_MCTF_PAD_C + VK_MCTF_EXTRA_ROW_BYTES);
-        st->slot_c_height   = out_c_h + 2 * VK_MCTF_PAD_C + VK_MCTF_EXTRA_ROWS;
-        memset(st->cache, 0, sizeof(st->cache));
-
-        VkDeviceSize pool_y_sz = (VkDeviceSize)VK_MCTF_CACHE_SLOTS * (VkDeviceSize)st->slot_y_stride * (VkDeviceSize)st->slot_y_height;
-        VkDeviceSize pool_c_sz = (VkDeviceSize)VK_MCTF_CACHE_SLOTS * (VkDeviceSize)st->slot_c_stride * (VkDeviceSize)st->slot_c_height;
-        if (!vk_hybrid_ensure_buffer(ctx, &st->buf_pool_y, pool_y_sz) ||
-            !vk_hybrid_ensure_buffer(ctx, &st->buf_pool_u, pool_c_sz) ||
-            !vk_hybrid_ensure_buffer(ctx, &st->buf_pool_v, pool_c_sz)) {
-            pthread_mutex_unlock(&ctx->lock);
-            return false;
-        }
-        st->descriptors_dirty = true;
-    }
 
     if (p->num_tasks > st->cap_tasks) {
         int32_t cap = p->num_tasks + 1024;
@@ -537,40 +488,22 @@ bool vk_hybrid_mctf_filter_frame(VkHybridContext* ctx, const VkHybridMctfParams*
 
     double t0 = ctx->enable_stats ? vk_hybrid_now_ms() : 0.0;
 
-    // 1. Populate cache slots (pin all frames used by this dispatch)
-    bool     pinned[VK_MCTF_CACHE_SLOTS] = {false};
-    uint32_t ref_slots[VK_MCTF_CACHE_SLOTS];
+    // 1. Zero-copy import host picture buffers and fill tiny BDA pointer tables
+    bool      pinned[VK_HOST_IMPORT_SLOTS] = {false};
+    uint64_t* y_bdas                       = (uint64_t*)st->buf_ref_y_bda.mapped;
+    uint64_t* u_bdas                       = (uint64_t*)st->buf_ref_u_bda.mapped;
+    uint64_t* v_bdas                       = (uint64_t*)st->buf_ref_v_bda.mapped;
+    const uint32_t src_slot                = (uint32_t)p->num_refs;
 
-    // Pre-pin existing hits so nothing in this batch gets evicted
-    for (uint32_t s = 0; s < VK_MCTF_CACHE_SLOTS; s++) {
-        if (!st->cache[s].valid) continue;
-        if (st->cache[s].pic_num == p->src.pic_num) {
-            pinned[s] = true;
-            continue;
-        }
-        for (int32_t i = 0; i < p->num_refs; i++) {
-            if (st->cache[s].pic_num == p->refs[i].pic_num) {
-                pinned[s] = true;
-                break;
-            }
-        }
-    }
-
-    uint32_t src_slot = cache_get_or_upload(ctx, &p->src, p->width, p->height, true, pinned);
-    if (src_slot == UINT32_MAX) {
+    if (!resolve_frame_bda(ctx, &p->src, need_c, pinned, &y_bdas[src_slot], &u_bdas[src_slot], &v_bdas[src_slot])) {
         pthread_mutex_unlock(&ctx->lock);
         return false;
     }
-    pinned[src_slot] = true;
-
     for (int32_t i = 0; i < p->num_refs; i++) {
-        uint32_t rs = cache_get_or_upload(ctx, &p->refs[i], p->width, p->height, true, pinned);
-        if (rs == UINT32_MAX) {
+        if (!resolve_frame_bda(ctx, &p->refs[i], need_c, pinned, &y_bdas[i], &u_bdas[i], &v_bdas[i])) {
             pthread_mutex_unlock(&ctx->lock);
             return false;
         }
-        pinned[rs]   = true;
-        ref_slots[i] = rs;
     }
 
     // 2. Pack tasks & sb_ranges
@@ -579,7 +512,7 @@ bool vk_hybrid_mctf_filter_frame(VkHybridContext* ctx, const VkHybridMctfParams*
         const VkHybridMctfRefTask* src_t = &p->tasks[i];
         int32_t* o = dst_tasks + (size_t)i * VK_MCTF_TASK_INTS;
         o[0] = src_t->sb_idx;
-        o[1] = (int32_t)ref_slots[src_t->ref_idx];
+        o[1] = src_t->ref_idx;
         o[2] = (int32_t)pack_mv_i16(src_t->mv64[0], src_t->mv64[1]);
         for (int k = 0; k < 4; k++) {
             o[3 + k] = (int32_t)pack_mv_i16(src_t->mv32[k][0], src_t->mv32[k][1]);
@@ -615,8 +548,8 @@ bool vk_hybrid_mctf_filter_frame(VkHybridContext* ctx, const VkHybridMctfParams*
     pc_sub.height           = p->height;
     pc_sub.mi_cols_px       = p->mi_cols_px;
     pc_sub.mi_rows_px       = p->mi_rows_px;
-    pc_sub.slot_y_stride    = st->slot_y_stride;
-    pc_sub.slot_y_height    = st->slot_y_height;
+    pc_sub.slot_y_stride    = stride_y;
+    pc_sub.slot_y_height    = p->height + 2 * VK_MCTF_PAD_Y;
     pc_sub.pad_y            = VK_MCTF_PAD_Y;
     pc_sub.blk_cols         = p->blk_cols;
     pc_sub.pred_err_32_th   = p->pred_err_32_th;
@@ -625,6 +558,20 @@ bool vk_hybrid_mctf_filter_frame(VkHybridContext* ctx, const VkHybridMctfParams*
     pc_sub.quarter_pel_mode = p->quarter_pel_mode;
 
     vkCmdBindPipeline(ctx->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, st->pipe_subpel);
+    vkCmdBindDescriptorSets(ctx->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, st->pl_subpel, 0, 1, &st->ds_subpel, 0, NULL);
+    vkCmdPushConstants(ctx->cmd_buf, st->pl_subpel, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc_sub), &pc_sub);
+    vkCmdDispatch(ctx->cmd_buf, (uint32_t)p->num_tasks, 1, 1);
+
+    VkMemoryBarrier mb0 = {0};
+    mb0.sType           = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    mb0.srcAccessMask   = VK_ACCESS_SHADER_WRITE_BIT;
+    mb0.dstAccessMask   = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    vkCmdPipelineBarrier(ctx->cmd_buf,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         0, 1, &mb0, 0, NULL, 0, NULL);
+
+    vkCmdBindPipeline(ctx->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, st->pipe_sharp_err32);
     vkCmdBindDescriptorSets(ctx->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, st->pl_subpel, 0, 1, &st->ds_subpel, 0, NULL);
     vkCmdPushConstants(ctx->cmd_buf, st->pl_subpel, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc_sub), &pc_sub);
     vkCmdDispatch(ctx->cmd_buf, (uint32_t)p->num_tasks, 1, 1);
@@ -647,10 +594,10 @@ bool vk_hybrid_mctf_filter_frame(VkHybridContext* ctx, const VkHybridMctfParams*
     pc_filt.src_slot      = src_slot;
     pc_filt.mi_cols_px    = p->mi_cols_px;
     pc_filt.mi_rows_px    = p->mi_rows_px;
-    pc_filt.slot_y_stride = st->slot_y_stride;
-    pc_filt.slot_y_height = st->slot_y_height;
-    pc_filt.slot_c_stride = st->slot_c_stride;
-    pc_filt.slot_c_height = st->slot_c_height;
+    pc_filt.slot_y_stride = stride_y;
+    pc_filt.slot_y_height = p->height + 2 * VK_MCTF_PAD_Y;
+    pc_filt.slot_c_stride = stride_c;
+    pc_filt.slot_c_height = (p->height >> 1) + 2 * VK_MCTF_PAD_C;
     pc_filt.pad_y         = VK_MCTF_PAD_Y;
     pc_filt.pad_c         = VK_MCTF_PAD_C;
     pc_filt.blk_cols      = p->blk_cols;
@@ -723,9 +670,6 @@ bool vk_hybrid_mctf_filter_frame(VkHybridContext* ctx, const VkHybridMctfParams*
                    (size_t)out_c_w);
         }
     }
-
-    // Invalidate center frame because dst mutated enhanced_unscaled_pic in place
-    cache_invalidate(st, p->src.pic_num);
 
     double t3 = ctx->enable_stats ? vk_hybrid_now_ms() : 0.0;
     if (ctx->enable_stats) {

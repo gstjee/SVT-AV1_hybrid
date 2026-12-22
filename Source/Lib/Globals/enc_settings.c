@@ -1084,6 +1084,7 @@ EbErrorType svt_av1_set_default_params(EbSvtAv1EncConfiguration* config_ptr) {
     config_ptr->enable_pa_hybrid         = false;
     config_ptr->enable_me_hybrid         = false;
     config_ptr->enable_mctf_hybrid       = false;
+    config_ptr->enable_tpl_hybrid        = false;
     config_ptr->enable_wiener_hybrid     = false;
     config_ptr->enable_dlf_hybrid        = false;
     config_ptr->enable_sgr_hybrid        = false;
@@ -2578,6 +2579,7 @@ EB_API EbErrorType svt_av1_enc_parse_parameter(EbSvtAv1EncConfiguration* config_
         {"enable-pa-hybrid", &config_struct->enable_pa_hybrid},
         {"enable-me-hybrid", &config_struct->enable_me_hybrid},
         {"enable-mctf-hybrid", &config_struct->enable_mctf_hybrid},
+        {"enable-tpl-hybrid", &config_struct->enable_tpl_hybrid},
         {"enable-wiener-hybrid", &config_struct->enable_wiener_hybrid},
         {"enable-dlf-hybrid", &config_struct->enable_dlf_hybrid},
         {"enable-sgr-hybrid", &config_struct->enable_sgr_hybrid},

@@ -6,6 +6,7 @@
 #define VK_HYBRID_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -68,6 +69,10 @@ bool vk_hybrid_cdef_search_frame(VkHybridContext* ctx, const VkHybridCdefParams*
 
 typedef struct VkHybridMctfFrame {
     uint64_t       pic_num;
+    const uint8_t* y_alloc_raw; // optional 4 KiB-aligned base owning y (when split from uv via noy8b)
+    size_t         y_alloc_sz;
+    const uint8_t* alloc_raw;   // optional 4 KiB-aligned base owning uv (and y when combined)
+    size_t         alloc_sz;
     const uint8_t* y;
     int32_t        y_stride;
     const uint8_t* u;
@@ -119,6 +124,67 @@ typedef struct VkHybridMctfParams {
 // Execute fused bit-exact 8-bit MCTF (subpel + MULTITAP_SHARP MC + planewise filter + OD_DIVU)
 // for an entire altref frame in 1 command buffer submission.
 bool vk_hybrid_mctf_filter_frame(VkHybridContext* ctx, const VkHybridMctfParams* p);
+
+// ---------------- TPL Source Search Offload (Preset 5: 16x16 full-pel DC+Inter SAD + N4 DCT + quant_fp) ----------------
+
+#define VK_TPL_MAX_REFS 8
+#define VK_TPL_MAX_CANDS 8
+
+typedef struct VkHybridTplRef {
+    const uint8_t* y_alloc_raw; // optional 4 KiB-aligned base owning y
+    size_t         y_alloc_sz;
+    const uint8_t* y;
+    int32_t        y_stride;
+    int32_t        max_width;
+    int32_t        max_height;
+    int32_t        border;
+} VkHybridTplRef;
+
+typedef struct VkHybridTplCand {
+    uint8_t ref_slot; // 0..7 (list_index * 4 + ref_pic_index)
+    uint8_t rf_idx;   // svt_get_ref_frame_type(list_index, ref_pic_index) - 1
+    int16_t mv_x_fp;  // full-pel MV x before * 8 and clamp
+    int16_t mv_y_fp;  // full-pel MV y before * 8 and clamp
+    int16_t pad;
+} VkHybridTplCand;
+
+typedef struct VkHybridTplBlock {
+    uint16_t        org_x;
+    uint16_t        org_y;
+    uint32_t        num_cands;
+    uint32_t        stats_idx; // (org_y >> 4) * aligned16_width + (org_x >> 4)
+    uint32_t        pad;
+    VkHybridTplCand cands[VK_TPL_MAX_CANDS];
+} VkHybridTplBlock;
+
+typedef struct VkHybridTplResult {
+    int64_t srcrf_dist;
+    int16_t mv_x;        // 1/8-pel
+    int16_t mv_y;        // 1/8-pel
+    int32_t best_rf_idx;
+    uint8_t best_mode;   // 0 = DC_PRED, 1 = NEWMV
+    uint8_t pad[7];
+} VkHybridTplResult;
+
+typedef struct VkHybridTplParams {
+    VkHybridTplRef          src;
+    VkHybridTplRef          refs[VK_TPL_MAX_REFS];
+    uint32_t                num_refs;
+    int32_t                 width;
+    int32_t                 height;
+    int32_t                 max_width;
+    int32_t                 max_height;
+    uint32_t                disable_intra_pred;
+    int16_t                 round_fp[2];
+    int16_t                 quant_fp[2];
+    int16_t                 dequant[2];
+    const VkHybridTplBlock* blocks;
+    uint32_t                num_blocks;
+    VkHybridTplResult*      out_results; // [num_blocks]
+} VkHybridTplParams;
+
+// Execute bit-exact 8-bit TPL Preset-5 source-search for an entire frame in 1 dispatch.
+bool vk_hybrid_tpl_src_search_frame(VkHybridContext* ctx, const VkHybridTplParams* p);
 
 #ifdef __cplusplus
 }

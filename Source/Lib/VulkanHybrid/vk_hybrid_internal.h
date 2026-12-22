@@ -36,15 +36,27 @@ typedef struct VkHybridStats {
     double   mctf_gpu_ms;
     double   mctf_wait_ms;
     double   mctf_readback_ms;
+
+    uint64_t tpl_dispatches;
+    uint64_t tpl_blocks;
+    double   tpl_upload_ms;
+    double   tpl_gpu_ms;
+    double   tpl_wait_ms;
+    double   tpl_readback_ms;
 } VkHybridStats;
 
 #define VK_MCTF_CACHE_SLOTS 32
+#define VK_HOST_IMPORT_SLOTS 256
 
-typedef struct VkHybridMctfCacheSlot {
-    bool     valid;
-    uint64_t pic_num;
-    uint64_t last_use;
-} VkHybridMctfCacheSlot;
+typedef struct VkHybridImportedBuf {
+    bool           valid;
+    const uint8_t* alloc_raw;
+    size_t         alloc_sz;
+    VkBuffer       buf;
+    VkDeviceMemory mem;
+    uint64_t       bda;
+    uint64_t       last_use;
+} VkHybridImportedBuf;
 
 typedef struct VkHybridMctfState {
     bool                  ready;
@@ -52,6 +64,7 @@ typedef struct VkHybridMctfState {
     VkDescriptorSetLayout dsl_subpel;
     VkPipelineLayout      pl_subpel;
     VkPipeline            pipe_subpel;
+    VkPipeline            pipe_sharp_err32;
     VkDescriptorSet       ds_subpel;
 
     VkDescriptorSetLayout dsl_filt;
@@ -59,18 +72,10 @@ typedef struct VkHybridMctfState {
     VkPipeline            pipe_filt;
     VkDescriptorSet       ds_filt;
 
-    // Frame cache pool (all slots contiguous in unified memory)
-    VkHybridBuffer buf_pool_y;
-    VkHybridBuffer buf_pool_u;
-    VkHybridBuffer buf_pool_v;
-    int32_t        slot_mi_cols_px;
-    int32_t        slot_mi_rows_px;
-    int32_t        slot_y_stride;
-    int32_t        slot_y_height;
-    int32_t        slot_c_stride;
-    int32_t        slot_c_height;
-    VkHybridMctfCacheSlot cache[VK_MCTF_CACHE_SLOTS];
-    uint64_t       lru_clock;
+    // Tiny per-dispatch BDA tables (32 * uint64_t = 256 B each)
+    VkHybridBuffer buf_ref_y_bda;
+    VkHybridBuffer buf_ref_u_bda;
+    VkHybridBuffer buf_ref_v_bda;
 
     // Per-dispatch buffers
     VkHybridBuffer buf_luts;
@@ -86,6 +91,21 @@ typedef struct VkHybridMctfState {
     int32_t        cap_out_c_bytes;
     bool           descriptors_dirty;
 } VkHybridMctfState;
+
+typedef struct VkHybridTplState {
+    bool                  ready;
+    VkDescriptorPool      desc_pool;
+    VkDescriptorSetLayout dsl;
+    VkPipelineLayout      pl;
+    VkPipeline            pipe;
+    VkDescriptorSet       ds;
+
+    VkHybridBuffer buf_ref_y_bda; // (VK_TPL_MAX_REFS + 1) * uint64_t
+    VkHybridBuffer buf_blocks;
+    VkHybridBuffer buf_results;
+    uint32_t       cap_blocks;
+    bool           descriptors_dirty;
+} VkHybridTplState;
 
 typedef struct VkHybridCdefState {
     bool                  ready;
@@ -133,16 +153,30 @@ struct VkHybridContext {
     bool             enable_stats;
     bool             has_int64;
     bool             has_int8_ssbo;
+    bool             has_ext_mem_host;
+    bool             has_bda;
+    VkDeviceSize     ext_mem_host_align;
+    PFN_vkGetMemoryHostPointerPropertiesEXT pfn_get_host_ptr_props;
+    PFN_vkGetBufferDeviceAddress            pfn_get_buf_addr;
     char             device_name[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE];
 
     VkPhysicalDeviceMemoryProperties mem_props;
+    // Shared zero-copy imported host buffer LRU cache (reused across MCTF + TPL)
+    VkHybridImportedBuf              imports[VK_HOST_IMPORT_SLOTS];
+    uint64_t                         import_lru_clock;
     VkHybridCdefState                cdef;
     VkHybridMctfState                mctf;
+    VkHybridTplState                 tpl;
     VkHybridStats                    stats;
 };
 
 bool           vk_hybrid_ensure_buffer(VkHybridContext* ctx, VkHybridBuffer* b, VkDeviceSize needed);
 void           vk_hybrid_destroy_buffer(VkHybridContext* ctx, VkHybridBuffer* b);
+bool           vk_hybrid_import_host_buffer(VkHybridContext* ctx, const void* host_ptr, size_t size,
+                                            VkBuffer* out_buf, VkDeviceMemory* out_mem, uint64_t* out_bda);
+bool           vk_hybrid_resolve_host_bda(VkHybridContext* ctx, const uint8_t* alloc_raw, size_t alloc_sz,
+                                          const uint8_t* ptr, bool* pinned, uint64_t* out_bda, bool* out_hit);
+void           vk_hybrid_destroy_all_imports(VkHybridContext* ctx);
 VkShaderModule vk_hybrid_create_shader_module(VkHybridContext* ctx, const uint32_t* code, size_t byte_size);
 double         vk_hybrid_now_ms(void);
 
@@ -151,5 +185,8 @@ void vk_hybrid_cdef_destroy(VkHybridContext* ctx);
 
 bool vk_hybrid_mctf_init(VkHybridContext* ctx);
 void vk_hybrid_mctf_destroy(VkHybridContext* ctx);
+
+bool vk_hybrid_tpl_init(VkHybridContext* ctx);
+void vk_hybrid_tpl_destroy(VkHybridContext* ctx);
 
 #endif // VK_HYBRID_INTERNAL_H

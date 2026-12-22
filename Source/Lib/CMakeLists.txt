@@ -21,6 +21,12 @@ if(COVERAGE)
     endif()
 endif()
 
+option(SVT_AV1_STAGE_PROF "Enable opt-in SVT_STAGE_PROF=1 per-stage CPU profiler" OFF)
+if(SVT_AV1_STAGE_PROF)
+    add_compile_definitions(SVT_ENABLE_STAGE_PROF=1)
+    message(STATUS "Stage Profiler: ENABLED (SVT_ENABLE_STAGE_PROF=1)")
+endif()
+
 option(SVT_AV1_VULKAN "Enable Vulkan Compute hybrid offload" ON)
 set(SVT_AV1_HAVE_VULKAN 0)
 if(SVT_AV1_VULKAN)

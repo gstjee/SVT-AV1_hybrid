@@ -102,6 +102,194 @@ void vk_hybrid_destroy_buffer(VkHybridContext* ctx, VkHybridBuffer* b) {
     b->size = 0;
 }
 
+bool vk_hybrid_import_host_buffer(VkHybridContext* ctx, const void* host_ptr, size_t size,
+                                  VkBuffer* out_buf, VkDeviceMemory* out_mem, uint64_t* out_bda) {
+    if (!ctx->has_ext_mem_host || !ctx->has_bda || !host_ptr || size == 0) {
+        return false;
+    }
+    const uintptr_t align = (uintptr_t)ctx->ext_mem_host_align;
+    if (align == 0 || ((uintptr_t)host_ptr & (align - 1)) != 0) {
+        return false;
+    }
+    const VkDeviceSize sz = ((VkDeviceSize)size + (align - 1)) & ~(align - 1);
+
+    VkMemoryHostPointerPropertiesEXT hp = {0};
+    hp.sType                            = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT;
+    if (ctx->pfn_get_host_ptr_props(ctx->device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+                                    (void*)host_ptr, &hp) != VK_SUCCESS) {
+        return false;
+    }
+
+    VkExternalMemoryBufferCreateInfo embci = {0};
+    embci.sType                            = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO;
+    embci.handleTypes                      = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+
+    VkBufferCreateInfo bi = {0};
+    bi.sType              = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bi.pNext              = &embci;
+    bi.size               = sz;
+    bi.usage              = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    bi.sharingMode        = VK_SHARING_MODE_EXCLUSIVE;
+
+    VkBuffer buf = VK_NULL_HANDLE;
+    if (vkCreateBuffer(ctx->device, &bi, NULL, &buf) != VK_SUCCESS) {
+        return false;
+    }
+
+    VkMemoryRequirements req;
+    vkGetBufferMemoryRequirements(ctx->device, buf, &req);
+    uint32_t valid_bits = req.memoryTypeBits & hp.memoryTypeBits;
+    uint32_t mem_idx    = find_memory_type(ctx, valid_bits,
+                                           VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                                           VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                               VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+    if (mem_idx == UINT32_MAX) {
+        mem_idx = find_memory_type(ctx, valid_bits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
+                                   VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+    }
+    if (mem_idx == UINT32_MAX) {
+        vkDestroyBuffer(ctx->device, buf, NULL);
+        return false;
+    }
+
+    VkImportMemoryHostPointerInfoEXT ihp = {0};
+    ihp.sType                            = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT;
+    ihp.handleType                       = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+    ihp.pHostPointer                     = (void*)host_ptr;
+
+    VkMemoryAllocateFlagsInfo afi = {0};
+    afi.sType                     = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
+    afi.pNext                     = &ihp;
+    afi.flags                     = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+
+    VkMemoryAllocateInfo ai = {0};
+    ai.sType                = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    ai.pNext                = &afi;
+    ai.allocationSize       = (req.size > sz) ? req.size : sz;
+    ai.memoryTypeIndex      = mem_idx;
+
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    if (vkAllocateMemory(ctx->device, &ai, NULL, &mem) != VK_SUCCESS) {
+        vkDestroyBuffer(ctx->device, buf, NULL);
+        return false;
+    }
+    if (vkBindBufferMemory(ctx->device, buf, mem, 0) != VK_SUCCESS) {
+        vkFreeMemory(ctx->device, mem, NULL);
+        vkDestroyBuffer(ctx->device, buf, NULL);
+        return false;
+    }
+
+    VkBufferDeviceAddressInfo bdai = {0};
+    bdai.sType                     = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
+    bdai.buffer                    = buf;
+    uint64_t addr                  = ctx->pfn_get_buf_addr(ctx->device, &bdai);
+    if (addr == 0) {
+        vkFreeMemory(ctx->device, mem, NULL);
+        vkDestroyBuffer(ctx->device, buf, NULL);
+        return false;
+    }
+    *out_buf = buf;
+    *out_mem = mem;
+    *out_bda = addr;
+    return true;
+}
+
+static void destroy_import_slot(VkHybridContext* ctx, VkHybridImportedBuf* slot) {
+    if (slot->buf != VK_NULL_HANDLE) {
+        vkDestroyBuffer(ctx->device, slot->buf, NULL);
+        slot->buf = VK_NULL_HANDLE;
+    }
+    if (slot->mem != VK_NULL_HANDLE) {
+        vkFreeMemory(ctx->device, slot->mem, NULL);
+        slot->mem = VK_NULL_HANDLE;
+    }
+    slot->valid     = false;
+    slot->alloc_raw = NULL;
+    slot->alloc_sz  = 0;
+    slot->bda       = 0;
+    slot->last_use  = 0;
+}
+
+void vk_hybrid_destroy_all_imports(VkHybridContext* ctx) {
+    if (ctx->device == VK_NULL_HANDLE) {
+        return;
+    }
+    for (uint32_t i = 0; i < VK_HOST_IMPORT_SLOTS; i++) {
+        destroy_import_slot(ctx, &ctx->imports[i]);
+    }
+    ctx->import_lru_clock = 0;
+}
+
+bool vk_hybrid_resolve_host_bda(VkHybridContext* ctx, const uint8_t* alloc_raw, size_t alloc_sz,
+                                const uint8_t* ptr, bool* pinned, uint64_t* out_bda, bool* out_hit) {
+    if (!alloc_raw || alloc_sz == 0 || ptr < alloc_raw) {
+        return false;
+    }
+    const uintptr_t align = (uintptr_t)ctx->ext_mem_host_align;
+    if (align == 0 || ((uintptr_t)alloc_raw & (align - 1)) != 0) {
+        return false;
+    }
+    const size_t off = (size_t)(ptr - alloc_raw);
+    if ((off & 3u) != 0 || off >= alloc_sz) {
+        return false;
+    }
+
+    ctx->import_lru_clock++;
+    uint32_t found = UINT32_MAX;
+    for (uint32_t i = 0; i < VK_HOST_IMPORT_SLOTS; i++) {
+        if (ctx->imports[i].valid && ctx->imports[i].alloc_raw == alloc_raw) {
+            if (ctx->imports[i].alloc_sz == alloc_sz) {
+                found = i;
+                break;
+            }
+            destroy_import_slot(ctx, &ctx->imports[i]);
+        }
+    }
+    if (found != UINT32_MAX) {
+        ctx->imports[found].last_use = ctx->import_lru_clock;
+        if (pinned) pinned[found] = true;
+        if (out_hit) *out_hit = true;
+    } else {
+        uint32_t victim  = UINT32_MAX;
+        uint64_t best_lu = UINT64_MAX;
+        for (uint32_t i = 0; i < VK_HOST_IMPORT_SLOTS; i++) {
+            if (pinned && pinned[i]) continue;
+            if (!ctx->imports[i].valid) {
+                victim = i;
+                break;
+            }
+            if (ctx->imports[i].last_use < best_lu) {
+                best_lu = ctx->imports[i].last_use;
+                victim  = i;
+            }
+        }
+        if (victim == UINT32_MAX) {
+            return false;
+        }
+        if (ctx->imports[victim].valid) {
+            destroy_import_slot(ctx, &ctx->imports[victim]);
+        }
+        VkBuffer       buf = VK_NULL_HANDLE;
+        VkDeviceMemory mem = VK_NULL_HANDLE;
+        uint64_t       bda = 0;
+        if (!vk_hybrid_import_host_buffer(ctx, alloc_raw, alloc_sz, &buf, &mem, &bda)) {
+            return false;
+        }
+        ctx->imports[victim].valid     = true;
+        ctx->imports[victim].alloc_raw = alloc_raw;
+        ctx->imports[victim].alloc_sz  = alloc_sz;
+        ctx->imports[victim].buf       = buf;
+        ctx->imports[victim].mem       = mem;
+        ctx->imports[victim].bda       = bda;
+        ctx->imports[victim].last_use  = ctx->import_lru_clock;
+        if (pinned) pinned[victim] = true;
+        found = victim;
+        if (out_hit) *out_hit = false;
+    }
+    *out_bda = ctx->imports[found].bda + (uint64_t)off;
+    return true;
+}
+
 VkShaderModule vk_hybrid_create_shader_module(VkHybridContext* ctx, const uint32_t* code, size_t byte_size) {
     VkShaderModuleCreateInfo ci = {0};
     ci.sType                    = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
@@ -198,20 +386,52 @@ VkHybridContext* vk_hybrid_create(bool enable_stats) {
     ctx->queue_family = best_qf;
     vkGetPhysicalDeviceMemoryProperties(ctx->phys_dev, &ctx->mem_props);
 
+    VkPhysicalDeviceBufferDeviceAddressFeatures fbda = {0};
+    fbda.sType                                       = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES;
     VkPhysicalDevice8BitStorageFeatures f8 = {0};
     f8.sType                               = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES;
+    f8.pNext                               = &fbda;
     VkPhysicalDeviceFeatures2 f2           = {0};
     f2.sType                               = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
     f2.pNext                               = &f8;
     vkGetPhysicalDeviceFeatures2(ctx->phys_dev, &f2);
     ctx->has_int64     = f2.features.shaderInt64 == VK_TRUE;
     ctx->has_int8_ssbo = f8.storageBuffer8BitAccess == VK_TRUE;
+    ctx->has_bda       = fbda.bufferDeviceAddress == VK_TRUE;
 
     if (!ctx->has_int64 || !ctx->has_int8_ssbo) {
         fprintf(stderr, "[vk_hybrid] Device '%s' lacks shaderInt64/storageBuffer8BitAccess, falling back to CPU.\n",
                 ctx->device_name);
         vk_hybrid_destroy(ctx);
         return NULL;
+    }
+
+    // Detect VK_EXT_external_memory_host for zero-copy host frame imports
+    uint32_t ext_count = 0;
+    vkEnumerateDeviceExtensionProperties(ctx->phys_dev, NULL, &ext_count, NULL);
+    bool has_ext_host_prop = false;
+    if (ext_count > 0) {
+        VkExtensionProperties* exts = (VkExtensionProperties*)calloc(ext_count, sizeof(VkExtensionProperties));
+        if (exts) {
+            vkEnumerateDeviceExtensionProperties(ctx->phys_dev, NULL, &ext_count, exts);
+            for (uint32_t e = 0; e < ext_count; e++) {
+                if (strcmp(exts[e].extensionName, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME) == 0) {
+                    has_ext_host_prop = true;
+                    break;
+                }
+            }
+            free(exts);
+        }
+    }
+    if (has_ext_host_prop && ctx->has_bda) {
+        VkPhysicalDeviceExternalMemoryHostPropertiesEXT ehp = {0};
+        ehp.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT;
+        VkPhysicalDeviceProperties2 p2 = {0};
+        p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        p2.pNext = &ehp;
+        vkGetPhysicalDeviceProperties2(ctx->phys_dev, &p2);
+        ctx->ext_mem_host_align = ehp.minImportedHostPointerAlignment;
+        ctx->has_ext_mem_host   = (ctx->ext_mem_host_align > 0 && ctx->ext_mem_host_align <= 4096u);
     }
 
     float                   qprio = 1.0f;
@@ -221,8 +441,13 @@ VkHybridContext* vk_hybrid_create(bool enable_stats) {
     qci.queueCount                = 1;
     qci.pQueuePriorities          = &qprio;
 
+    VkPhysicalDeviceBufferDeviceAddressFeatures en_bda = {0};
+    en_bda.sType                                       = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES;
+    en_bda.bufferDeviceAddress                         = ctx->has_bda ? VK_TRUE : VK_FALSE;
+
     VkPhysicalDeviceShaderIntegerDotProductFeatures en_dp = {0};
     en_dp.sType                                           = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES;
+    en_dp.pNext                                           = &en_bda;
     en_dp.shaderIntegerDotProduct                         = VK_TRUE;
 
     VkPhysicalDevice8BitStorageFeatures en_f8 = {0};
@@ -232,16 +457,30 @@ VkHybridContext* vk_hybrid_create(bool enable_stats) {
     VkPhysicalDeviceFeatures en_f             = {0};
     en_f.shaderInt64                          = VK_TRUE;
 
-    VkDeviceCreateInfo dci   = {0};
-    dci.sType                = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
-    dci.pNext                = &en_f8;
-    dci.queueCreateInfoCount = 1;
-    dci.pQueueCreateInfos    = &qci;
-    dci.pEnabledFeatures     = &en_f;
+    const char* enabled_exts[1] = {VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME};
+    VkDeviceCreateInfo dci      = {0};
+    dci.sType                   = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+    dci.pNext                   = &en_f8;
+    dci.queueCreateInfoCount    = 1;
+    dci.pQueueCreateInfos       = &qci;
+    dci.pEnabledFeatures        = &en_f;
+    if (ctx->has_ext_mem_host) {
+        dci.enabledExtensionCount   = 1;
+        dci.ppEnabledExtensionNames = enabled_exts;
+    }
     if (vkCreateDevice(ctx->phys_dev, &dci, NULL, &ctx->device) != VK_SUCCESS) {
         fprintf(stderr, "[vk_hybrid] vkCreateDevice failed, falling back to CPU.\n");
         vk_hybrid_destroy(ctx);
         return NULL;
+    }
+    if (ctx->has_ext_mem_host) {
+        ctx->pfn_get_host_ptr_props = (PFN_vkGetMemoryHostPointerPropertiesEXT)vkGetDeviceProcAddr(
+            ctx->device, "vkGetMemoryHostPointerPropertiesEXT");
+        ctx->pfn_get_buf_addr = (PFN_vkGetBufferDeviceAddress)vkGetDeviceProcAddr(
+            ctx->device, "vkGetBufferDeviceAddress");
+        if (!ctx->pfn_get_host_ptr_props || !ctx->pfn_get_buf_addr) {
+            ctx->has_ext_mem_host = false;
+        }
     }
 
     vkGetDeviceQueue(ctx->device, ctx->queue_family, 0, &ctx->queue);
@@ -282,8 +521,10 @@ VkHybridContext* vk_hybrid_create(bool enable_stats) {
         }
     }
 
-    fprintf(stderr, "[vk_hybrid] Initialized device: %s (int64=1, int8_ssbo=1, timestamps=%d)\n",
+    fprintf(stderr, "[vk_hybrid] Initialized device: %s (int64=1, int8_ssbo=1, bda=%d, ext_host=%d, timestamps=%d)\n",
             ctx->device_name,
+            ctx->has_bda ? 1 : 0,
+            ctx->has_ext_mem_host ? 1 : 0,
             ctx->query_pool != VK_NULL_HANDLE ? 1 : 0);
     return ctx;
 }
@@ -335,10 +576,29 @@ void vk_hybrid_destroy(VkHybridContext* ctx) {
                 ctx->stats.mctf_readback_ms / n);
     }
 
+    if (ctx->enable_stats && ctx->stats.tpl_dispatches > 0) {
+        double n = (double)ctx->stats.tpl_dispatches;
+        fprintf(stderr,
+                "[vk_hybrid stats] TPL: %llu frames (avg %.1f blocks) | "
+                "upload=%.2fms (%.3fms/f) gpu=%.2fms (%.3fms/f) wait=%.2fms (%.3fms/f) readback=%.2fms (%.3fms/f)\n",
+                (unsigned long long)ctx->stats.tpl_dispatches,
+                (double)ctx->stats.tpl_blocks / n,
+                ctx->stats.tpl_upload_ms,
+                ctx->stats.tpl_upload_ms / n,
+                ctx->stats.tpl_gpu_ms,
+                ctx->stats.tpl_gpu_ms / n,
+                ctx->stats.tpl_wait_ms,
+                ctx->stats.tpl_wait_ms / n,
+                ctx->stats.tpl_readback_ms,
+                ctx->stats.tpl_readback_ms / n);
+    }
+
     if (ctx->device != VK_NULL_HANDLE) {
         vkDeviceWaitIdle(ctx->device);
+        vk_hybrid_tpl_destroy(ctx);
         vk_hybrid_mctf_destroy(ctx);
         vk_hybrid_cdef_destroy(ctx);
+        vk_hybrid_destroy_all_imports(ctx);
         if (ctx->query_pool != VK_NULL_HANDLE) {
             vkDestroyQueryPool(ctx->device, ctx->query_pool, NULL);
         }

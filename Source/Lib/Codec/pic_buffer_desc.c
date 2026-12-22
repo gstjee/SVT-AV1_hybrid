@@ -115,7 +115,16 @@ EbErrorType svt_picture_buffer_desc_ctor_noy8b(EbPictureBufferDesc* pic_buf, con
 
     // Allocate the Picture Buffers (luma & chroma)
     if (alloc_sz) {
+#if SVT_AV1_HAVE_VULKAN
+        if (alloc_sz >= 65536u) {
+            const size_t aligned_sz = ((size_t)alloc_sz + 4095u) & ~((size_t)4095u);
+            pic_buf->buffer_alloc_raw = (EbByte)svt_aom_memalign(4096u, aligned_sz);
+        } else {
+            EB_MALLOC_ALIGNED_ARRAY(pic_buf->buffer_alloc_raw, alloc_sz);
+        }
+#else
         EB_MALLOC_ALIGNED_ARRAY(pic_buf->buffer_alloc_raw, alloc_sz);
+#endif
     } else {
         pic_buf->buffer_alloc_raw = NULL;
     }
@@ -355,7 +364,18 @@ EbErrorType svt_picture_buffer_desc_ctor(EbPictureBufferDesc* pic_buf, const EbP
     pic_buf->buffer_alloc     = NULL;
     if (alloc_sz) {
         const uint32_t offset = pic_buf_layout_offset(pic_buf, pic_buf_init_data, bytes_per_pixel);
+#if SVT_AV1_HAVE_VULKAN
+        const size_t raw_sz = (size_t)alloc_sz + (size_t)offset;
+        if (raw_sz >= 65536u) {
+            // 4 KiB page-align large picture buffers so Vulkan VK_EXT_external_memory_host can import zero-copy.
+            const size_t aligned_sz = (raw_sz + 4095u) & ~((size_t)4095u);
+            pic_buf->buffer_alloc_raw = (EbByte)svt_aom_memalign(4096u, aligned_sz);
+        } else {
+            EB_MALLOC_ALIGNED_ARRAY(pic_buf->buffer_alloc_raw, raw_sz);
+        }
+#else
         EB_MALLOC_ALIGNED_ARRAY(pic_buf->buffer_alloc_raw, alloc_sz + offset);
+#endif
         pic_buf->buffer_alloc = pic_buf->buffer_alloc_raw + offset;
     }
     pic_buf->buffer_alloc_sz = alloc_sz;

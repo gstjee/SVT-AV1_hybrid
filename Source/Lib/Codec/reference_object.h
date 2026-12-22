@@ -72,6 +72,10 @@ typedef struct EbReferenceObjectDescInitData {
 typedef struct EbPaReferenceObject {
     EbDctor              dctor;
     EbPictureBufferDesc* input_padded_pic;
+#if SVT_AV1_HAVE_VULKAN
+    const uint8_t*       y_alloc_raw;
+    size_t               y_alloc_sz;
+#endif
     EbPictureBufferDesc* quarter_downsampled_picture_ptr;
     EbPictureBufferDesc* sixteenth_downsampled_picture_ptr;
     // downscaled reference pointers

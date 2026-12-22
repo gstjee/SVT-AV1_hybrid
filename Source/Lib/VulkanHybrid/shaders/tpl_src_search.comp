@@ -1,0 +1,373 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : enable
+#extension GL_EXT_buffer_reference : require
+
+/*
+ * TPL Source-Search Offload (Preset 5: 16x16 full-pel DC + Inter SAD + 16x16 N4 DCT + quantize_fp)
+ *
+ * 1 workgroup (64 threads) per 16x16 block (8,160 blocks @ 1080p).
+ * Reads source & reference luma planes zero-copy via bufferDeviceAddress (VK_EXT_external_memory_host).
+ * Explores the fact that svt_av1_fdct16_new_N4 emits ONLY the top-left 4x4 (16) nonzero coeffs.
+ *
+ * 100% bit-exact vs SVT-AV1 CPU reference.
+ */
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PC {
+    uint num_blocks;
+    uint src_slot;
+    int  width;
+    int  height;
+    int  ref_max_width;
+    int  ref_max_height;
+    int  src_stride;
+    int  ref_stride;
+    int  src_pad;
+    int  ref_pad;
+    uint disable_intra_pred;
+    int  round_dc;
+    int  round_ac;
+    int  quant_dc;
+    int  quant_ac;
+    int  dequant_dc;
+    int  dequant_ac;
+} pc;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32Buf { uint d[]; };
+
+struct TplBlock {
+    uint org_xy;    // low16 = org_x, high16 = org_y
+    uint num_cands;
+    uint stats_idx;
+    uint pad;
+    uvec2 cands[8]; // .x = ref_slot | (rf_idx << 8), .y = (mv_x_fp & 0xFFFF) | (mv_y_fp << 16)
+};
+
+struct TplResult {
+    int64_t srcrf_dist;
+    uint    mv_xy;      // low16 = mv_x (1/8-pel), high16 = mv_y (1/8-pel)
+    int     best_rf_idx;
+    uint    best_mode;  // 0 = DC_PRED, 1 = NEWMV
+    uint    pad;
+};
+
+layout(std430, binding = 0) readonly  buffer RefAddrs { uint64_t ref_y_bda[]; };
+layout(std430, binding = 1) readonly  buffer Blocks   { TplBlock blocks[]; };
+layout(std430, binding = 2) writeonly buffer Results  { TplResult results[]; };
+
+shared uint    s_src[64];
+shared int     s_d[256];
+shared int     s_col[64];   // 4 rows x 16 cols
+shared int     s_coeff[16]; // 4 rows x 4 cols
+shared uint    s_red[8];
+shared int64_t s_err[16];
+
+uint load_u32_unaligned(U32Buf b, uint byte_off) {
+    uint wi = byte_off >> 2u;
+    uint sh = (byte_off & 3u) * 8u;
+    uint w0 = b.d[wi];
+    if (sh == 0u) return w0;
+    return (w0 >> sh) | (b.d[wi + 1u] << (32u - sh));
+}
+
+uint load_u8(U32Buf b, uint byte_off) {
+    return (b.d[byte_off >> 2u] >> ((byte_off & 3u) * 8u)) & 0xFFu;
+}
+
+uint sad4(uint a, uint b) {
+    uint a0 = a & 0xFFu, b0 = b & 0xFFu;
+    uint a1 = (a >> 8u) & 0xFFu, b1 = (b >> 8u) & 0xFFu;
+    uint a2 = (a >> 16u) & 0xFFu, b2 = (b >> 16u) & 0xFFu;
+    uint a3 = (a >> 24u) & 0xFFu, b3 = (b >> 24u) & 0xFFu;
+    return uint(abs(int(a0) - int(b0)) + abs(int(a1) - int(b1)) +
+                abs(int(a2) - int(b2)) + abs(int(a3) - int(b3)));
+}
+
+uint reduce_sum_u32(uint v) {
+    uint sv = subgroupAdd(v);
+    uint sg = gl_SubgroupID;
+    if (subgroupElect()) {
+        s_red[sg] = sv;
+    }
+    barrier();
+    uint total = 0u;
+    for (uint i = 0u; i < gl_NumSubgroups; i++) {
+        total += s_red[i];
+    }
+    barrier();
+    return total;
+}
+
+int half_btf(int w0, int in0, int w1, int in1, int bit) {
+    int64_t r = int64_t(w0) * int64_t(in0) + int64_t(w1) * int64_t(in1);
+    return int((r + (int64_t(1) << (bit - 1))) >> bit);
+}
+
+void fdct16_new_N4(in int inp[16], out int o0, out int o1, out int o2, out int o3, int cos_bit) {
+    int c4, c8, c12, c16, c32, c48, c52, c56, c60;
+    if (cos_bit == 13) {
+        c4  = 8153; c8  = 8035; c12 = 7839; c16 = 7568; c32 = 5793;
+        c48 = 3135; c52 = 2378; c56 = 1598; c60 = 803;
+    } else { // cos_bit == 12
+        c4  = 4076; c8  = 4017; c12 = 3920; c16 = 3784; c32 = 2896;
+        c48 = 1567; c52 = 1189; c56 = 799;  c60 = 401;
+    }
+
+    int bf[16];
+    // stage 1
+    bf[0]  = inp[0] + inp[15];
+    bf[1]  = inp[1] + inp[14];
+    bf[2]  = inp[2] + inp[13];
+    bf[3]  = inp[3] + inp[12];
+    bf[4]  = inp[4] + inp[11];
+    bf[5]  = inp[5] + inp[10];
+    bf[6]  = inp[6] + inp[9];
+    bf[7]  = inp[7] + inp[8];
+    bf[8]  = -inp[8] + inp[7];
+    bf[9]  = -inp[9] + inp[6];
+    bf[10] = -inp[10] + inp[5];
+    bf[11] = -inp[11] + inp[4];
+    bf[12] = -inp[12] + inp[3];
+    bf[13] = -inp[13] + inp[2];
+    bf[14] = -inp[14] + inp[1];
+    bf[15] = -inp[15] + inp[0];
+
+    // stage 2
+    int s2[16];
+    s2[0]  = bf[0] + bf[7];
+    s2[1]  = bf[1] + bf[6];
+    s2[2]  = bf[2] + bf[5];
+    s2[3]  = bf[3] + bf[4];
+    s2[4]  = -bf[4] + bf[3];
+    s2[5]  = -bf[5] + bf[2];
+    s2[6]  = -bf[6] + bf[1];
+    s2[7]  = -bf[7] + bf[0];
+    s2[8]  = bf[8];
+    s2[9]  = bf[9];
+    s2[10] = half_btf(-c32, bf[10], c32, bf[13], cos_bit);
+    s2[11] = half_btf(-c32, bf[11], c32, bf[12], cos_bit);
+    s2[12] = half_btf(c32, bf[12], c32, bf[11], cos_bit);
+    s2[13] = half_btf(c32, bf[13], c32, bf[10], cos_bit);
+    s2[14] = bf[14];
+    s2[15] = bf[15];
+
+    // stage 3
+    int s3[16];
+    s3[0]  = s2[0] + s2[3];
+    s3[1]  = s2[1] + s2[2];
+    s3[4]  = s2[4];
+    s3[5]  = half_btf(-c32, s2[5], c32, s2[6], cos_bit);
+    s3[6]  = half_btf(c32, s2[6], c32, s2[5], cos_bit);
+    s3[7]  = s2[7];
+    s3[8]  = s2[8] + s2[11];
+    s3[9]  = s2[9] + s2[10];
+    s3[10] = -s2[10] + s2[9];
+    s3[11] = -s2[11] + s2[8];
+    s3[12] = -s2[12] + s2[15];
+    s3[13] = -s2[13] + s2[14];
+    s3[14] = s2[14] + s2[13];
+    s3[15] = s2[15] + s2[12];
+
+    // stage 4
+    int s4_0  = half_btf(c32, s3[0], c32, s3[1], cos_bit);
+    int s4_4  = s3[4] + s3[5];
+    int s4_7  = s3[7] + s3[6];
+    int s4_8  = s3[8];
+    int s4_9  = half_btf(-c16, s3[9], c48, s3[14], cos_bit);
+    int s4_10 = half_btf(-c48, s3[10], -c16, s3[13], cos_bit);
+    int s4_11 = s3[11];
+    int s4_12 = s3[12];
+    int s4_13 = half_btf(c48, s3[13], -c16, s3[10], cos_bit);
+    int s4_14 = half_btf(c16, s3[14], c48, s3[9], cos_bit);
+    int s4_15 = s3[15];
+
+    // stage 5
+    int s5_4  = half_btf(c56, s4_4, c8, s4_7, cos_bit);
+    int s5_8  = s4_8 + s4_9;
+    int s5_11 = s4_11 + s4_10;
+    int s5_12 = s4_12 + s4_13;
+    int s5_15 = s4_15 + s4_14;
+
+    // stage 6 & 7
+    o0 = s4_0;
+    o1 = half_btf(c60, s5_8, c4, s5_15, cos_bit);
+    o2 = s5_4;
+    o3 = half_btf(c12, s5_12, -c52, s5_11, cos_bit);
+}
+
+void main() {
+    uint bid = gl_WorkGroupID.x;
+    if (bid >= pc.num_blocks) return;
+
+    uint tid = gl_LocalInvocationID.x;
+    uint ly  = tid >> 2u;   // 0..15
+    uint lx4 = tid & 3u;    // 0..3
+
+    TplBlock blk = blocks[bid];
+    int org_x = int(blk.org_xy & 0xFFFFu);
+    int org_y = int(blk.org_xy >> 16u);
+
+    U32Buf src_buf = U32Buf(ref_y_bda[pc.src_slot]);
+    uint src_off = uint(pc.src_pad + org_y + int(ly)) * uint(pc.src_stride) + uint(pc.src_pad + org_x + int(lx4 * 4u));
+    uint sw = src_buf.d[src_off >> 2u];
+    s_src[tid] = sw;
+
+    // Step 1: Intra DC_PRED 16x16 SAD
+    uint best_intra_cost = 0x7FFFFFFFu;
+    if (pc.disable_intra_pred == 0u) {
+        bool have_top  = (org_y > 0);
+        bool have_left = (org_x > 0);
+        uint nsum = 0u;
+        if (tid < 16u) {
+            if (have_top) {
+                if (org_x + int(tid) < pc.width) {
+                    nsum += load_u8(src_buf, uint(pc.src_pad + org_y - 1) * uint(pc.src_stride) + uint(pc.src_pad + org_x + int(tid)));
+                } else {
+                    nsum += 127u;
+                }
+            }
+            if (have_left) {
+                if (org_y + int(tid) < pc.height) {
+                    nsum += load_u8(src_buf, uint(pc.src_pad + org_y + int(tid)) * uint(pc.src_stride) + uint(pc.src_pad + org_x - 1));
+                } else {
+                    nsum += 129u;
+                }
+            }
+        }
+        uint total_nsum = reduce_sum_u32(nsum);
+        uint count = 16u * (uint(have_top) + uint(have_left));
+        uint dc = (count != 0u) ? ((total_nsum + (count >> 1u)) / count) : 128u;
+        uint dc4 = dc | (dc << 8u) | (dc << 16u) | (dc << 24u);
+        best_intra_cost = reduce_sum_u32(sad4(sw, dc4));
+    }
+
+    // Step 2: Inter full-pel 16x16 SAD loop
+    uint best_inter_cost = 0x7FFFFFFFu;
+    int  best_rf_idx     = -1;
+    uint best_ref_slot   = 0u;
+    int  best_mv_x       = 0;
+    int  best_mv_y       = 0;
+
+    uint nc = blk.num_cands;
+    for (uint ci = 0u; ci < nc; ci++) {
+        uvec2 c = blk.cands[ci];
+        uint ref_slot = c.x & 0xFFu;
+        int  rf_idx   = int((c.x >> 8u) & 0xFFu);
+        int  mvx = bitfieldExtract(int(c.y), 0, 16) * 8;
+        int  mvy = bitfieldExtract(int(c.y), 16, 16) * 8;
+
+        // Exact clamp matching src_ops_process.c:815-829 (TPL_PAD = 32, bsize = 16)
+        if ((org_x + (mvx >> 3)) < -32) mvx = (-32 - org_x) * 8;
+        if ((org_x + 16 + (mvx >> 3)) > (32 + pc.ref_max_width - 1)) mvx = ((32 + pc.ref_max_width - 1) - (org_x + 16)) * 8;
+        if ((org_y + (mvy >> 3)) < -32) mvy = (-32 - org_y) * 8;
+        if ((org_y + 16 + (mvy >> 3)) > (32 + pc.ref_max_height - 1)) mvy = ((32 + pc.ref_max_height - 1) - (org_y + 16)) * 8;
+
+        int rx = mvx >> 3;
+        int ry = mvy >> 3;
+        U32Buf ref_buf = U32Buf(ref_y_bda[ref_slot]);
+        uint ref_off = uint(pc.ref_pad + org_y + ry + int(ly)) * uint(pc.ref_stride) + uint(pc.ref_pad + org_x + rx + int(lx4 * 4u));
+        uint rw = load_u32_unaligned(ref_buf, ref_off);
+        uint cost = reduce_sum_u32(sad4(sw, rw));
+        if (cost < best_inter_cost) {
+            best_inter_cost = cost;
+            best_rf_idx     = rf_idx;
+            best_ref_slot   = ref_slot;
+            best_mv_x       = mvx;
+            best_mv_y       = mvy;
+        }
+    }
+
+    bool    is_newmv   = (best_inter_cost < best_intra_cost);
+    int64_t srcrf_dist = int64_t(0);
+
+    // Step 3: If NEWMV, compute 16x16 N4 DCT (4x4 nonzero) + quantize_fp + block_error
+    if (is_newmv) {
+        int rx = best_mv_x >> 3;
+        int ry = best_mv_y >> 3;
+        U32Buf ref_buf = U32Buf(ref_y_bda[best_ref_slot]);
+        uint ref_off = uint(pc.ref_pad + org_y + ry + int(ly)) * uint(pc.ref_stride) + uint(pc.ref_pad + org_x + rx + int(lx4 * 4u));
+        uint rw = load_u32_unaligned(ref_buf, ref_off);
+
+        uint db = ly * 16u + lx4 * 4u;
+        s_d[db + 0u] = int(sw & 0xFFu) - int(rw & 0xFFu);
+        s_d[db + 1u] = int((sw >> 8u) & 0xFFu) - int((rw >> 8u) & 0xFFu);
+        s_d[db + 2u] = int((sw >> 16u) & 0xFFu) - int((rw >> 16u) & 0xFFu);
+        s_d[db + 3u] = int((sw >> 24u) & 0xFFu) - int((rw >> 24u) & 0xFFu);
+        barrier();
+
+        // Column transform (shift[0] = 2 -> << 2; cos_bit = 13; shift[1] = -2 -> round_shift(,2))
+        if (tid < 16u) {
+            int inp[16];
+            for (int r = 0; r < 16; r++) {
+                inp[r] = s_d[r * 16 + int(tid)] * 4;
+            }
+            int o0, o1, o2, o3;
+            fdct16_new_N4(inp, o0, o1, o2, o3, 13);
+            s_col[0 * 16 + int(tid)] = (o0 + 2) >> 2;
+            s_col[1 * 16 + int(tid)] = (o1 + 2) >> 2;
+            s_col[2 * 16 + int(tid)] = (o2 + 2) >> 2;
+            s_col[3 * 16 + int(tid)] = (o3 + 2) >> 2;
+        }
+        barrier();
+
+        // Row transform (cos_bit = 12; shift[2] = 0)
+        if (tid < 4u) {
+            int inp[16];
+            int base = int(tid) * 16;
+            for (int c = 0; c < 16; c++) {
+                inp[c] = s_col[base + c];
+            }
+            int o0, o1, o2, o3;
+            fdct16_new_N4(inp, o0, o1, o2, o3, 12);
+            s_coeff[int(tid) * 4 + 0] = o0;
+            s_coeff[int(tid) * 4 + 1] = o1;
+            s_coeff[int(tid) * 4 + 2] = o2;
+            s_coeff[int(tid) * 4 + 3] = o3;
+        }
+        barrier();
+
+        // Quantize_fp (log_scale = 0, no QM) + block_error on the 16 nonzero coeffs
+        if (tid < 16u) {
+            bool is_ac = (tid != 0u);
+            int rnd    = is_ac ? pc.round_ac : pc.round_dc;
+            int qnt    = is_ac ? pc.quant_ac : pc.quant_dc;
+            int dqnt   = is_ac ? pc.dequant_ac : pc.dequant_dc;
+            int coeff  = s_coeff[tid];
+            int csign  = (coeff < 0) ? -1 : 0;
+            int64_t ab = int64_t((coeff ^ csign) - csign);
+            int dq     = 0;
+            if ((ab << 1) >= int64_t(dqnt)) {
+                int64_t qc = clamp(ab + int64_t(rnd), int64_t(-32768), int64_t(32767));
+                int tmp32  = int((qc * int64_t(qnt)) >> 16);
+                if (tmp32 != 0) {
+                    int adq = tmp32 * dqnt;
+                    dq = (adq ^ csign) - csign;
+                }
+            }
+            int64_t diff = int64_t(coeff - dq);
+            s_err[tid] = diff * diff;
+        }
+        barrier();
+
+        if (tid == 0u) {
+            int64_t sse = int64_t(0);
+            for (int i = 0; i < 16; i++) {
+                sse += s_err[i];
+            }
+            int64_t recon_err = sse >> 2;
+            if (recon_err < int64_t(1)) recon_err = int64_t(1);
+            srcrf_dist = recon_err << 4; // TPL_DEP_COST_SCALE_LOG2 = 4
+        }
+    }
+
+    if (tid == 0u) {
+        TplResult res;
+        res.srcrf_dist  = srcrf_dist;
+        res.mv_xy       = (uint(best_mv_x) & 0xFFFFu) | ((uint(best_mv_y) & 0xFFFFu) << 16u);
+        res.best_rf_idx = best_rf_idx;
+        res.best_mode   = is_newmv ? 1u : 0u;
+        res.pad         = 0u;
+        results[bid]    = res;
+    }
+}

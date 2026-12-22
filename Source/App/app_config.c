@@ -223,6 +223,7 @@
 #define ENABLE_PA_HYBRID_TOKEN "--enable-pa-hybrid"
 #define ENABLE_ME_HYBRID_TOKEN "--enable-me-hybrid"
 #define ENABLE_MCTF_HYBRID_TOKEN "--enable-mctf-hybrid"
+#define ENABLE_TPL_HYBRID_TOKEN "--enable-tpl-hybrid"
 #define ENABLE_WIENER_HYBRID_TOKEN "--enable-wiener-hybrid"
 #define ENABLE_DLF_HYBRID_TOKEN "--enable-dlf-hybrid"
 #define ENABLE_SGR_HYBRID_TOKEN "--enable-sgr-hybrid"
@@ -760,7 +761,8 @@ ConfigDescription config_entry_hybrid[] = {
     {ENABLE_CDEF_HYBRID_TOKEN, "Offload CDEF strength search to Vulkan iGPU (bit-exact 8-bit 4:2:0 SB64), default is 0 [0-1]"},
     {ENABLE_PA_HYBRID_TOKEN, "Offload picture analysis downsample/SEA/var to Vulkan iGPU [stub], default is 0 [0-1]"},
     {ENABLE_ME_HYBRID_TOKEN, "Offload open-loop HME + full-pel integer ME to Vulkan iGPU [stub], default is 0 [0-1]"},
-    {ENABLE_MCTF_HYBRID_TOKEN, "Offload MCTF / temporal filtering to Vulkan iGPU [stub], default is 0 [0-1]"},
+    {ENABLE_MCTF_HYBRID_TOKEN, "Offload MCTF / temporal filtering to Vulkan iGPU (bit-exact 8-bit 4:2:0), default is 0 [0-1]"},
+    {ENABLE_TPL_HYBRID_TOKEN, "Offload TPL source search (SAD/N4-DCT/quant) to Vulkan iGPU (bit-exact 8-bit), default is 0 [0-1]"},
     {ENABLE_WIENER_HYBRID_TOKEN, "Offload Wiener stats/refinement to Vulkan iGPU [stub], default is 0 [0-1]"},
     {ENABLE_DLF_HYBRID_TOKEN, "Offload DLF search & filtering to Vulkan iGPU [stub], default is 0 [0-1]"},
     {ENABLE_SGR_HYBRID_TOKEN, "Offload SGR restoration search (M0-M3) to Vulkan iGPU [stub], default is 0 [0-1]"},
@@ -1138,6 +1140,7 @@ ConfigEntry config_entry[] = {
     {ENABLE_PA_HYBRID_TOKEN, "EnablePaHybrid", set_cfg_generic_token},
     {ENABLE_ME_HYBRID_TOKEN, "EnableMeHybrid", set_cfg_generic_token},
     {ENABLE_MCTF_HYBRID_TOKEN, "EnableMctfHybrid", set_cfg_generic_token},
+    {ENABLE_TPL_HYBRID_TOKEN, "EnableTplHybrid", set_cfg_generic_token},
     {ENABLE_WIENER_HYBRID_TOKEN, "EnableWienerHybrid", set_cfg_generic_token},
     {ENABLE_DLF_HYBRID_TOKEN, "EnableDlfHybrid", set_cfg_generic_token},
     {ENABLE_SGR_HYBRID_TOKEN, "EnableSgrHybrid", set_cfg_generic_token},

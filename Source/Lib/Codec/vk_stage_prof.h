@@ -32,6 +32,8 @@ enum SvtStageProfId {
     SVT_PROF_COUNT
 };
 
+#ifdef SVT_ENABLE_STAGE_PROF
+
 static inline uint64_t svt_prof_now_ns(void) {
     struct timespec ts;
     clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
@@ -61,5 +63,15 @@ static inline void svt_stage_prof_end(int id, uint64_t t0) {
     __atomic_fetch_add(&g_svt_prof_ns[id], dt, __ATOMIC_RELAXED);
     __atomic_fetch_add(&g_svt_prof_calls[id], 1ULL, __ATOMIC_RELAXED);
 }
+
+#else
+
+static inline uint64_t svt_stage_prof_begin(void) { return 0ULL; }
+static inline void     svt_stage_prof_end(int id, uint64_t t0) {
+    (void)id;
+    (void)t0;
+}
+
+#endif // SVT_ENABLE_STAGE_PROF
 
 #endif // VK_STAGE_PROF_H

@@ -351,11 +351,11 @@ bool vk_hybrid_cdef_search_frame(VkHybridContext* ctx, const VkHybridCdefParams*
     memset(c->buf_mse_y.mapped,  0, (size_t)num_active * 64u * sizeof(uint32_t));
     memset(c->buf_mse_uv.mapped, 0, (size_t)num_active * 64u * sizeof(uint32_t));
 
-    // Pass 2: 0-loop 1-pixel/thread dispatch (num_active_fbs * 16 x total_fs) — saturates Iris Xe!
+    // Pass 2: 1-row/thread dispatch (num_active_fbs * 8 x total_fs) — 8x fewer threads, packed uint loads!
     vkCmdBindPipeline(ctx->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, c->pipe_mse);
     vkCmdBindDescriptorSets(ctx->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, c->pl_mse, 0, 1, &c->ds_mse, 0, NULL);
     vkCmdPushConstants(ctx->cmd_buf, c->pl_mse, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc_mse), &pc_mse);
-    vkCmdDispatch(ctx->cmd_buf, (uint32_t)num_active * 16u, (uint32_t)total_fs, 1);
+    vkCmdDispatch(ctx->cmd_buf, (uint32_t)num_active * 8u, (uint32_t)total_fs, 1);
 
     if (ctx->query_pool != VK_NULL_HANDLE) {
         vkCmdWriteTimestamp(ctx->cmd_buf, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, ctx->query_pool, 2);

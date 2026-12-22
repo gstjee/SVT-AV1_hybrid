@@ -1393,6 +1393,15 @@ EbErrorType svt_aom_resource_coordination_kernel_iter(void* context) {
         }
         EbPictureBufferDesc* input_padded_pic = (EbPictureBufferDesc*)pa_ref_obj->input_padded_pic;
         input_padded_pic->y_buffer            = buff_y8b;
+#if SVT_AV1_HAVE_VULKAN
+        {
+            const EbPictureBufferDesc* y8b_pic = (const EbPictureBufferDesc*)y8b_header->p_buffer;
+            pa_ref_obj->y_alloc_raw = y8b_pic->buffer_alloc_raw;
+            pa_ref_obj->y_alloc_sz  = y8b_pic->buffer_alloc_raw
+                ? (size_t)y8b_pic->buffer_alloc_sz + (size_t)(y8b_pic->buffer_alloc - y8b_pic->buffer_alloc_raw)
+                : 0;
+        }
+#endif
         svt_object_inc_live_count(pcs->pa_ref_pic_wrapper, 1);
         if (pcs->y8b_wrapper) {
             // y8b follows longest life cycle of pa ref and input. so it needs to build on top of live count of pa ref
