@@ -27,6 +27,9 @@
 #include "pcs.h"
 #include "resize.h"
 #include "super_res.h"
+#if SVT_AV1_HAVE_VULKAN
+#include "vk_hybrid.h"
+#endif
 
 static void set_unscaled_input_16bit(PictureControlSet* pcs) {
     EbPictureBufferDesc* input_pic  = pcs->ppcs->enhanced_unscaled_pic;
@@ -665,6 +668,119 @@ static void cdef_seg_search(CdefContext* ctx, PictureControlSet* pcs, SequenceCo
     }
 }
 
+#if SVT_AV1_HAVE_VULKAN
+static bool cdef_vk_hybrid_frame_search(PictureControlSet* pcs, SequenceControlSet* scs) {
+    VkHybridContext* vk = (VkHybridContext*)scs->enc_ctx->vk_hybrid_ctx;
+    if (!vk) {
+        return false;
+    }
+    PictureParentControlSet* ppcs       = pcs->ppcs;
+    FrameHeader*             frm_hdr    = &ppcs->frm_hdr;
+    Av1Common*               cm         = ppcs->av1_cm;
+    CdefSearchControls*      cdef_ctrls = &ppcs->cdef_search_ctrls;
+
+    const int32_t nvfb    = (cm->mi_rows + MI_SIZE_64X64 - 1) / MI_SIZE_64X64;
+    const int32_t nhfb    = (cm->mi_cols + MI_SIZE_64X64 - 1) / MI_SIZE_64X64;
+    const int32_t num_fbs = nvfb * nhfb;
+    const int32_t total_fs = cdef_ctrls->first_pass_fs_num + cdef_ctrls->default_second_pass_fs_num;
+    if (num_fbs <= 0 || total_fs <= 0 || total_fs > TOTAL_STRENGTHS) {
+        return false;
+    }
+
+    uint8_t* active_mask = (uint8_t*)calloc((size_t)num_fbs * 64u, 1);
+    uint8_t* out_dir     = (uint8_t*)malloc((size_t)num_fbs * 64u);
+    int32_t* out_var     = (int32_t*)malloc((size_t)num_fbs * 64u * sizeof(int32_t));
+    if (!active_mask || !out_dir || !out_var) {
+        free(active_mask);
+        free(out_dir);
+        free(out_var);
+        return false;
+    }
+
+    for (int32_t fbr = 0; fbr < nvfb; fbr++) {
+        for (int32_t fbc = 0; fbc < nhfb; fbc++) {
+            const int32_t  fb_idx = fbr * nhfb + fbc;
+            CdefList*      dlist  = pcs->cdef_fb_list[fb_idx].dlist;
+            const int32_t  count  = svt_sb_compute_cdef_list(
+                pcs, cm, fbr * MI_SIZE_64X64, fbc * MI_SIZE_64X64, dlist, BLOCK_64X64);
+            pcs->cdef_fb_list[fb_idx].cdef_count = count;
+            if (count == 0) {
+                pcs->skip_cdef_seg[fb_idx] = 1;
+                continue;
+            }
+            pcs->skip_cdef_seg[fb_idx] = 0;
+            for (int32_t bi = 0; bi < count; bi++) {
+                active_mask[fb_idx * 64 + dlist[bi].by * 8 + dlist[bi].bx] = 1;
+            }
+        }
+    }
+
+    EbPictureBufferDesc* input_pic = ppcs->enhanced_pic;
+    EbPictureBufferDesc* recon_pic;
+    svt_aom_get_recon_pic(pcs, &recon_pic, false);
+
+    VkHybridCdefParams params = {
+        .y_src              = pcs->cdef_input_recon[0],
+        .y_sstride          = recon_pic->y_stride,
+        .y_ref              = pcs->cdef_input_source[0],
+        .y_rstride          = input_pic->y_stride,
+        .u_src              = pcs->cdef_input_recon[1],
+        .u_sstride          = recon_pic->u_stride,
+        .u_ref              = pcs->cdef_input_source[1],
+        .u_rstride          = input_pic->u_stride,
+        .v_src              = pcs->cdef_input_recon[2],
+        .v_sstride          = recon_pic->v_stride,
+        .v_ref              = pcs->cdef_input_source[2],
+        .v_rstride          = input_pic->v_stride,
+        .width              = recon_pic->width,
+        .height             = recon_pic->height,
+        .mi_cols_px         = cm->mi_cols << MI_SIZE_LOG2,
+        .mi_rows_px         = cm->mi_rows << MI_SIZE_LOG2,
+        .nvfb               = nvfb,
+        .nhfb               = nhfb,
+        .damping            = 3 + (frm_hdr->quantization_params.base_q_idx >> 6),
+        .coeff_shift        = AOMMAX(scs->static_config.encoder_bit_depth - 8, 0),
+        .sub_luma           = MIN(cdef_ctrls->subsampling_factor, 4),
+        .sub_chroma         = MIN(cdef_ctrls->subsampling_factor, 1),
+        .first_pass_fs_num  = cdef_ctrls->first_pass_fs_num,
+        .second_pass_fs_num = cdef_ctrls->default_second_pass_fs_num,
+        .first_pass_fs      = cdef_ctrls->default_first_pass_fs,
+        .second_pass_fs     = cdef_ctrls->default_second_pass_fs,
+        .first_pass_fs_uv   = cdef_ctrls->default_first_pass_fs_uv,
+        .second_pass_fs_uv  = cdef_ctrls->default_second_pass_fs_uv,
+        .skip_cdef_seg      = pcs->skip_cdef_seg,
+        .fb_active_mask64   = active_mask,
+        .mse_y              = pcs->mse_seg[0],
+        .mse_uv             = pcs->mse_seg[1],
+        .out_dir            = out_dir,
+        .out_var            = out_var,
+    };
+
+    bool ok = vk_hybrid_cdef_search_frame(vk, &params);
+    if (ok) {
+        for (int32_t fb_idx = 0; fb_idx < num_fbs; fb_idx++) {
+            if (pcs->skip_cdef_seg[fb_idx]) {
+                continue;
+            }
+            const CdefList* dlist = pcs->cdef_fb_list[fb_idx].dlist;
+            const int32_t   count = pcs->cdef_fb_list[fb_idx].cdef_count;
+            for (int32_t bi = 0; bi < count; bi++) {
+                const uint8_t by                           = dlist[bi].by;
+                const uint8_t bx                           = dlist[bi].bx;
+                const int32_t idx                          = fb_idx * 64 + by * 8 + bx;
+                pcs->cdef_dir_data[fb_idx].dir[by][bx]     = out_dir[idx];
+                pcs->cdef_dir_data[fb_idx].var[by][bx]     = out_var[idx];
+            }
+        }
+    }
+
+    free(active_mask);
+    free(out_dir);
+    free(out_var);
+    return ok;
+}
+#endif
+
 /******************************************************
  * CDEF Kernel
  ******************************************************/
@@ -695,16 +811,31 @@ EbErrorType svt_aom_cdef_kernel_iter(void* context) {
     Av1Common* cm                         = pcs->ppcs->av1_cm;
     frm_hdr                               = &pcs->ppcs->frm_hdr;
     CdefSearchControls* cdef_search_ctrls = &pcs->ppcs->cdef_search_ctrls;
-    if (!cdef_search_ctrls->use_reference_cdef_fs && cdef_search_ctrls->qp_strength_level != CDEF_QP_STRENGTH_YUV) {
-        if (scs->seq_header.cdef_level && pcs->ppcs->cdef_level) {
-            cdef_seg_search(context_ptr, pcs, scs, dlf_results->segment_index);
-        }
+    const bool          do_cdef_search    =
+        !cdef_search_ctrls->use_reference_cdef_fs && cdef_search_ctrls->qp_strength_level != CDEF_QP_STRENGTH_YUV &&
+        scs->seq_header.cdef_level && pcs->ppcs->cdef_level;
+#if SVT_AV1_HAVE_VULKAN
+    const bool use_vk_cdef = do_cdef_search && scs->static_config.enable_vk_hybrid &&
+        scs->static_config.enable_cdef_hybrid && !is_16bit && scs->seq_header.sb_size == BLOCK_64X64 &&
+        scs->static_config.encoder_color_format == EB_YUV420 && scs->enc_ctx && scs->enc_ctx->vk_hybrid_ctx != NULL;
+#else
+    const bool use_vk_cdef = false;
+#endif
+    if (do_cdef_search && !use_vk_cdef) {
+        cdef_seg_search(context_ptr, pcs, scs, dlf_results->segment_index);
     }
     //all seg based search is done. update total processed segments. if all done, finish the search and perfrom application.
     svt_block_on_mutex(pcs->cdef_search_mutex);
 
     pcs->tot_seg_searched_cdef++;
     if (pcs->tot_seg_searched_cdef == pcs->cdef_segments_total_count) {
+#if SVT_AV1_HAVE_VULKAN
+        if (use_vk_cdef && !cdef_vk_hybrid_frame_search(pcs, scs)) {
+            for (uint32_t seg = 0; seg < pcs->cdef_segments_total_count; ++seg) {
+                cdef_seg_search(context_ptr, pcs, scs, seg);
+            }
+        }
+#endif
         pcs->cdef_dist_dev = -1;
         if (scs->seq_header.cdef_level && pcs->ppcs->cdef_level) {
             finish_cdef_search(pcs);

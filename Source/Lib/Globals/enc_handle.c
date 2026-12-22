@@ -28,6 +28,9 @@
 #include "reference_object.h"
 #include "resource_coordination_process.h"
 #include "pic_analysis_process.h"
+#if SVT_AV1_HAVE_VULKAN
+#include "vk_hybrid.h"
+#endif
 #include "pd_process.h"
 #include "me_process.h"
 #include "initial_rc_process.h"
@@ -4664,6 +4667,11 @@ static void copy_api_from_app(SequenceControlSet* scs, EbSvtAv1EncConfiguration*
     scs->static_config.enable_warp_hybrid       = config_struct->enable_warp_hybrid;
     scs->static_config.enable_post_hybrid       = config_struct->enable_post_hybrid;
     scs->static_config.vk_hybrid_stats          = config_struct->vk_hybrid_stats;
+#if SVT_AV1_HAVE_VULKAN
+    if (scs->static_config.enable_vk_hybrid && scs->enc_ctx && !scs->enc_ctx->vk_hybrid_ctx) {
+        scs->enc_ctx->vk_hybrid_ctx = vk_hybrid_create(scs->static_config.vk_hybrid_stats);
+    }
+#endif
     scs->static_config.gop_constraint_rc        = config_struct->gop_constraint_rc;
     scs->static_config.maximum_buffer_size_ms   = config_struct->maximum_buffer_size_ms;
     scs->static_config.starting_buffer_level_ms = config_struct->starting_buffer_level_ms;

@@ -21,9 +21,23 @@ if(COVERAGE)
     endif()
 endif()
 
+option(SVT_AV1_VULKAN "Enable Vulkan Compute hybrid offload" ON)
+set(SVT_AV1_HAVE_VULKAN 0)
+if(SVT_AV1_VULKAN)
+    find_package(Vulkan QUIET)
+    find_program(GLSLANG_VALIDATOR glslangValidator)
+    if(Vulkan_FOUND AND GLSLANG_VALIDATOR)
+        set(SVT_AV1_HAVE_VULKAN 1)
+        message(STATUS "Vulkan Hybrid Offload: ENABLED (${Vulkan_LIBRARIES})")
+    else()
+        message(STATUS "Vulkan Hybrid Offload: DISABLED (Vulkan SDK or glslangValidator not found)")
+    endif()
+endif()
+
 include_directories(${PROJECT_SOURCE_DIR}/Source/API/
     ${PROJECT_SOURCE_DIR}/Source/Lib/Codec/
     ${PROJECT_SOURCE_DIR}/Source/Lib/C_DEFAULT/
+    ${PROJECT_SOURCE_DIR}/Source/Lib/VulkanHybrid/
     ${PROJECT_SOURCE_DIR}/third_party/fastfeat/)
 
 add_library(SvtAv1Enc)
@@ -36,6 +50,15 @@ endif()
 add_subdirectory(C_DEFAULT)
 add_subdirectory(Codec)
 add_subdirectory(Globals)
+if(SVT_AV1_HAVE_VULKAN)
+    add_subdirectory(VulkanHybrid)
+    add_compile_definitions(SVT_AV1_HAVE_VULKAN=1)
+    target_compile_definitions(CODEC PRIVATE SVT_AV1_HAVE_VULKAN=1)
+    target_compile_definitions(GLOBALS PRIVATE SVT_AV1_HAVE_VULKAN=1)
+else()
+    target_compile_definitions(CODEC PRIVATE SVT_AV1_HAVE_VULKAN=0)
+    target_compile_definitions(GLOBALS PRIVATE SVT_AV1_HAVE_VULKAN=0)
+endif()
 if(NOT COMPILE_C_ONLY AND HAVE_X86_PLATFORM)
     # Include Encoder Subdirectories
     target_include_directories(SvtAv1Enc PRIVATE
@@ -85,6 +108,9 @@ target_sources(SvtAv1Enc PRIVATE
     $<TARGET_OBJECTS:GLOBALS>
     $<TARGET_OBJECTS:CODEC>
     $<TARGET_OBJECTS:C_DEFAULT>)
+if(SVT_AV1_HAVE_VULKAN)
+    target_sources(SvtAv1Enc PRIVATE $<TARGET_OBJECTS:VULKAN_HYBRID>)
+endif()
 if(NOT COMPILE_C_ONLY AND HAVE_X86_PLATFORM)
     target_sources(SvtAv1Enc PRIVATE
         $<TARGET_OBJECTS:ASM_SSE2>
@@ -133,6 +159,9 @@ set_target_properties(SvtAv1Enc PROPERTIES EXPORT_NAME ${SVT_AV1_TARGET})
 
 target_link_libraries(SvtAv1Enc PUBLIC  "$<BUILD_INTERFACE:${PLATFORM_LIBS}>"
                                 PRIVATE "$<INSTALL_INTERFACE:${PLATFORM_LIBS}>")
+if(SVT_AV1_HAVE_VULKAN)
+    target_link_libraries(SvtAv1Enc PRIVATE ${Vulkan_LIBRARIES})
+endif()
 
 file(GLOB API_HEADERS ${PROJECT_SOURCE_DIR}/Source/API/*.h)
 set_target_properties(SvtAv1Enc PROPERTIES PUBLIC_HEADER "${API_HEADERS}")

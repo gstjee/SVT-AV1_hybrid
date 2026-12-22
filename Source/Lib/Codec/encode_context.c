@@ -14,6 +14,9 @@
 #include "encode_context.h"
 #include "EbSvtAv1ErrorCodes.h"
 #include "svt_threads.h"
+#if SVT_AV1_HAVE_VULKAN
+#include "vk_hybrid.h"
+#endif
 
 static EbErrorType create_stats_buffer(FIRSTPASS_STATS** frame_stats_buffer, STATS_BUFFER_CTX* stats_buf_context,
                                        int num_lap_buffers) {
@@ -85,6 +88,12 @@ static void encode_context_dctor(EbPtr p) {
     }
     EB_DESTROY_MUTEX(obj->rc_param_queue_mutex);
     EB_DESTROY_MUTEX(obj->rc.rc_mutex);
+#if SVT_AV1_HAVE_VULKAN
+    if (obj->vk_hybrid_ctx) {
+        vk_hybrid_destroy((VkHybridContext*)obj->vk_hybrid_ctx);
+        obj->vk_hybrid_ctx = NULL;
+    }
+#endif
 }
 
 EbErrorType svt_aom_encode_context_ctor(EncodeContext* enc_ctx, EbPtr object_init_data_ptr) {

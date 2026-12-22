@@ -1,0 +1,253 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+
+// Ultra-fast 0-loop, 1-pixel/thread bit-exact 8-bit CDEF filter + MSE.
+// Dispatch: (num_active_fbs * 16, total_fs, 1), local_size_x = 256 (4 x 8x8 blocks per WG).
+// Each thread computes EXACTLY 1 luma pixel (and threads 0..31 compute 1 U or V pixel).
+// Zero for(i)/for(j) loops, ~13 sends/thread (vs 191), pure 32-bit uint atomicAdd (100% bit-exact).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer BufYSrc  { uint8_t y_tiles[];  };
+layout(std430, binding = 1) readonly buffer BufYRef  { uint8_t y_ref[];    };
+layout(std430, binding = 2) readonly buffer BufCSrc  { uint8_t c_tiles[];  };
+layout(std430, binding = 3) readonly buffer BufCRef  { uint8_t c_ref[];    };
+layout(std430, binding = 4) readonly buffer BufMask  { uint8_t act_mask[]; };
+layout(std430, binding = 5) readonly buffer BufMeta  { uint8_t meta[];     };
+layout(std430, binding = 6) readonly buffer BufDir   { uint8_t in_dir[];   };
+layout(std430, binding = 7) readonly buffer BufVar   { int     in_var[];   };
+layout(std430, binding = 8) buffer          BufMseY  { uint    mse_y[];    };
+layout(std430, binding = 9) buffer          BufMseUV { uint    mse_uv[];   };
+
+layout(push_constant) uniform PushConstants {
+    int num_active_fbs;
+    int total_fs;
+    int damping;
+    int coeff_shift;
+    int sub_luma;
+    int sub_chroma;
+} pc;
+
+shared uint s_y[256];
+shared uint s_uv[256];
+
+int ccon(int diff, int thr, int sh) {
+    int ad = abs(diff);
+    int v  = min(ad, max(0, thr - (ad >> sh)));
+    return (diff < 0) ? -v : v;
+}
+
+int adj_str(int strength, int v) {
+    int i = ((v >> 6) != 0) ? min(findMSB(uint(v >> 6)), 12) : 0;
+    return (v != 0) ? ((strength * (4 + i) + 8) >> 4) : 0;
+}
+
+void get_dir_rc(int d, out int dr0, out int dc0, out int dr1, out int dc1) {
+    switch (d & 7) {
+    case 0:  dr0 = -1; dc0 = 1;  dr1 = -2; dc1 = 2;  break;
+    case 1:  dr0 =  0; dc0 = 1;  dr1 = -1; dc1 = 2;  break;
+    case 2:  dr0 =  0; dc0 = 1;  dr1 =  0; dc1 = 2;  break;
+    case 3:  dr0 =  0; dc0 = 1;  dr1 =  1; dc1 = 2;  break;
+    case 4:  dr0 =  1; dc0 = 1;  dr1 =  2; dc1 = 2;  break;
+    case 5:  dr0 =  1; dc0 = 0;  dr1 =  2; dc1 = 1;  break;
+    case 6:  dr0 =  1; dc0 = 0;  dr1 =  2; dc1 = 0;  break;
+    default: dr0 =  1; dc0 = 0;  dr1 =  2; dc1 = -1; break;
+    }
+}
+
+bool tap_off(int r, int c, int sz, int et, int eb, int el, int er) {
+    return (et != 0 && r < 0) || (eb != 0 && r >= sz) || (el != 0 && c < 0) || (er != 0 && c >= sz);
+}
+
+void acc_y(int idx, int x, int thr, int sh, int w, inout int sum, inout int mn, inout int mx) {
+    int v = int(y_tiles[idx]);
+    if (thr != 0) sum += w * ccon(v - x, thr, sh);
+    mx = max(mx, v);
+    mn = min(mn, v);
+}
+
+void acc_c(int idx, int x, int thr, int sh, int w, inout int sum, inout int mn, inout int mx) {
+    int v = int(c_tiles[idx]);
+    if (thr != 0) sum += w * ccon(v - x, thr, sh);
+    mx = max(mx, v);
+    mn = min(mn, v);
+}
+
+void main() {
+    int grp   = int(gl_WorkGroupID.x);
+    int kfb   = grp >> 4;
+    int chunk = grp & 15;             // 0..15 (4 blocks per chunk = 64 blocks)
+    int gi    = int(gl_WorkGroupID.y);
+    uint tid  = gl_LocalInvocationID.x;
+    if (kfb >= pc.num_active_fbs || gi >= pc.total_fs) return;
+
+    int blk_local = chunk * 4 + int(tid >> 6u); // 0..63
+    int px        = int(tid & 63u);             // 0..63
+
+    int cdef_str   = int(meta[gi]);
+    int fs_uv_flag = int(int8_t(meta[64 + gi]));
+
+    uint my_y  = 0u;
+    uint my_uv = 0u;
+
+    if (act_mask[kfb * 64 + blk_local] != uint8_t(0)) {
+        int by = blk_local >> 3;
+        int bx = blk_local & 7;
+        int i  = px >> 3;
+        int j  = px & 7;
+
+        int meta_fb = 128 + kfb * 2;
+        int eflags  = int(meta[meta_fb]);
+        int blast   = int(meta[meta_fb + 1]);
+        int et = ((eflags & 1) != 0 && by == 0) ? 1 : 0;
+        int el = ((eflags & 2) != 0 && bx == 0) ? 1 : 0;
+        int eb = ((eflags & 4) != 0 && by == ((blast >> 4) & 15)) ? 1 : 0;
+        int er = ((eflags & 8) != 0 && bx == (blast & 15)) ? 1 : 0;
+        bool is_edge = ((et | el | eb | er) != 0);
+
+        // ---- LUMA: 1 pixel per thread ----
+        if ((i % pc.sub_luma) == 0) {
+            int sc = kfb * (68 * 68) + (by * 8 + 2 + i) * 68 + (bx * 8 + 2 + j);
+            int rc = kfb * (64 * 64) + (by * 8 + i) * 64 + (bx * 8 + j);
+            int x  = int(y_tiles[sc]);
+            int fy = x;
+
+            if (cdef_str != 0) {
+                int blk_g    = kfb * 64 + blk_local;
+                int pri_base = (cdef_str >> 2) << pc.coeff_shift;
+                int sec      = cdef_str & 3;
+                int sec_str  = (sec + ((sec == 3) ? 1 : 0)) << pc.coeff_shift;
+                int pri_y    = adj_str(pri_base, in_var[blk_g]);
+                int dir_y    = (pri_base != 0) ? int(in_dir[blk_g]) : 0;
+                int damp_y   = pc.damping + pc.coeff_shift;
+                int pt0      = ((pri_y >> pc.coeff_shift) & 1) != 0 ? 3 : 4;
+                int pt1      = ((pri_y >> pc.coeff_shift) & 1) != 0 ? 3 : 2;
+                int pri_sh   = (pri_y != 0) ? max(0, damp_y - findMSB(uint(pri_y))) : 0;
+                int sec_sh   = (sec_str != 0) ? max(0, damp_y - findMSB(uint(sec_str))) : 0;
+
+                int pdr0, pdc0, pdr1, pdc1, s0dr0, s0dc0, s0dr1, s0dc1, s2dr0, s2dc0, s2dr1, s2dc1;
+                get_dir_rc(dir_y,     pdr0,  pdc0,  pdr1,  pdc1);
+                get_dir_rc(dir_y + 2, s0dr0, s0dc0, s0dr1, s0dc1);
+                get_dir_rc(dir_y + 6, s2dr0, s2dc0, s2dr1, s2dc1);
+                int po0 = pdr0 * 68 + pdc0;   int po1 = pdr1 * 68 + pdc1;
+                int s00 = s0dr0 * 68 + s0dc0; int s01 = s0dr1 * 68 + s0dc1;
+                int s20 = s2dr0 * 68 + s2dc0; int s21 = s2dr1 * 68 + s2dc1;
+
+                int mn = x, mx = x, sum = 0;
+                if (!is_edge) {
+                    acc_y(sc + po0, x, pri_y,   pri_sh, pt0, sum, mn, mx);
+                    acc_y(sc - po0, x, pri_y,   pri_sh, pt0, sum, mn, mx);
+                    acc_y(sc + po1, x, pri_y,   pri_sh, pt1, sum, mn, mx);
+                    acc_y(sc - po1, x, pri_y,   pri_sh, pt1, sum, mn, mx);
+                    acc_y(sc + s00, x, sec_str, sec_sh, 2,   sum, mn, mx);
+                    acc_y(sc - s00, x, sec_str, sec_sh, 2,   sum, mn, mx);
+                    acc_y(sc + s20, x, sec_str, sec_sh, 2,   sum, mn, mx);
+                    acc_y(sc - s20, x, sec_str, sec_sh, 2,   sum, mn, mx);
+                    acc_y(sc + s01, x, sec_str, sec_sh, 1,   sum, mn, mx);
+                    acc_y(sc - s01, x, sec_str, sec_sh, 1,   sum, mn, mx);
+                    acc_y(sc + s21, x, sec_str, sec_sh, 1,   sum, mn, mx);
+                    acc_y(sc - s21, x, sec_str, sec_sh, 1,   sum, mn, mx);
+                } else {
+                    if (!tap_off(i + pdr0,  j + pdc0,  8, et, eb, el, er)) acc_y(sc + po0, x, pri_y,   pri_sh, pt0, sum, mn, mx);
+                    if (!tap_off(i - pdr0,  j - pdc0,  8, et, eb, el, er)) acc_y(sc - po0, x, pri_y,   pri_sh, pt0, sum, mn, mx);
+                    if (!tap_off(i + pdr1,  j + pdc1,  8, et, eb, el, er)) acc_y(sc + po1, x, pri_y,   pri_sh, pt1, sum, mn, mx);
+                    if (!tap_off(i - pdr1,  j - pdc1,  8, et, eb, el, er)) acc_y(sc - po1, x, pri_y,   pri_sh, pt1, sum, mn, mx);
+                    if (!tap_off(i + s0dr0, j + s0dc0, 8, et, eb, el, er)) acc_y(sc + s00, x, sec_str, sec_sh, 2,   sum, mn, mx);
+                    if (!tap_off(i - s0dr0, j - s0dc0, 8, et, eb, el, er)) acc_y(sc - s00, x, sec_str, sec_sh, 2,   sum, mn, mx);
+                    if (!tap_off(i + s2dr0, j + s2dc0, 8, et, eb, el, er)) acc_y(sc + s20, x, sec_str, sec_sh, 2,   sum, mn, mx);
+                    if (!tap_off(i - s2dr0, j - s2dc0, 8, et, eb, el, er)) acc_y(sc - s20, x, sec_str, sec_sh, 2,   sum, mn, mx);
+                    if (!tap_off(i + s0dr1, j + s0dc1, 8, et, eb, el, er)) acc_y(sc + s01, x, sec_str, sec_sh, 1,   sum, mn, mx);
+                    if (!tap_off(i - s0dr1, j - s0dc1, 8, et, eb, el, er)) acc_y(sc - s01, x, sec_str, sec_sh, 1,   sum, mn, mx);
+                    if (!tap_off(i + s2dr1, j + s2dc1, 8, et, eb, el, er)) acc_y(sc + s21, x, sec_str, sec_sh, 1,   sum, mn, mx);
+                    if (!tap_off(i - s2dr1, j - s2dc1, 8, et, eb, el, er)) acc_y(sc - s21, x, sec_str, sec_sh, 1,   sum, mn, mx);
+                }
+                fy = clamp(x + ((8 + sum - (sum < 0 ? 1 : 0)) >> 4), mn, mx);
+            }
+            int e = int(y_ref[rc]) - fy;
+            my_y = uint(e * e);
+        }
+
+        // ---- CHROMA: px 0..15 = U(4x4), px 16..31 = V(4x4) ----
+        if (fs_uv_flag != -1 && px < 32) {
+            int pl = px >> 4;
+            int cp = px & 15;
+            int ci = cp >> 2;
+            int cj = cp & 3;
+            if ((ci % pc.sub_chroma) == 0) {
+                int sc = kfb * (36 * 36 * 2) + pl * (36 * 36) + (by * 4 + 2 + ci) * 36 + (bx * 4 + 2 + cj);
+                int rc = kfb * (32 * 32 * 2) + pl * (32 * 32) + (by * 4 + ci) * 32 + (bx * 4 + cj);
+                int x  = int(c_tiles[sc]);
+                int fc = x;
+
+                if (cdef_str != 0) {
+                    int pri_c  = (cdef_str >> 2) << pc.coeff_shift;
+                    int sec    = cdef_str & 3;
+                    int sec_c  = (sec + ((sec == 3) ? 1 : 0)) << pc.coeff_shift;
+                    int dir_c  = (pri_c != 0) ? int(in_dir[kfb * 64 + blk_local]) : 0;
+                    int damp_c = pc.damping + pc.coeff_shift - 1;
+                    int pt0    = ((pri_c >> pc.coeff_shift) & 1) != 0 ? 3 : 4;
+                    int pt1    = ((pri_c >> pc.coeff_shift) & 1) != 0 ? 3 : 2;
+                    int pri_sh = (pri_c != 0) ? max(0, damp_c - findMSB(uint(pri_c))) : 0;
+                    int sec_sh = (sec_c != 0) ? max(0, damp_c - findMSB(uint(sec_c))) : 0;
+
+                    int pdr0, pdc0, pdr1, pdc1, s0dr0, s0dc0, s0dr1, s0dc1, s2dr0, s2dc0, s2dr1, s2dc1;
+                    get_dir_rc(dir_c,     pdr0,  pdc0,  pdr1,  pdc1);
+                    get_dir_rc(dir_c + 2, s0dr0, s0dc0, s0dr1, s0dc1);
+                    get_dir_rc(dir_c + 6, s2dr0, s2dc0, s2dr1, s2dc1);
+                    int po0 = pdr0 * 36 + pdc0;   int po1 = pdr1 * 36 + pdc1;
+                    int s00 = s0dr0 * 36 + s0dc0; int s01 = s0dr1 * 36 + s0dc1;
+                    int s20 = s2dr0 * 36 + s2dc0; int s21 = s2dr1 * 36 + s2dc1;
+
+                    int mn = x, mx = x, sum = 0;
+                    if (!is_edge) {
+                        acc_c(sc + po0, x, pri_c, pri_sh, pt0, sum, mn, mx);
+                        acc_c(sc - po0, x, pri_c, pri_sh, pt0, sum, mn, mx);
+                        acc_c(sc + po1, x, pri_c, pri_sh, pt1, sum, mn, mx);
+                        acc_c(sc - po1, x, pri_c, pri_sh, pt1, sum, mn, mx);
+                        acc_c(sc + s00, x, sec_c, sec_sh, 2,   sum, mn, mx);
+                        acc_c(sc - s00, x, sec_c, sec_sh, 2,   sum, mn, mx);
+                        acc_c(sc + s20, x, sec_c, sec_sh, 2,   sum, mn, mx);
+                        acc_c(sc - s20, x, sec_c, sec_sh, 2,   sum, mn, mx);
+                        acc_c(sc + s01, x, sec_c, sec_sh, 1,   sum, mn, mx);
+                        acc_c(sc - s01, x, sec_c, sec_sh, 1,   sum, mn, mx);
+                        acc_c(sc + s21, x, sec_c, sec_sh, 1,   sum, mn, mx);
+                        acc_c(sc - s21, x, sec_c, sec_sh, 1,   sum, mn, mx);
+                    } else {
+                        if (!tap_off(ci + pdr0,  cj + pdc0,  4, et, eb, el, er)) acc_c(sc + po0, x, pri_c, pri_sh, pt0, sum, mn, mx);
+                        if (!tap_off(ci - pdr0,  cj - pdc0,  4, et, eb, el, er)) acc_c(sc - po0, x, pri_c, pri_sh, pt0, sum, mn, mx);
+                        if (!tap_off(ci + pdr1,  cj + pdc1,  4, et, eb, el, er)) acc_c(sc + po1, x, pri_c, pri_sh, pt1, sum, mn, mx);
+                        if (!tap_off(ci - pdr1,  cj - pdc1,  4, et, eb, el, er)) acc_c(sc - po1, x, pri_c, pri_sh, pt1, sum, mn, mx);
+                        if (!tap_off(ci + s0dr0, cj + s0dc0, 4, et, eb, el, er)) acc_c(sc + s00, x, sec_c, sec_sh, 2,   sum, mn, mx);
+                        if (!tap_off(ci - s0dr0, cj - s0dc0, 4, et, eb, el, er)) acc_c(sc - s00, x, sec_c, sec_sh, 2,   sum, mn, mx);
+                        if (!tap_off(ci + s2dr0, cj + s2dc0, 4, et, eb, el, er)) acc_c(sc + s20, x, sec_c, sec_sh, 2,   sum, mn, mx);
+                        if (!tap_off(ci - s2dr0, cj - s2dc0, 4, et, eb, el, er)) acc_c(sc - s20, x, sec_c, sec_sh, 2,   sum, mn, mx);
+                        if (!tap_off(ci + s0dr1, cj + s0dc1, 4, et, eb, el, er)) acc_c(sc + s01, x, sec_c, sec_sh, 1,   sum, mn, mx);
+                        if (!tap_off(ci - s0dr1, cj - s0dc1, 4, et, eb, el, er)) acc_c(sc - s01, x, sec_c, sec_sh, 1,   sum, mn, mx);
+                        if (!tap_off(ci + s2dr1, cj + s2dc1, 4, et, eb, el, er)) acc_c(sc + s21, x, sec_c, sec_sh, 1,   sum, mn, mx);
+                        if (!tap_off(ci - s2dr1, cj - s2dc1, 4, et, eb, el, er)) acc_c(sc - s21, x, sec_c, sec_sh, 1,   sum, mn, mx);
+                    }
+                    fc = clamp(x + ((8 + sum - (sum < 0 ? 1 : 0)) >> 4), mn, mx);
+                }
+                int ec = int(c_ref[rc]) - fc;
+                my_uv = uint(ec * ec);
+            }
+        }
+    }
+
+    s_y[tid]  = my_y;
+    s_uv[tid] = my_uv;
+    barrier();
+
+    for (uint step = 128u; step > 0u; step >>= 1u) {
+        if (tid < step) {
+            s_y[tid]  += s_y[tid + step];
+            s_uv[tid] += s_uv[tid + step];
+        }
+        barrier();
+    }
+
+    if (tid == 0u) {
+        int out_idx = kfb * 64 + gi;
+        if (s_y[0] != 0u)  atomicAdd(mse_y[out_idx],  s_y[0]);
+        if (s_uv[0] != 0u) atomicAdd(mse_uv[out_idx], s_uv[0]);
+    }
+}

@@ -757,7 +757,7 @@ typedef struct config_description_s {
  **********************************/
 ConfigDescription config_entry_hybrid[] = {
     {ENABLE_VK_HYBRID_TOKEN, "Master Vulkan compute hybrid offload switch, default is 0 [0-1]"},
-    {ENABLE_CDEF_HYBRID_TOKEN, "Offload CDEF strength search to Vulkan iGPU [stub in h_v0.1], default is 0 [0-1]"},
+    {ENABLE_CDEF_HYBRID_TOKEN, "Offload CDEF strength search to Vulkan iGPU (bit-exact 8-bit 4:2:0 SB64), default is 0 [0-1]"},
     {ENABLE_PA_HYBRID_TOKEN, "Offload picture analysis downsample/SEA/var to Vulkan iGPU [stub], default is 0 [0-1]"},
     {ENABLE_ME_HYBRID_TOKEN, "Offload open-loop HME + full-pel integer ME to Vulkan iGPU [stub], default is 0 [0-1]"},
     {ENABLE_MCTF_HYBRID_TOKEN, "Offload MCTF / temporal filtering to Vulkan iGPU [stub], default is 0 [0-1]"},
@@ -767,7 +767,7 @@ ConfigDescription config_entry_hybrid[] = {
     {ENABLE_GM_HYBRID_TOKEN, "Offload global motion detection to Vulkan iGPU [stub], default is 0 [0-1]"},
     {ENABLE_WARP_HYBRID_TOKEN, "Offload warped motion affine batch eval to Vulkan iGPU [stub], default is 0 [0-1]"},
     {ENABLE_POST_HYBRID_TOKEN, "Offload format convert/super-res/metrics to Vulkan iGPU [stub], default is 0 [0-1]"},
-    {VK_HYBRID_STATS_TOKEN, "Print per-stage Vulkan GPU timings & dispatch stats [stub], default is 0 [0-1]"},
+    {VK_HYBRID_STATS_TOKEN, "Print per-stage Vulkan GPU timings & dispatch stats, default is 0 [0-1]"},
     {NULL, NULL}};
 
 ConfigDescription config_entry_options[] = {

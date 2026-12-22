@@ -1,0 +1,154 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+
+// Bit-exact 8-bit CDEF direction + variance finder (zero register spill).
+// Dispatch: (num_active_fbs, 1, 1), local_size_x = 64 (1 thread per active 8x8 luma block).
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+// Packed active-FB luma src tiles: each FB = 68*68 bytes (2-px halo around 64x64).
+layout(std430, binding = 0) readonly  buffer BufYSrcTiles { uint8_t y_tiles[];  };
+// Packed active-FB active mask: each FB = 64 bytes (1 byte per 8x8 block).
+layout(std430, binding = 1) readonly  buffer BufMask      { uint8_t act_mask[]; };
+layout(std430, binding = 2) writeonly buffer BufDir       { uint8_t out_dir[];  };
+layout(std430, binding = 3) writeonly buffer BufVar       { int     out_var[];  };
+
+layout(push_constant) uniform PushConstants {
+    int num_active_fbs;
+    int coeff_shift;
+} pc;
+
+const int DIV_TABLE[9] = int[9](0, 840, 420, 280, 210, 168, 140, 120, 105);
+
+// Compute each direction independently so partial sums stay in <= 15 GRF registers (no scratch spill).
+void main() {
+    int kfb  = int(gl_WorkGroupID.x);
+    uint tid = gl_LocalInvocationID.x;
+    if (kfb >= pc.num_active_fbs) return;
+    if (act_mask[kfb * 64 + int(tid)] == uint8_t(0)) return;
+
+    int by = int(tid >> 3u);
+    int bx = int(tid & 7u);
+    int tile_base = kfb * (68 * 68) + (by * 8 + 2) * 68 + (bx * 8 + 2);
+
+    // Load 8x8 centered values once into local small array? No, read from L1 (64B) per pass
+    // OR cache in 2 packed rows. L1 hit on Iris Xe for 64B is 1 cycle, keeping regs minimal.
+    int cost[8];
+    int p[15];
+
+    // dir 0: partial[i + j], len 15
+    for (int k = 0; k < 15; k++) p[k] = 0;
+    for (int i = 0; i < 8; i++) {
+        int ro = tile_base + i * 68;
+        for (int j = 0; j < 8; j++) {
+            p[i + j] += (int(y_tiles[ro + j]) >> pc.coeff_shift) - 128;
+        }
+    }
+    int c0 = p[7] * p[7] * DIV_TABLE[8];
+    for (int i = 0; i < 7; i++) {
+        c0 += (p[i] * p[i] + p[14 - i] * p[14 - i]) * DIV_TABLE[i + 1];
+    }
+    cost[0] = c0;
+
+    // dir 1: partial[i + j/2], len 11
+    for (int k = 0; k < 11; k++) p[k] = 0;
+    for (int i = 0; i < 8; i++) {
+        int ro = tile_base + i * 68;
+        for (int j = 0; j < 8; j++) {
+            p[i + (j >> 1)] += (int(y_tiles[ro + j]) >> pc.coeff_shift) - 128;
+        }
+    }
+    int c1 = 0;
+    for (int j = 0; j < 5; j++) c1 += p[3 + j] * p[3 + j];
+    c1 *= DIV_TABLE[8];
+    for (int j = 0; j < 3; j++) c1 += (p[j] * p[j] + p[10 - j] * p[10 - j]) * DIV_TABLE[2 * j + 2];
+    cost[1] = c1;
+
+    // dir 2: partial[i], len 8
+    int c2 = 0;
+    for (int i = 0; i < 8; i++) {
+        int ro = tile_base + i * 68;
+        int s = 0;
+        for (int j = 0; j < 8; j++) s += (int(y_tiles[ro + j]) >> pc.coeff_shift) - 128;
+        c2 += s * s;
+    }
+    cost[2] = c2 * DIV_TABLE[8];
+
+    // dir 3: partial[3 + i - j/2], len 11
+    for (int k = 0; k < 11; k++) p[k] = 0;
+    for (int i = 0; i < 8; i++) {
+        int ro = tile_base + i * 68;
+        for (int j = 0; j < 8; j++) {
+            p[3 + i - (j >> 1)] += (int(y_tiles[ro + j]) >> pc.coeff_shift) - 128;
+        }
+    }
+    int c3 = 0;
+    for (int j = 0; j < 5; j++) c3 += p[3 + j] * p[3 + j];
+    c3 *= DIV_TABLE[8];
+    for (int j = 0; j < 3; j++) c3 += (p[j] * p[j] + p[10 - j] * p[10 - j]) * DIV_TABLE[2 * j + 2];
+    cost[3] = c3;
+
+    // dir 4: partial[7 + i - j], len 15
+    for (int k = 0; k < 15; k++) p[k] = 0;
+    for (int i = 0; i < 8; i++) {
+        int ro = tile_base + i * 68;
+        for (int j = 0; j < 8; j++) {
+            p[7 + i - j] += (int(y_tiles[ro + j]) >> pc.coeff_shift) - 128;
+        }
+    }
+    int c4 = p[7] * p[7] * DIV_TABLE[8];
+    for (int i = 0; i < 7; i++) {
+        c4 += (p[i] * p[i] + p[14 - i] * p[14 - i]) * DIV_TABLE[i + 1];
+    }
+    cost[4] = c4;
+
+    // dir 5: partial[3 - i/2 + j], len 11
+    for (int k = 0; k < 11; k++) p[k] = 0;
+    for (int i = 0; i < 8; i++) {
+        int ro = tile_base + i * 68;
+        int ih = 3 - (i >> 1);
+        for (int j = 0; j < 8; j++) {
+            p[ih + j] += (int(y_tiles[ro + j]) >> pc.coeff_shift) - 128;
+        }
+    }
+    int c5 = 0;
+    for (int j = 0; j < 5; j++) c5 += p[3 + j] * p[3 + j];
+    c5 *= DIV_TABLE[8];
+    for (int j = 0; j < 3; j++) c5 += (p[j] * p[j] + p[10 - j] * p[10 - j]) * DIV_TABLE[2 * j + 2];
+    cost[5] = c5;
+
+    // dir 6: partial[j], len 8
+    int c6 = 0;
+    for (int j = 0; j < 8; j++) {
+        int s = 0;
+        for (int i = 0; i < 8; i++) s += (int(y_tiles[tile_base + i * 68 + j]) >> pc.coeff_shift) - 128;
+        c6 += s * s;
+    }
+    cost[6] = c6 * DIV_TABLE[8];
+
+    // dir 7: partial[i/2 + j], len 11
+    for (int k = 0; k < 11; k++) p[k] = 0;
+    for (int i = 0; i < 8; i++) {
+        int ro = tile_base + i * 68;
+        int ih = i >> 1;
+        for (int j = 0; j < 8; j++) {
+            p[ih + j] += (int(y_tiles[ro + j]) >> pc.coeff_shift) - 128;
+        }
+    }
+    int c7 = 0;
+    for (int j = 0; j < 5; j++) c7 += p[3 + j] * p[3 + j];
+    c7 *= DIV_TABLE[8];
+    for (int j = 0; j < 3; j++) c7 += (p[j] * p[j] + p[10 - j] * p[10 - j]) * DIV_TABLE[2 * j + 2];
+    cost[7] = c7;
+
+    int best_cost = 0;
+    uint best_dir = 0u;
+    for (uint d = 0u; d < 8u; d++) {
+        if (cost[d] > best_cost) {
+            best_cost = cost[d];
+            best_dir = d;
+        }
+    }
+    int out_idx = kfb * 64 + int(tid);
+    out_dir[out_idx] = uint8_t(best_dir);
+    out_var[out_idx] = (best_cost - cost[(best_dir + 4u) & 7u]) >> 10;
+}
