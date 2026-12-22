@@ -22,6 +22,7 @@
 #include "resource_coordination_process.h"
 #include "resize.h"
 #include "enc_mode_config.h"
+#include "vk_stage_prof.h"
 
 /**************************************
  * Rest Context
@@ -259,6 +260,7 @@ EbErrorType svt_aom_rest_kernel_iter(void* context) {
     // Get Cdef Results
     EbObjectWrapper* cdef_results_wrapper;
     EB_GET_FULL_OBJECT(context_ptr->rest_input_fifo_ptr, &cdef_results_wrapper);
+    uint64_t _prof_t0 = svt_stage_prof_begin();
 
     CdefResults*             cdef_results = (CdefResults*)cdef_results_wrapper->object_ptr;
     PictureControlSet*       pcs          = (PictureControlSet*)cdef_results->pcs_wrapper->object_ptr;
@@ -499,6 +501,7 @@ EbErrorType svt_aom_rest_kernel_iter(void* context) {
 
     // Release input Results
     svt_release_object(cdef_results_wrapper);
+    svt_stage_prof_end(SVT_PROF_REST, _prof_t0);
     return EB_ErrorNone;
 }
 

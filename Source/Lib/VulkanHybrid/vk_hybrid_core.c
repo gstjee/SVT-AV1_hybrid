@@ -125,7 +125,7 @@ VkHybridContext* vk_hybrid_create(bool enable_stats) {
     VkApplicationInfo app = {0};
     app.sType             = VK_STRUCTURE_TYPE_APPLICATION_INFO;
     app.pApplicationName  = "SVT-AV1-VulkanHybrid";
-    app.apiVersion        = VK_API_VERSION_1_2;
+    app.apiVersion        = VK_API_VERSION_1_3;
 
     VkInstanceCreateInfo ici = {0};
     ici.sType                = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
@@ -221,8 +221,13 @@ VkHybridContext* vk_hybrid_create(bool enable_stats) {
     qci.queueCount                = 1;
     qci.pQueuePriorities          = &qprio;
 
+    VkPhysicalDeviceShaderIntegerDotProductFeatures en_dp = {0};
+    en_dp.sType                                           = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES;
+    en_dp.shaderIntegerDotProduct                         = VK_TRUE;
+
     VkPhysicalDevice8BitStorageFeatures en_f8 = {0};
     en_f8.sType                               = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES;
+    en_f8.pNext                               = &en_dp;
     en_f8.storageBuffer8BitAccess             = VK_TRUE;
     VkPhysicalDeviceFeatures en_f             = {0};
     en_f.shaderInt64                          = VK_TRUE;
@@ -307,9 +312,32 @@ void vk_hybrid_destroy(VkHybridContext* ctx) {
                 ctx->stats.cdef_readback_ms,
                 ctx->stats.cdef_readback_ms / n);
     }
+    if (ctx->enable_stats && ctx->stats.mctf_dispatches > 0) {
+        double n = (double)ctx->stats.mctf_dispatches;
+        fprintf(stderr,
+                "[vk_hybrid stats] MCTF: %llu frames (avg %.1f tasks, cache %llu hits / %llu misses) | "
+                "upload=%.2fms (%.3fms/f) subpel_gpu=%.2fms (%.3fms/f) filt_gpu=%.2fms (%.3fms/f) gpu=%.2fms (%.3fms/f) wait=%.2fms (%.3fms/f) readback=%.2fms (%.3fms/f)\n",
+                (unsigned long long)ctx->stats.mctf_dispatches,
+                (double)ctx->stats.mctf_tasks / n,
+                (unsigned long long)ctx->stats.mctf_cache_hits,
+                (unsigned long long)ctx->stats.mctf_cache_misses,
+                ctx->stats.mctf_upload_ms,
+                ctx->stats.mctf_upload_ms / n,
+                ctx->stats.mctf_subpel_gpu_ms,
+                ctx->stats.mctf_subpel_gpu_ms / n,
+                ctx->stats.mctf_filt_gpu_ms,
+                ctx->stats.mctf_filt_gpu_ms / n,
+                ctx->stats.mctf_gpu_ms,
+                ctx->stats.mctf_gpu_ms / n,
+                ctx->stats.mctf_wait_ms,
+                ctx->stats.mctf_wait_ms / n,
+                ctx->stats.mctf_readback_ms,
+                ctx->stats.mctf_readback_ms / n);
+    }
 
     if (ctx->device != VK_NULL_HANDLE) {
         vkDeviceWaitIdle(ctx->device);
+        vk_hybrid_mctf_destroy(ctx);
         vk_hybrid_cdef_destroy(ctx);
         if (ctx->query_pool != VK_NULL_HANDLE) {
             vkDestroyQueryPool(ctx->device, ctx->query_pool, NULL);

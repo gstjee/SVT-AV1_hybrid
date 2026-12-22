@@ -7,7 +7,7 @@ function(vk_compile_shader SHADER_NAME VAR_NAME OUT_HDR)
     set(DST ${CMAKE_CURRENT_BINARY_DIR}/${OUT_HDR})
     add_custom_command(
         OUTPUT ${DST}
-        COMMAND ${GLSLANG_VALIDATOR} -V --target-env vulkan1.2 --vn ${VAR_NAME} -o ${DST} ${SRC}
+        COMMAND ${GLSLANG_VALIDATOR} -V --target-env vulkan1.3 --vn ${VAR_NAME} -o ${DST} ${SRC}
         DEPENDS ${SRC}
         COMMENT "Compiling Vulkan compute shader ${SHADER_NAME} -> ${OUT_HDR}"
         VERBATIM
@@ -17,14 +17,19 @@ endfunction()
 
 vk_compile_shader(cdef_dir.comp cdef_dir_spv cdef_dir_spv.h)
 vk_compile_shader(cdef_mse.comp cdef_mse_spv cdef_mse_spv.h)
+vk_compile_shader(mctf_subpel.comp mctf_subpel_spv mctf_subpel_spv.h)
+vk_compile_shader(mctf_mc_filt.comp mctf_mc_filt_spv mctf_mc_filt_spv.h)
 
 add_library(VULKAN_HYBRID OBJECT
     vk_hybrid_core.c
     vk_hybrid_cdef.c
+    vk_hybrid_mctf.c
     vk_hybrid.h
     vk_hybrid_internal.h
     ${cdef_dir_spv.h_PATH}
     ${cdef_mse_spv.h_PATH}
+    ${mctf_subpel_spv.h_PATH}
+    ${mctf_mc_filt_spv.h_PATH}
 )
 
 target_include_directories(VULKAN_HYBRID PRIVATE

@@ -1,0 +1,65 @@
+/*
+ * Lightweight opt-in per-stage CPU profiler for SVT-AV1 hybrid offload planning.
+ * Enable at runtime with: SVT_STAGE_PROF=1
+ * Measures active thread-time (excludes EB_GET_FULL_OBJECT FIFO wait).
+ */
+#ifndef VK_STAGE_PROF_H
+#define VK_STAGE_PROF_H
+
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <time.h>
+
+enum SvtStageProfId {
+    SVT_PROF_PA = 0,
+    SVT_PROF_ME_PAME,
+    SVT_PROF_ME_TF,
+    SVT_PROF_TPL,
+    SVT_PROF_SRC_OPS,
+    SVT_PROF_MD_ENCDEC,
+    SVT_PROF_DLF,
+    SVT_PROF_CDEF,
+    SVT_PROF_REST,
+    SVT_PROF_EC,
+    SVT_PROF_TF_ME,
+    SVT_PROF_TF_SUBPEL_MC,
+    SVT_PROF_TF_FILTER,
+    SVT_PROF_TF_FINAL,
+    SVT_PROF_MD_PD0,
+    SVT_PROF_MD_PD1,
+    SVT_PROF_MD_ENCDEC_SB,
+    SVT_PROF_COUNT
+};
+
+static inline uint64_t svt_prof_now_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+extern uint64_t g_svt_prof_ns[SVT_PROF_COUNT];
+extern uint64_t g_svt_prof_calls[SVT_PROF_COUNT];
+extern int      g_svt_prof_enabled;
+
+void svt_stage_prof_init(void);
+
+static inline uint64_t svt_stage_prof_begin(void) {
+    int en = __atomic_load_n(&g_svt_prof_enabled, __ATOMIC_RELAXED);
+    if (en == -1) {
+        svt_stage_prof_init();
+        en = __atomic_load_n(&g_svt_prof_enabled, __ATOMIC_RELAXED);
+    }
+    return en ? svt_prof_now_ns() : 0ULL;
+}
+
+static inline void svt_stage_prof_end(int id, uint64_t t0) {
+    if (!t0) {
+        return;
+    }
+    uint64_t dt = svt_prof_now_ns() - t0;
+    __atomic_fetch_add(&g_svt_prof_ns[id], dt, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&g_svt_prof_calls[id], 1ULL, __ATOMIC_RELAXED);
+}
+
+#endif // VK_STAGE_PROF_H

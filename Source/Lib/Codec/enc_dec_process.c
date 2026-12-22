@@ -28,6 +28,7 @@
 #include "pic_analysis_process.h"
 #include "resize.h"
 #include "enc_mode_config.h"
+#include "vk_stage_prof.h"
 #include "rc_process.h"
 
 #include "pack_unpack_c.h"
@@ -2734,6 +2735,7 @@ EbErrorType svt_aom_mode_decision_kernel_iter(void* context) {
 
     // Get Mode Decision Results
     EB_GET_FULL_OBJECT(ed_ctx->mode_decision_input_fifo_ptr, &enc_dec_tasks_wrapper);
+    uint64_t _prof_t0 = svt_stage_prof_begin();
 
     EncDecTasks*             enc_dec_tasks = (EncDecTasks*)enc_dec_tasks_wrapper->object_ptr;
     PictureControlSet*       pcs           = (PictureControlSet*)enc_dec_tasks->pcs_wrapper->object_ptr;
@@ -2994,6 +2996,7 @@ EbErrorType svt_aom_mode_decision_kernel_iter(void* context) {
                         }
                         set_blocks_to_be_tested(scs, pcs, md_ctx, md_ctx->mds, 0);
                         svt_aom_init_sb_data(scs, pcs, md_ctx);
+                        uint64_t _md_t0 = svt_stage_prof_begin();
                         svt_aom_pick_partition_pd0(scs,
                                                    pcs,
                                                    ed_ctx->md_ctx,
@@ -3001,6 +3004,7 @@ EbErrorType svt_aom_mode_decision_kernel_iter(void* context) {
                                                    md_ctx->pc_tree,
                                                    md_ctx->sb_origin_y >> 2,
                                                    md_ctx->sb_origin_x >> 2);
+                        svt_stage_prof_end(SVT_PROF_MD_PD0, _md_t0);
                         // Re-build mdc_blk_ptr for the 2nd PD Pass [PD_PASS_1]
                         // Reset neighbor information to current SB @ position (0,0)
                         if (!ed_ctx->md_ctx->skip_intra) {
@@ -3073,6 +3077,7 @@ EbErrorType svt_aom_mode_decision_kernel_iter(void* context) {
 
                     // PD1 MD Tool(s): default MD Tool(s)
                     svt_aom_init_sb_data(scs, pcs, md_ctx);
+                    uint64_t _md_t1 = svt_stage_prof_begin();
                     if (md_ctx->lpd1_ctrls.pd1_level > REGULAR_PD1) {
                         svt_aom_pick_partition_lpd1(scs,
                                                     pcs,
@@ -3090,6 +3095,7 @@ EbErrorType svt_aom_mode_decision_kernel_iter(void* context) {
                                                md_ctx->sb_origin_y >> 2,
                                                md_ctx->sb_origin_x >> 2);
                     }
+                    svt_stage_prof_end(SVT_PROF_MD_PD1, _md_t1);
                     //  Encode Pass
                     if (!ed_ctx->md_ctx->bypass_encdec) {
                         ed_ctx->coded_area_sb    = 0;
@@ -3115,6 +3121,7 @@ EbErrorType svt_aom_mode_decision_kernel_iter(void* context) {
                     }
                     const uint64_t sb_size_units_start = ed_ctx->tot_size_units;
                     const uint64_t sb_rate_start       = ed_ctx->tot_total_rate;
+                    uint64_t _md_t2 = svt_stage_prof_begin();
                     svt_aom_encode_sb(scs,
                                       pcs,
                                       ed_ctx,
@@ -3122,6 +3129,7 @@ EbErrorType svt_aom_mode_decision_kernel_iter(void* context) {
                                       sb_ptr->ptree,
                                       md_ctx->sb_origin_y >> 2,
                                       md_ctx->sb_origin_x >> 2);
+                    svt_stage_prof_end(SVT_PROF_MD_ENCDEC_SB, _md_t2);
                     svt_av1_rc_sb_rc_end_sb(pcs,
                                             &ed_ctx->sb_rc,
                                             x_sb_index,
@@ -3287,6 +3295,7 @@ EbErrorType svt_aom_mode_decision_kernel_iter(void* context) {
     }
     // Release Mode Decision Results
     svt_release_object(enc_dec_tasks_wrapper);
+    svt_stage_prof_end(SVT_PROF_MD_ENCDEC, _prof_t0);
     return EB_ErrorNone;
 }
 

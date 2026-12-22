@@ -28,6 +28,7 @@
 #include "svt_log.h"
 #include "intra_prediction.h"
 #include "motion_estimation.h"
+#include "vk_stage_prof.h"
 #include "enc_dec_results.h"
 #include "rd_cost.h"
 #include "rc_process.h"
@@ -2068,6 +2069,7 @@ EbErrorType svt_aom_tpl_disp_kernel_iter(void* context) {
     TplDispResults*      in_results_ptr;
     // Get Input Full Object
     EB_GET_FULL_OBJECT(context_ptr->tpl_disp_input_fifo_ptr, &in_results_wrapper_ptr);
+    uint64_t _prof_t0 = svt_stage_prof_begin();
 
     in_results_ptr = (TplDispResults*)in_results_wrapper_ptr->object_ptr;
 
@@ -2172,6 +2174,7 @@ EbErrorType svt_aom_tpl_disp_kernel_iter(void* context) {
         svt_post_semaphore(pcs->tpl_disp_done_semaphore);
     }
     svt_release_object(in_results_wrapper_ptr);
+    svt_stage_prof_end(SVT_PROF_TPL, _prof_t0);
     return EB_ErrorNone;
 }
 
@@ -2311,6 +2314,7 @@ EbErrorType svt_aom_source_based_operations_kernel_iter(void* context) {
 
     // Get Input Full Object
     EB_GET_FULL_OBJECT(context_ptr->initial_rate_control_results_input_fifo_ptr, &in_results_wrapper_ptr);
+    uint64_t _prof_t0 = svt_stage_prof_begin();
 
     InitialRateControlResults* in_results_ptr = (InitialRateControlResults*)in_results_wrapper_ptr->object_ptr;
     PictureParentControlSet*   pcs            = (PictureParentControlSet*)in_results_ptr->pcs_wrapper->object_ptr;
@@ -2348,6 +2352,7 @@ EbErrorType svt_aom_source_based_operations_kernel_iter(void* context) {
 
     // Release the Input Results
     svt_release_object(in_results_wrapper_ptr);
+    svt_stage_prof_end(SVT_PROF_SRC_OPS, _prof_t0);
     return EB_ErrorNone;
 }
 

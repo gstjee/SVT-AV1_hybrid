@@ -21,6 +21,7 @@
 #include "pcs.h"
 #include "aom_dsp_rtcd.h"
 #include "pic_operators.h"
+#include "vk_stage_prof.h"
 
 static void dlf_context_dctor(EbPtr p) {
     EbThreadContext* thread_ctx = (EbThreadContext*)p;
@@ -65,6 +66,7 @@ EbErrorType svt_aom_dlf_kernel_iter(void* context) {
 
     // Get EncDec Results
     EB_GET_FULL_OBJECT(context_ptr->dlf_input_fifo_ptr, &enc_dec_results_wrapper);
+    uint64_t _prof_t0 = svt_stage_prof_begin();
 
     enc_dec_results               = (EncDecResults*)enc_dec_results_wrapper->object_ptr;
     pcs                           = (PictureControlSet*)enc_dec_results->pcs_wrapper->object_ptr;
@@ -178,6 +180,7 @@ EbErrorType svt_aom_dlf_kernel_iter(void* context) {
 
     // Release EncDec Results
     svt_release_object(enc_dec_results_wrapper);
+    svt_stage_prof_end(SVT_PROF_DLF, _prof_t0);
 
     return EB_ErrorNone;
 }

@@ -64,6 +64,62 @@ void             vk_hybrid_destroy(VkHybridContext* ctx);
 // Returns true on success, false if caller should fall back to CPU.
 bool vk_hybrid_cdef_search_frame(VkHybridContext* ctx, const VkHybridCdefParams* p);
 
+// ---------------- MCTF (Temporal Filtering) Offload ----------------
+
+typedef struct VkHybridMctfFrame {
+    uint64_t       pic_num;
+    const uint8_t* y;
+    int32_t        y_stride;
+    const uint8_t* u;
+    int32_t        u_stride;
+    const uint8_t* v;
+    int32_t        v_stride;
+    int32_t        border;
+} VkHybridMctfFrame;
+
+typedef struct VkHybridMctfRefTask {
+    int32_t sb_idx;
+    int32_t ref_idx;          // index into params->refs[]
+    int16_t mv64[2];          // 1/8-pel initial MV from p_best_mv64x64[0] * 8
+    int16_t mv32[4][2];       // 1/8-pel initial MV from p_best_mv32x32[0..3] * 8
+    int16_t mv16[16][2];      // 1/8-pel initial MV indexed by idx_32*4 + idx_16
+} VkHybridMctfRefTask;
+
+typedef struct VkHybridMctfParams {
+    VkHybridMctfFrame        src;
+    uint8_t*                 dst_y;
+    int32_t                  dst_y_stride;
+    uint8_t*                 dst_u;
+    int32_t                  dst_u_stride;
+    uint8_t*                 dst_v;
+    int32_t                  dst_v_stride;
+    const VkHybridMctfFrame* refs;
+    int32_t                  num_refs;
+
+    int32_t width;
+    int32_t height;
+    int32_t mi_cols_px;
+    int32_t mi_rows_px;
+    int32_t blk_cols;
+    int32_t blk_rows;
+
+    uint32_t tf_mv_dist_th;
+    uint32_t decay_fp16[3];
+    uint32_t tf_chroma;
+    uint32_t pred_err_32_th;
+    uint32_t early_exit_th;
+    uint32_t half_pel_mode;
+    uint32_t quarter_pel_mode;
+
+    const VkHybridMctfRefTask* tasks;
+    int32_t                    num_tasks;
+    const uint32_t*            sb_ranges; // [blk_rows * blk_cols * 2]: (start, count)
+} VkHybridMctfParams;
+
+// Execute fused bit-exact 8-bit MCTF (subpel + MULTITAP_SHARP MC + planewise filter + OD_DIVU)
+// for an entire altref frame in 1 command buffer submission.
+bool vk_hybrid_mctf_filter_frame(VkHybridContext* ctx, const VkHybridMctfParams* p);
+
 #ifdef __cplusplus
 }
 #endif

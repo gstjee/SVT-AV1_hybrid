@@ -1068,6 +1068,7 @@ typedef struct PictureParentControlSet {
 
     uint8_t  temp_filt_prep_done;
     uint16_t temp_filt_seg_acc;
+    void*    vk_mctf_job; // VulkanHybrid MCTF per-frame task collector (NULL when disabled)
     EbHandle tpl_disp_done_semaphore;
 
     AtomicVarU32 pa_me_done; // set when PA ME is done.

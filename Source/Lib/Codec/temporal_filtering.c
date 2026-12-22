@@ -17,6 +17,10 @@
 #include <assert.h>
 #include <math.h>
 #include "temporal_filtering.h"
+#include "vk_stage_prof.h"
+#if SVT_AV1_HAVE_VULKAN
+#include "vk_hybrid.h"
+#endif
 #include "compute_sad.h"
 #include "motion_estimation.h"
 #include "me_process.h"
@@ -41,6 +45,69 @@
 
 #include "pd_results.h"
 #include "utility.h"
+
+#if SVT_AV1_HAVE_VULKAN
+typedef struct VkMctfJob {
+    int32_t             blk_cols;
+    int32_t             blk_rows;
+    int32_t             num_sbs;
+    int32_t             num_refs;
+    int32_t             ref_idx_map[ALTREF_MAX_NFRAMES]; // frame_index -> ref_idx (-1 for center)
+    VkHybridMctfFrame   refs[ALTREF_MAX_NFRAMES];
+    uint32_t            decay_fp16[3];
+    uint32_t            tf_chroma;
+    uint32_t            tf_mv_dist_th;
+    uint32_t            pred_err_32_th;
+    uint32_t            early_exit_th;
+    uint32_t            half_pel_mode;
+    uint32_t            quarter_pel_mode;
+    VkHybridMctfRefTask* tasks;      // [num_sbs * num_refs], indexed per SB without locks
+    uint32_t*           sb_counts;   // [num_sbs]
+} VkMctfJob;
+
+static void vk_mctf_job_free(PictureParentControlSet* centre_pcs) {
+    VkMctfJob* job = (VkMctfJob*)centre_pcs->vk_mctf_job;
+    if (job) {
+        free(job->tasks);
+        free(job->sb_counts);
+        free(job);
+        centre_pcs->vk_mctf_job = NULL;
+    }
+}
+
+static bool vk_mctf_is_eligible(PictureParentControlSet** pcs_list, PictureParentControlSet* centre_pcs,
+                                uint8_t index_center, bool is_highbd, uint32_t ss_x, uint32_t ss_y) {
+    SequenceControlSet* scs = centre_pcs->scs;
+    if (!scs->static_config.enable_vk_hybrid || !scs->static_config.enable_mctf_hybrid) return false;
+    if (!scs->enc_ctx || !scs->enc_ctx->vk_hybrid_ctx) return false;
+    if (scs->static_config.pred_structure == LOW_DELAY) return false;
+    if (is_highbd || ss_x != 1 || ss_y != 1) return false;
+    if (scs->static_config.enable_tf > 1) return false;
+
+    const TfControls* tf = &centre_pcs->tf_ctrls;
+    if (tf->use_zz_based_filter || tf->enable_8x8_pred || tf->sub_sampling_shift != 0) return false;
+    if (tf->eight_pel_mode != 0 || tf->use_2tap != 1 || tf->use_pred_64x64_only_th != 0) return false;
+    if (tf->half_pel_mode > 2 || tf->quarter_pel_mode > 2) return false;
+
+    const int total = centre_pcs->past_altref_nframes + centre_pcs->future_altref_nframes + 1;
+    const int nrefs = total - 1;
+    if (nrefs < 0 || nrefs >= 31) return false;
+
+    EbPictureBufferDesc* cpic = centre_pcs->enhanced_unscaled_pic;
+    const int32_t blk_cols = (int32_t)((cpic->width + TF_BW - 1) / TF_BW);
+    const int32_t blk_rows = (int32_t)((cpic->height + TF_BH - 1) / TF_BH);
+    if (blk_cols * 64 > cpic->width + cpic->border || blk_rows * 64 > cpic->height + cpic->border) {
+        return false;
+    }
+
+    for (int i = 0; i < total; i++) {
+        EbPictureBufferDesc* p = pcs_list[i]->enhanced_unscaled_pic;
+        if (!p || p->border < 72) return false;
+        (void)index_center;
+    }
+    return true;
+}
+#endif
 
 // clang-format off
 static const uint32_t subblock_xy_16x16[N_16X16_BLOCKS][2] = {{0, 0},
@@ -2833,14 +2900,25 @@ static EbErrorType produce_temporally_filtered_pic(PictureParentControlSet** pcs
                                            ctx->tf_chroma);
         }
     }
+#if SVT_AV1_HAVE_VULKAN
+    VkMctfJob* vk_job = (VkMctfJob*)centre_pcs->vk_mctf_job;
+#endif
     for (uint32_t blk_row = y_b64_start_idx; blk_row < y_b64_end_idx; blk_row++) {
         for (uint32_t blk_col = x_b64_start_idx; blk_col < x_b64_end_idx; blk_col++) {
             int blk_y_src_offset  = (blk_col * TF_BW) + (blk_row * TF_BH) * stride[PLANE_Y];
             int blk_ch_src_offset = (blk_col * blk_width_ch) + (blk_row * blk_height_ch) * stride[PLANE_U];
+            uint32_t vk_sb_idx    = blk_row * blk_cols + blk_col;
+            uint32_t vk_sb_cnt    = 0;
 
+#if SVT_AV1_HAVE_VULKAN
+            if (!vk_job) {
+#endif
             // reset accumulator and count
             memset(accumulator, 0, BLK_PELS * MAX_PLANES * sizeof(accumulator[0]));
             memset(counter, 0, BLK_PELS * MAX_PLANES * sizeof(counter[0]));
+#if SVT_AV1_HAVE_VULKAN
+            }
+#endif
 
             EbByte    src_center_ptr[MAX_PLANES]           = {NULL};
             uint16_t* altref_buffer_highbd_ptr[MAX_PLANES] = {NULL};
@@ -2861,6 +2939,9 @@ static EbErrorType produce_temporally_filtered_pic(PictureParentControlSet** pcs
                 }
             }
 
+#if SVT_AV1_HAVE_VULKAN
+            if (!vk_job) {
+#endif
             if (!is_highbd) {
                 apply_filtering_central(
                     ctx, input_picture_ptr_central, src_center_ptr, accum, count, TF_BW, TF_BH, ss_x, ss_y);
@@ -2869,6 +2950,9 @@ static EbErrorType produce_temporally_filtered_pic(PictureParentControlSet** pcs
             else {
                 apply_filtering_central_highbd(
                     ctx, input_picture_ptr_central, altref_buffer_highbd_ptr, accum, count, TF_BW, TF_BH, ss_x, ss_y);
+            }
+#endif
+#if SVT_AV1_HAVE_VULKAN
             }
 #endif
 
@@ -2960,12 +3044,36 @@ static EbErrorType produce_temporally_filtered_pic(PictureParentControlSet** pcs
                         // Block-based MC using open-loop HME + refinement
                         // set default hme search params
                         set_hme_search_params_mctf(ctx, 0);
+                        uint64_t _tf_t0 = svt_stage_prof_begin();
                         svt_aom_motion_estimation_b64(centre_pcs,
                                                       (uint32_t)blk_row * blk_cols + blk_col,
                                                       (uint32_t)blk_col * TF_BW, // x block
                                                       (uint32_t)blk_row * TF_BH, // y block
                                                       ctx,
                                                       input_picture_ptr_central); // source picture
+                        svt_stage_prof_end(SVT_PROF_TF_ME, _tf_t0);
+#if SVT_AV1_HAVE_VULKAN
+                        if (vk_job) {
+                            VkHybridMctfRefTask* t = &vk_job->tasks[(size_t)vk_sb_idx * (size_t)vk_job->num_refs + vk_sb_cnt++];
+                            t->sb_idx  = (int32_t)vk_sb_idx;
+                            t->ref_idx = vk_job->ref_idx_map[frame_index];
+                            t->mv64[0] = (int16_t)((_MVXT(ctx->p_best_mv64x64[0])) * 8);
+                            t->mv64[1] = (int16_t)((_MVYT(ctx->p_best_mv64x64[0])) * 8);
+                            for (int q32 = 0; q32 < 4; q32++) {
+                                t->mv32[q32][0] = (int16_t)((_MVXT(ctx->p_best_mv32x32[q32])) * 8);
+                                t->mv32[q32][1] = (int16_t)((_MVYT(ctx->p_best_mv32x32[q32])) * 8);
+                                for (int q16 = 0; q16 < 4; q16++) {
+                                    const uint32_t pu_index = idx_32x32_to_idx_16x16[q32][q16];
+                                    const uint32_t mv_index = tab16x16[pu_index];
+                                    const int      idx      = q32 * 4 + q16;
+                                    t->mv16[idx][0] = (int16_t)((_MVXT(ctx->p_best_mv16x16[mv_index])) * 8);
+                                    t->mv16[idx][1] = (int16_t)((_MVYT(ctx->p_best_mv16x16[mv_index])) * 8);
+                                }
+                            }
+                            continue;
+                        }
+#endif
+                        uint64_t _tf_t1 = svt_stage_prof_begin();
 
                         if (ctx->tf_use_pred_64x64_only_th &&
                             (ctx->tf_use_pred_64x64_only_th == (uint8_t)~0 || tf_use_64x64_pred(ctx))) {
@@ -3133,6 +3241,8 @@ static EbErrorType produce_temporally_filtered_pic(PictureParentControlSet** pcs
                             }
                         }
 
+                        svt_stage_prof_end(SVT_PROF_TF_SUBPEL_MC, _tf_t1);
+                        uint64_t _tf_t2 = svt_stage_prof_begin();
                         for (int block_row = 0; block_row < 2; block_row++) {
                             for (int block_col = 0; block_col < 2; block_col++) {
                                 ctx->tf_block_col = block_col;
@@ -3156,11 +3266,22 @@ static EbErrorType produce_temporally_filtered_pic(PictureParentControlSet** pcs
                                                                  encoder_bit_depth);
                             }
                         }
+                        svt_stage_prof_end(SVT_PROF_TF_FILTER, _tf_t2);
                     }
                 }
             }
 
             // Normalize filter output to produce temporally filtered frame
+#if SVT_AV1_HAVE_VULKAN
+            if (vk_job) {
+                vk_job->sb_counts[vk_sb_idx] = vk_sb_cnt;
+                if (vk_sb_idx == 0) {
+                    vk_job->decay_fp16[0] = ctx->tf_decay_factor_fp16[PLANE_Y];
+                    vk_job->decay_fp16[1] = ctx->tf_decay_factor_fp16[PLANE_U];
+                    vk_job->decay_fp16[2] = ctx->tf_decay_factor_fp16[PLANE_V];
+                }
+            } else
+#endif
             get_final_filtered_pixels(ctx,
                                       src_center_ptr_start,
                                       altref_buffer_highbd_start,
@@ -4016,6 +4137,55 @@ EbErrorType svt_av1_init_temporal_filtering(PictureParentControlSet** pcs_list, 
         } else if (centre_pcs->slice_type == I_SLICE) {
             save_y_src_pic_buffers(centre_pcs);
         }
+
+#if SVT_AV1_HAVE_VULKAN
+        vk_mctf_job_free(centre_pcs);
+        if (vk_mctf_is_eligible(pcs_list, centre_pcs, index_center, is_highbd, ss_x, ss_y)) {
+            VkMctfJob* job = (VkMctfJob*)calloc(1, sizeof(VkMctfJob));
+            if (job) {
+                EbPictureBufferDesc* cpic = centre_pcs->enhanced_unscaled_pic;
+                job->blk_cols         = (int32_t)((cpic->width + TF_BW - 1) / TF_BW);
+                job->blk_rows         = (int32_t)((cpic->height + TF_BH - 1) / TF_BH);
+                job->num_sbs          = job->blk_cols * job->blk_rows;
+                job->tf_chroma        = me_context_ptr->me_ctx->tf_chroma;
+                job->tf_mv_dist_th    = (uint32_t)CLIP3(64, 450, (int)((int)MIN(centre_pcs->aligned_height, centre_pcs->aligned_width) - 150));
+                job->pred_err_32_th   = centre_pcs->tf_ctrls.pred_error_32x32_th;
+                job->early_exit_th    = centre_pcs->tf_ctrls.subpel_early_exit_th;
+                job->half_pel_mode    = centre_pcs->tf_ctrls.half_pel_mode;
+                job->quarter_pel_mode = centre_pcs->tf_ctrls.quarter_pel_mode;
+                const int total = centre_pcs->past_altref_nframes + centre_pcs->future_altref_nframes + 1;
+                int ridx = 0;
+                for (int i = 0; i < total; i++) {
+                    if (i == index_center) {
+                        job->ref_idx_map[i] = -1;
+                        continue;
+                    }
+                    EbPictureBufferDesc* rp = pcs_list[i]->enhanced_unscaled_pic;
+                    job->ref_idx_map[i]     = ridx;
+                    job->refs[ridx].pic_num  = pcs_list[i]->picture_number;
+                    job->refs[ridx].y        = rp->y_buffer;
+                    job->refs[ridx].y_stride = rp->y_stride;
+                    job->refs[ridx].u        = rp->u_buffer;
+                    job->refs[ridx].u_stride = rp->u_stride;
+                    job->refs[ridx].v        = rp->v_buffer;
+                    job->refs[ridx].v_stride = rp->v_stride;
+                    job->refs[ridx].border   = rp->border;
+                    ridx++;
+                }
+                job->num_refs = ridx;
+                size_t max_tasks = (size_t)job->num_sbs * (size_t)(ridx > 0 ? ridx : 1);
+                job->tasks     = (VkHybridMctfRefTask*)malloc(max_tasks * sizeof(VkHybridMctfRefTask));
+                job->sb_counts = (uint32_t*)calloc((size_t)job->num_sbs, sizeof(uint32_t));
+                if (job->tasks && job->sb_counts) {
+                    centre_pcs->vk_mctf_job = job;
+                } else {
+                    free(job->tasks);
+                    free(job->sb_counts);
+                    free(job);
+                }
+            }
+        }
+#endif
     }
     svt_release_mutex(centre_pcs->temp_filt_mutex);
     me_context_ptr->me_ctx->tf_mv_dist_th = CLIP3(
@@ -4053,6 +4223,80 @@ EbErrorType svt_av1_init_temporal_filtering(PictureParentControlSet** pcs_list, 
     centre_pcs->tf_tot_vert_blks += me_context_ptr->me_ctx->tf_tot_vert_blks;
 
     if (centre_pcs->temp_filt_seg_acc == centre_pcs->tf_segments_total_count) {
+#if SVT_AV1_HAVE_VULKAN
+        if (centre_pcs->vk_mctf_job) {
+            VkMctfJob* job = (VkMctfJob*)centre_pcs->vk_mctf_job;
+            uint32_t* sb_ranges = (uint32_t*)malloc((size_t)job->num_sbs * 2 * sizeof(uint32_t));
+            uint32_t total_tasks = 0;
+            for (int32_t s = 0; s < job->num_sbs; s++) {
+                total_tasks += job->sb_counts[s];
+            }
+            VkHybridMctfRefTask* compact = (total_tasks > 0)
+                ? (VkHybridMctfRefTask*)malloc((size_t)total_tasks * sizeof(VkHybridMctfRefTask))
+                : NULL;
+            if (sb_ranges && (total_tasks == 0 || compact)) {
+                uint32_t cur = 0;
+                for (int32_t s = 0; s < job->num_sbs; s++) {
+                    uint32_t c = job->sb_counts[s];
+                    sb_ranges[s * 2]     = cur;
+                    sb_ranges[s * 2 + 1] = c;
+                    if (c > 0) {
+                        memcpy(compact + cur,
+                               job->tasks + (size_t)s * (size_t)job->num_refs,
+                               (size_t)c * sizeof(VkHybridMctfRefTask));
+                        cur += c;
+                    }
+                }
+                EbPictureBufferDesc* cpic = centre_pcs->enhanced_unscaled_pic;
+                VkHybridMctfParams mp;
+                memset(&mp, 0, sizeof(mp));
+                mp.src.pic_num      = centre_pcs->picture_number;
+                mp.src.y            = cpic->y_buffer;
+                mp.src.y_stride     = cpic->y_stride;
+                mp.src.u            = cpic->u_buffer;
+                mp.src.u_stride     = cpic->u_stride;
+                mp.src.v            = cpic->v_buffer;
+                mp.src.v_stride     = cpic->v_stride;
+                mp.src.border       = cpic->border;
+                mp.dst_y            = cpic->y_buffer;
+                mp.dst_y_stride     = cpic->y_stride;
+                mp.dst_u            = cpic->u_buffer;
+                mp.dst_u_stride     = cpic->u_stride;
+                mp.dst_v            = cpic->v_buffer;
+                mp.dst_v_stride     = cpic->v_stride;
+                mp.refs             = job->refs;
+                mp.num_refs         = job->num_refs;
+                mp.width            = cpic->width;
+                mp.height           = cpic->height;
+                mp.mi_cols_px       = (int32_t)(centre_pcs->av1_cm->mi_cols << 2);
+                mp.mi_rows_px       = (int32_t)(centre_pcs->av1_cm->mi_rows << 2);
+                mp.blk_cols         = job->blk_cols;
+                mp.blk_rows         = job->blk_rows;
+                mp.tf_mv_dist_th    = job->tf_mv_dist_th;
+                mp.decay_fp16[0]    = job->decay_fp16[0];
+                mp.decay_fp16[1]    = job->decay_fp16[1];
+                mp.decay_fp16[2]    = job->decay_fp16[2];
+                mp.tf_chroma        = job->tf_chroma;
+                mp.pred_err_32_th   = job->pred_err_32_th;
+                mp.early_exit_th    = job->early_exit_th;
+                mp.half_pel_mode    = job->half_pel_mode;
+                mp.quarter_pel_mode = job->quarter_pel_mode;
+                mp.tasks            = compact;
+                mp.num_tasks        = (int32_t)total_tasks;
+                mp.sb_ranges        = sb_ranges;
+
+                bool ok = vk_hybrid_mctf_filter_frame(
+                    (VkHybridContext*)centre_pcs->scs->enc_ctx->vk_hybrid_ctx, &mp);
+                if (!ok) {
+                    fprintf(stderr, "[vk_hybrid] MCTF GPU failed for pic %llu\n",
+                            (unsigned long long)centre_pcs->picture_number);
+                }
+            }
+            free(compact);
+            free(sb_ranges);
+            vk_mctf_job_free(centre_pcs);
+        }
+#endif
 #if DEBUG_TF
         if (!is_highbd) {
             save_YUV_to_file("filtered_picture.yuv",

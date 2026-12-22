@@ -27,7 +27,43 @@
 
 ---
 
-## 2. Full Initial Analysis — Top 10 Bit-Exact Offload Candidates
+## 2. Measured Preset 5 & Preset 2 Stage Profile + Updated Priority
+
+> **Real Hardware Profiling (`CLOCK_THREAD_CPUTIME_ID`, opt-in `SVT_STAGE_PROF=1`):**  
+> Measured on **i7-1185G7 (4C/8T, AVX-512) + Iris Xe (TGL GT2, 96 EUs, Mesa 26.2.1 ANV)** using `ref_1080p_60.y4m` (CRF 32, `keyint=30`).  
+> *Original static analysis ranked open-loop ME (`ME_PAME`) #1, but real profiling proved `ME_PAME` is only **1.9%** on Preset 5 @ 1080p while **`ME_TF` (MCTF)** is **7.0%** (#1 non-MD stage, AVX2-only) and **`TPL`** is **4.2%** (#2 non-MD stage).*
+
+| Stage | Preset 5 (120f, 25,889 ms CPU) | Preset 2 (30f, 33,957 ms CPU) | Current Status / Next Target |
+|---|---:|---:|---|
+| `MD_ENCDEC` (`MD_PD1` 71.9%, `MD_PD0` 4.1%, `MD_ENC` 1.2%) | **79.1%** | **70.8%** | Keep on CPU (tight causal deps / AVX-512) |
+| **`ME_TF` (MCTF)** (`TF_SUBMC` 3.0%, `TF_ME` 1.5%, `TF_FILT` 1.5%, rem 1.0%) | **7.0%** | **7.3%** | **`h_v0.3` DONE** — **100% bit-exact**, `-70.1%` CPU `ME_TF` (`1,819 → 543 ms`) |
+| **`TPL`** | **4.2%** | **8.1%** | **Next target (`h_v0.4`)** — #2 non-MD stage |
+| `EC` (CABAC) | 2.3% | 0.4% | Keep on CPU (sequential bit-coder) |
+| `ME_PAME` (open-loop ME) | **1.9%** | 2.3% | Deferred (AVX-512 + `sea_planes` already fast) |
+| `CDEF` (`total_fs = 6` at M5) | 1.7% | 2.0% | `h_v0.2` DONE (needs packed-`uint` rewrite of `cdef_mse.comp`) |
+| `REST` (Wiener at M5; Wiener+SGR at M2) | 1.5% | **8.7%** | High ROI on quality presets (M0–M3) |
+| `SRC_OPS` / `DLF` / `PA` | 1.0% / 0.8% / 0.5% | 0.1% / 0.2% / 0.1% | Low share at M5 |
+
+### Verified Milestone Results (`tools/hybrid_bench/results.tsv`, Preset 5 @ 1080p, CRF 32, `keyint=30`)
+
+| Version | Flags | Frames | Baseline (s / fps) | Hybrid (s / fps) | Delta vs Base | Bit-Exact | Notes |
+|---|---|---:|---:|---:|---:|:---:|---|
+| `h_v0.2` | `--enable-vk-hybrid 1 --enable-cdef-hybrid 1` | 60 | `2.0406s / 30.509` | `2.2232s / 28.105` | `-8.21%` | **YES** | `cdef_mse.comp` byte-scattered `uint8_t` loads (130 sends, `4.3 ms/f`) |
+| `h_v0.3` | `--enable-vk-hybrid 1 --enable-mctf-hybrid 1` | 60 | `1.9101s / 32.729` | `2.2566s / 27.829` | `-15.35%` | **YES** | Cold-cache upload + shorter clip |
+| `h_v0.3` | `--enable-vk-hybrid 1 --enable-mctf-hybrid 1` | 120 | `3.9091s / 31.465` | `4.0266s / 30.689` | `-2.92%` | **YES** | HW `dp4a`, 0 spills; **~tie vs `HybridBin OFF` (`4.0196s / 30.713 fps`)** |
+| `h_v0.3` | `--enable-vk-hybrid 0` (control) | 120 | `3.8498s / 31.947` | `4.0196s / 30.713` | `-4.22%` | **YES** | Baseline gap to investigate (code layout / profiler hooks) |
+
+> **Key Iris Xe ANV Lessons Learned (`h_v0.2` – `h_v0.3`):**
+> - **Never use `uint8_t` byte-scattered SSBO loads** (130 sends, `4.3 ms/f` in CDEF). Always pack 4 pixels into `uint` + funnel shifts.
+> - **Never hardcode `gl_SubgroupSize == 32`** — ANV chooses `SIMD8` (`gl_SubgroupSize == 8`, `gl_NumSubgroups == 8`) on complex shaders; always loop `0 .. gl_NumSubgroups`.
+> - **Move dynamic `const int[16][8]` filter tables to a `std140` uniform LUT buffer** — eliminated `54:52` register spills in `mctf_subpel.comp`.
+> - **Hardware `dp4a` (`dotPacked4x8AccSatEXT`)** works with `px ^ 0x80808080u` (since `∑taps == 128` for all non-zero AV1 phases and all taps fit in `int8_t` `[-24..+126]`).
+> - **`OriginalBin_LTO_PGO_off/SvtAv1EncApp` has a stale baked RPATH** — always invoke with `LD_LIBRARY_PATH=$PWD/OriginalBin_LTO_PGO_off` (already handled in `tools/hybrid_bench/`).
+> - **MCTF GPU stats (120f, 28 altref frames, avg 2,823 tasks):** `upload=4.43 ms/f` (cache 59 hits / 124 misses), `subpel_gpu=11.55 ms/f` (SIMD8, 0 spills, 621 sends), `filt_gpu=6.33 ms/f` (SIMD8, 0 spills, 160 sends), `readback=0.60 ms/f`. CPU `ME_TF` dropped **`1,819 → 543 ms` (`-70.1%`)**.
+
+---
+
+## 2b. Initial Static Analysis — Top 10 Bit-Exact Offload Candidates
 
 > **% Conventions:**
 > - **End-to-End Speed Gain (%)**: Realistic whole-encoder speedup on **M2–M6 VOD presets** (Amdahl-bounded, accounting for CPU/iGPU overlap and shared LPDDR4x bandwidth/TDP on i7-1185G7 + Iris Xe). Speedups are **not linearly additive**.

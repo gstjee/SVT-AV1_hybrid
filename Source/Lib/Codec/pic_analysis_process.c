@@ -28,6 +28,7 @@
 #include "pic_analysis_results.h"
 #include "reference_object.h"
 #include "utility.h"
+#include "vk_stage_prof.h"
 #include "me_context.h"
 #include "pic_operators.h"
 #include "resize.h"
@@ -2006,6 +2007,7 @@ EbErrorType svt_aom_picture_analysis_kernel_iter(void* context) {
 
     // Get Input Full Object
     EB_GET_FULL_OBJECT(pa_ctx->resource_coordination_results_input_fifo_ptr, &in_results_wrapper_ptr);
+    uint64_t _prof_t0 = svt_stage_prof_begin();
 
     in_results_ptr = (ResourceCoordinationResults*)in_results_wrapper_ptr->object_ptr;
     pcs            = (PictureParentControlSet*)in_results_ptr->pcs_wrapper->object_ptr;
@@ -2115,6 +2117,7 @@ EbErrorType svt_aom_picture_analysis_kernel_iter(void* context) {
 
     // Post the Full Results Object
     svt_post_full_object(out_results_wrapper);
+    svt_stage_prof_end(SVT_PROF_PA, _prof_t0);
 
     return EB_ErrorNone;
 }

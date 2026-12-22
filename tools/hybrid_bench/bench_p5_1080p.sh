@@ -34,6 +34,9 @@ CRF="${CRF:-$DEFAULT_CRF}"
 KEYINT="${KEYINT:-$DEFAULT_KEYINT}"
 WARMUP="${WARMUP:-1}"
 RUNS="${RUNS:-3}"
+FRAMES="${FRAMES:-}"
+FRAMES_ARG=()
+if [[ -n "$FRAMES" ]]; then FRAMES_ARG=(--frames "$FRAMES"); fi
 CLIP_NAME="$(basename "$CLIP")"
 FLAG_STR="${HYB_FLAGS[*]:-none}"
 
@@ -58,7 +61,7 @@ run_series() {
 
     for ((i = 1; i <= WARMUP; i++)); do
         LD_LIBRARY_PATH="$bin_dir" "$bin_dir/SvtAv1EncApp" \
-            --preset "$PRESET" --crf "$CRF" --keyint "$KEYINT" --no-progress 1 \
+            --preset "$PRESET" --crf "$CRF" --keyint "$KEYINT" --no-progress 1 "${FRAMES_ARG[@]}" \
             -i "$CLIP" -b "$out_ivf" "${extra[@]}" >/dev/null 2>&1
     done
 
@@ -69,7 +72,7 @@ run_series() {
         local t0 t1 elapsed fps
         t0="$(date +%s%N)"
         LD_LIBRARY_PATH="$bin_dir" "$bin_dir/SvtAv1EncApp" \
-            --preset "$PRESET" --crf "$CRF" --keyint "$KEYINT" --no-progress 1 \
+            --preset "$PRESET" --crf "$CRF" --keyint "$KEYINT" --no-progress 1 "${FRAMES_ARG[@]}" \
             -i "$CLIP" -b "$out_ivf" "${extra[@]}" >"$log_file" 2>&1
         t1="$(date +%s%N)"
         elapsed="$(awk -v a="$t0" -v b="$t1" 'BEGIN { printf "%.4f", (b-a)/1e9 }')"

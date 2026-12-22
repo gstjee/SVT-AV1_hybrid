@@ -27,6 +27,7 @@
 #include "pcs.h"
 #include "resize.h"
 #include "super_res.h"
+#include "vk_stage_prof.h"
 #if SVT_AV1_HAVE_VULKAN
 #include "vk_hybrid.h"
 #endif
@@ -801,6 +802,7 @@ EbErrorType svt_aom_cdef_kernel_iter(void* context) {
 
     // Get DLF Results
     EB_GET_FULL_OBJECT(context_ptr->cdef_input_fifo_ptr, &dlf_results_wrapper);
+    uint64_t _prof_t0 = svt_stage_prof_begin();
 
     dlf_results                   = (DlfResults*)dlf_results_wrapper->object_ptr;
     pcs                           = (PictureControlSet*)dlf_results->pcs_wrapper->object_ptr;
@@ -926,6 +928,7 @@ EbErrorType svt_aom_cdef_kernel_iter(void* context) {
 
     // Release Dlf Results
     svt_release_object(dlf_results_wrapper);
+    svt_stage_prof_end(SVT_PROF_CDEF, _prof_t0);
 
     return EB_ErrorNone;
 }

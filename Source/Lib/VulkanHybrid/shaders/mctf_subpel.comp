@@ -1,0 +1,578 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : enable
+#extension GL_EXT_integer_dot_product : require
+
+/*
+ * MCTF Sub-pixel Motion Search — Optimized Zero-Spill Coalesced Kernel
+ *
+ * Optimizations vs v1:
+ *  1. K_REG & K_SHARP in uniform LUT buffer (zero dynamic const-array spills).
+ *  2. Zero live mv16[16]/err16[16] arrays across threads (tid==0 writes directly to results[]).
+ *  3. Coalesced row access: 16 lanes/row for 64x64, 8 lanes/row for 32x32, 4 lanes/row for 16x16.
+ *  4. 100% packed uint loads (zero uint8_t SSBO sends).
+ *  5. 100% bit-exact vs SVT-AV1 CPU reference (dx outer / dy inner tie-break order).
+ */
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PC {
+    uint num_tasks;
+    uint src_slot;
+    int  width;
+    int  height;
+    int  mi_cols_px;
+    int  mi_rows_px;
+    int  slot_y_stride;
+    int  slot_y_height;
+    int  pad_y;
+    int  blk_cols;
+    uint pred_err_32_th;
+    uint early_exit_th;
+    uint half_pel_mode;
+    uint quarter_pel_mode;
+} pc;
+
+layout(std430, binding = 0) readonly buffer RefPoolY { uint ref_y[]; };
+layout(std430, binding = 1) readonly buffer Tasks    { int  tasks[]; };
+layout(std430, binding = 2) writeonly buffer Results { uint results[]; };
+layout(std140, binding = 3) uniform Luts {
+    ivec4 k_reg[32];
+    ivec4 k_sharp[32];
+    ivec4 k_reg_pk[8];    // 16 phases x int8x4 pair (lo, hi) packed in uvec2
+    ivec4 k_sharp_pk[8];  // 16 phases x int8x4 pair (lo, hi) packed in uvec2
+    uvec4 expf_v[33];
+    uvec4 sqrt_v[4];
+} luts;
+
+shared uint s_src[64 * 16];       // 4 KiB
+shared int  s_im[23 * 64];        // 5.88 KiB
+shared int  s_red_sum[8];
+shared uint s_red_sse[8];
+shared int  s_red_sum2[8];
+shared uint s_red_sse2[8];
+
+ivec2 unpack_mv(int packed) {
+    return ivec2(bitfieldExtract(packed, 0, 16), bitfieldExtract(packed, 16, 16));
+}
+
+uint pack_mv(ivec2 mv) {
+    return (uint(mv.x) & 0xFFFFu) | ((uint(mv.y) & 0xFFFFu) << 16u);
+}
+
+uint load_u32_y(uint byte_off) {
+    uint wi = byte_off >> 2u;
+    uint sh = (byte_off & 3u) * 8u;
+    uint w0 = ref_y[wi];
+    if (sh == 0u) return w0;
+    return (w0 >> sh) | (ref_y[wi + 1u] << (32u - sh));
+}
+
+void clamp_mv_luma(ivec2 mv8, int pu_x, int pu_y, int bsize, out ivec2 pos, out ivec2 sp) {
+    int spel_left  = (4 + bsize) << 4;
+    int spel_right = spel_left - 16;
+
+    int mb_top    = -(pu_y * 8);
+    int mb_bottom = (pc.mi_rows_px - bsize - pu_y) * 8;
+    int mb_left   = -(pu_x * 8);
+    int mb_right  = (pc.mi_cols_px - bsize - pu_x) * 8;
+
+    int qx = clamp(mv8.x * 2, mb_left * 2 - spel_left, mb_right * 2 + spel_right);
+    int qy = clamp(mv8.y * 2, mb_top * 2 - spel_left, mb_bottom * 2 + spel_right);
+
+    pos = ivec2(pu_x + (qx >> 4), pu_y + (qy >> 4));
+    sp  = ivec2(qx & 15, qy & 15);
+}
+
+uint reduce_var_bsize(int lsum, uint lsse, uint shift_log2_area) {
+    uint sg_id = gl_SubgroupID;
+    int  ss = subgroupAdd(lsum);
+    uint sq = subgroupAdd(lsse);
+    if (subgroupElect()) {
+        s_red_sum[sg_id] = ss;
+        s_red_sse[sg_id] = sq;
+    }
+    barrier();
+    int  tot_sum = 0;
+    uint tot_sse = 0u;
+    for (uint s = 0u; s < gl_NumSubgroups; s++) {
+        tot_sum += s_red_sum[s];
+        tot_sse += s_red_sse[s];
+    }
+    barrier();
+    uint asum = uint(abs(tot_sum));
+    uint hi, lo;
+    umulExtended(asum, asum, hi, lo);
+    return tot_sse - ((hi << (32u - shift_log2_area)) | (lo >> shift_log2_area));
+}
+
+ivec2 get_pk_reg(int phase) {
+    ivec4 v = luts.k_reg_pk[phase >> 1];
+    return ((phase & 1) == 0) ? v.xy : v.zw;
+}
+
+ivec2 get_pk_sharp(int phase) {
+    ivec4 v = luts.k_sharp_pk[phase >> 1];
+    return ((phase & 1) == 0) ? v.xy : v.zw;
+}
+
+// Hardware DP4A 8-tap dot product: (px - 128) dot taps + acc_base.
+// Since sum(taps) == 128 for all non-zero phases:
+//   acc_base = 16384 -> exact sum(px * taps)
+//   acc_base = 32768 -> exact 16384 + sum(px * taps)
+int dot8_dp4a(uint p0_s, uint p1_s, ivec2 pk, int acc_base) {
+    int s = dotPacked4x8AccSatEXT(int(p0_s), pk.x, acc_base);
+    return dotPacked4x8AccSatEXT(int(p1_s), pk.y, s);
+}
+
+uint funnel(uint lo, uint hi, uint sh) {
+    return (sh == 0u) ? lo : ((lo >> sh) | (hi << (32u - sh)));
+}
+
+// Coalesced bilinear evaluation for bsize=64 (16 lanes/row, 4 rows/iter) and bsize=32 (8 lanes/row, 8 rows/iter).
+uint eval_bilinear(uint ref_base_bytes, int pu_x, int pu_y, int lx_off, int ly_off, int bsize, ivec2 mv8) {
+    uint tid = gl_LocalInvocationID.x;
+    ivec2 pos, sp;
+    clamp_mv_luma(mv8, pu_x, pu_y, bsize, pos, sp);
+
+    uint stride = uint(pc.slot_y_stride);
+    uint words_per_row = uint(bsize >> 2); // 16 for 64x64, 8 for 32x32
+    uint row_step = (bsize == 64) ? 4u : 8u;
+    uint x_word = tid & (words_per_row - 1u);
+    uint y_base = tid / words_per_row;
+    uint src_col = uint(lx_off >> 2) + x_word;
+
+    int xw0 = 128 - (sp.x << 3);
+    int xw1 = sp.x << 3;
+    int yw0 = 128 - (sp.y << 3);
+    int yw1 = sp.y << 3;
+
+    int lsum = 0;
+    uint lsse = 0u;
+
+    for (uint ry = y_base; ry < uint(bsize); ry += row_step) {
+        uint spk = s_src[(uint(ly_off) + ry) * 16u + src_col];
+        uint off0 = ref_base_bytes + uint(pc.pad_y + pos.y + int(ry)) * stride + uint(pc.pad_y + pos.x + int(x_word * 4u));
+        if (sp.x == 0 && sp.y == 0) {
+            uint rp = load_u32_y(off0);
+            for (uint b = 0u; b < 4u; b++) {
+                int d = int((rp >> (b * 8u)) & 0xFFu) - int((spk >> (b * 8u)) & 0xFFu);
+                lsum += d;
+                lsse += uint(d * d);
+            }
+        } else if (sp.x != 0 && sp.y == 0) {
+            uint wi = off0 >> 2u;
+            uint sh = (off0 & 3u) * 8u;
+            uint w0 = ref_y[wi]; uint w1 = ref_y[wi + 1u]; uint w2 = ref_y[wi + 2u];
+            uint p0 = (sh == 0u) ? w0 : ((w0 >> sh) | (w1 << (32u - sh)));
+            uint b4 = (sh == 0u) ? (w1 & 0xFFu) : (((w1 >> sh) | (w2 << (32u - sh))) & 0xFFu);
+            uint a_prev = p0 & 0xFFu;
+            for (uint b = 0u; b < 4u; b++) {
+                uint a_cur = (b < 3u) ? ((p0 >> ((b + 1u) * 8u)) & 0xFFu) : b4;
+                int pv = clamp((((xw0 * int(a_prev) + xw1 * int(a_cur) + 4) >> 3) + 8) >> 4, 0, 255);
+                int d = pv - int((spk >> (b * 8u)) & 0xFFu);
+                lsum += d;
+                lsse += uint(d * d);
+                a_prev = a_cur;
+            }
+        } else if (sp.x == 0 && sp.y != 0) {
+            uint r0w = load_u32_y(off0);
+            uint r1w = load_u32_y(off0 + stride);
+            for (uint b = 0u; b < 4u; b++) {
+                int s0 = int((r0w >> (b * 8u)) & 0xFFu);
+                int s1 = int((r1w >> (b * 8u)) & 0xFFu);
+                int pv = clamp((yw0 * s0 + yw1 * s1 + 64) >> 7, 0, 255);
+                int d = pv - int((spk >> (b * 8u)) & 0xFFu);
+                lsum += d;
+                lsse += uint(d * d);
+            }
+        } else {
+            uint wi0 = off0 >> 2u;
+            uint sh = (off0 & 3u) * 8u;
+            uint w00 = ref_y[wi0]; uint w01 = ref_y[wi0 + 1u]; uint w02 = ref_y[wi0 + 2u];
+            uint p0 = (sh == 0u) ? w00 : ((w00 >> sh) | (w01 << (32u - sh)));
+            uint b40 = (sh == 0u) ? (w01 & 0xFFu) : (((w01 >> sh) | (w02 << (32u - sh))) & 0xFFu);
+
+            uint off1 = off0 + stride;
+            uint wi1 = off1 >> 2u;
+            uint w10 = ref_y[wi1]; uint w11 = ref_y[wi1 + 1u]; uint w12 = ref_y[wi1 + 2u];
+            uint p1 = (sh == 0u) ? w10 : ((w10 >> sh) | (w11 << (32u - sh)));
+            uint b41 = (sh == 0u) ? (w11 & 0xFFu) : (((w11 >> sh) | (w12 << (32u - sh))) & 0xFFu);
+
+            uint a_prev = p0 & 0xFFu;
+            uint b_prev = p1 & 0xFFu;
+            for (uint b = 0u; b < 4u; b++) {
+                uint a_cur = (b < 3u) ? ((p0 >> ((b + 1u) * 8u)) & 0xFFu) : b40;
+                uint b_cur = (b < 3u) ? ((p1 >> ((b + 1u) * 8u)) & 0xFFu) : b41;
+                int im0 = (16384 + xw0 * int(a_prev) + xw1 * int(a_cur) + 4) >> 3;
+                int im1 = (16384 + xw0 * int(b_prev) + xw1 * int(b_cur) + 4) >> 3;
+                int pv  = clamp(((524288 + yw0 * im0 + yw1 * im1 + 1024) >> 11) - 384, 0, 255);
+                int d   = pv - int((spk >> (b * 8u)) & 0xFFu);
+                lsum += d;
+                lsse += uint(d * d);
+                a_prev = a_cur;
+                b_prev = b_cur;
+            }
+        }
+    }
+
+    return reduce_var_bsize(lsum, lsse, (bsize == 64) ? 12u : 10u);
+}
+
+// Coalesced 16x16 EIGHTTAP_REGULAR (4 lanes/row, 4 px/lane).
+uint eval_8tap_16(uint ref_base_bytes, int pu_x, int pu_y, int lx_off, int ly_off, ivec2 mv8) {
+    uint tid = gl_LocalInvocationID.x;
+    uint ly = tid >> 2u;
+    uint lx4 = tid & 3u;
+    ivec2 pos, sp;
+    clamp_mv_luma(mv8, pu_x, pu_y, 16, pos, sp);
+
+    uint stride = uint(pc.slot_y_stride);
+    uint src_pk = s_src[(uint(ly_off) + ly) * 16u + uint(lx_off >> 2) + lx4];
+
+    int lsum = 0;
+    uint lsse = 0u;
+
+    if (sp.x == 0 && sp.y == 0) {
+        uint off = ref_base_bytes + uint(pc.pad_y + pos.y + int(ly)) * stride + uint(pc.pad_y + pos.x + int(lx4 * 4u));
+        uint rp = load_u32_y(off);
+        for (uint b = 0u; b < 4u; b++) {
+            int d = int((rp >> (b * 8u)) & 0xFFu) - int((src_pk >> (b * 8u)) & 0xFFu);
+            lsum += d;
+            lsse += uint(d * d);
+        }
+    } else if (sp.x != 0 && sp.y == 0) {
+        ivec2 pkx = get_pk_reg(sp.x);
+        uint off = ref_base_bytes + uint(pc.pad_y + pos.y + int(ly)) * stride + uint(pc.pad_y + pos.x + int(lx4 * 4u) - 3);
+        uint sh = (off & 3u) * 8u;
+        uint wi = off >> 2u;
+        uint w0 = ref_y[wi]; uint w1 = ref_y[wi + 1u]; uint w2 = ref_y[wi + 2u]; uint w3 = ref_y[wi + 3u];
+        uint p0 = funnel(w0, w1, sh) ^ 0x80808080u;
+        uint p1 = funnel(w1, w2, sh) ^ 0x80808080u;
+        uint p2 = funnel(w2, w3, sh) ^ 0x80808080u;
+        for (uint b = 0u; b < 4u; b++) {
+            uint bs = b * 8u;
+            uint a = funnel(p0, p1, bs);
+            uint c = funnel(p1, p2, bs);
+            int sum = dot8_dp4a(a, c, pkx, 16384);
+            int pv = clamp((((sum + 4) >> 3) + 8) >> 4, 0, 255);
+            int d = pv - int((src_pk >> bs) & 0xFFu);
+            lsum += d;
+            lsse += uint(d * d);
+        }
+    } else if (sp.x == 0 && sp.y != 0) {
+        ivec4 fy0 = luts.k_reg[sp.y * 2];
+        ivec4 fy1 = luts.k_reg[sp.y * 2 + 1];
+        int fy[8] = int[8](fy0.x, fy0.y, fy0.z, fy0.w, fy1.x, fy1.y, fy1.z, fy1.w);
+        ivec4 sums = ivec4(0);
+        uint base = ref_base_bytes + uint(pc.pad_y + pos.y + int(ly) - 3) * stride + uint(pc.pad_y + pos.x + int(lx4 * 4u));
+        for (int k = 0; k < 8; k++) {
+            uint rp = load_u32_y(base + uint(k) * stride);
+            int fk = fy[k];
+            sums.x += fk * int(rp & 0xFFu);
+            sums.y += fk * int((rp >> 8u) & 0xFFu);
+            sums.z += fk * int((rp >> 16u) & 0xFFu);
+            sums.w += fk * int((rp >> 24u) & 0xFFu);
+        }
+        for (uint b = 0u; b < 4u; b++) {
+            int pv = clamp((sums[b] + 64) >> 7, 0, 255);
+            int d = pv - int((src_pk >> (b * 8u)) & 0xFFu);
+            lsum += d;
+            lsse += uint(d * d);
+        }
+    } else {
+        ivec2 pkx = get_pk_reg(sp.x);
+        ivec4 fy0 = luts.k_reg[sp.y * 2];
+        ivec4 fy1 = luts.k_reg[sp.y * 2 + 1];
+        for (uint iy = ly; iy < 23u; iy += 16u) {
+            uint off = ref_base_bytes + uint(pc.pad_y + pos.y + int(iy) - 3) * stride + uint(pc.pad_y + pos.x + int(lx4 * 4u) - 3);
+            uint sh = (off & 3u) * 8u;
+            uint wi = off >> 2u;
+            uint w0 = ref_y[wi]; uint w1 = ref_y[wi + 1u]; uint w2 = ref_y[wi + 2u]; uint w3 = ref_y[wi + 3u];
+            uint p0 = funnel(w0, w1, sh) ^ 0x80808080u;
+            uint p1 = funnel(w1, w2, sh) ^ 0x80808080u;
+            uint p2 = funnel(w2, w3, sh) ^ 0x80808080u;
+            uint dst_i = iy * 16u + lx4 * 4u;
+            for (uint b = 0u; b < 4u; b++) {
+                uint bs = b * 8u;
+                int sum = dot8_dp4a(funnel(p0, p1, bs), funnel(p1, p2, bs), pkx, 32768);
+                s_im[dst_i + b] = (sum + 4) >> 3;
+            }
+        }
+        barrier();
+        uint cb = lx4 * 4u;
+        for (uint b = 0u; b < 4u; b++) {
+            uint c = cb + b;
+            int sum = 524288 +
+                fy0.x * s_im[(ly + 0u) * 16u + c] + fy0.y * s_im[(ly + 1u) * 16u + c] +
+                fy0.z * s_im[(ly + 2u) * 16u + c] + fy0.w * s_im[(ly + 3u) * 16u + c] +
+                fy1.x * s_im[(ly + 4u) * 16u + c] + fy1.y * s_im[(ly + 5u) * 16u + c] +
+                fy1.z * s_im[(ly + 6u) * 16u + c] + fy1.w * s_im[(ly + 7u) * 16u + c];
+            int pv = clamp(((sum + 1024) >> 11) - 384, 0, 255);
+            int d = pv - int((src_pk >> (b * 8u)) & 0xFFu);
+            lsum += d;
+            lsse += uint(d * d);
+        }
+    }
+
+    return reduce_var_bsize(lsum, lsse, 8u);
+}
+
+bool should_early_exit(uint best_dist, uint bsize) {
+    return (best_dist == 0u) || (pc.early_exit_th != 0u && best_dist < (bsize * bsize) * pc.early_exit_th);
+}
+
+void search_bilinear(uint ref_base_bytes, int pu_x, int pu_y, int lx, int ly, int bsize,
+                     inout ivec2 mv, out uint best_dist) {
+    best_dist = eval_bilinear(ref_base_bytes, pu_x, pu_y, lx, ly, bsize, mv);
+    if (pc.half_pel_mode != 0u) {
+        ivec2 base = mv;
+        for (int dx = -4; dx <= 4; dx += 4) {
+            for (int dy = -4; dy <= 4; dy += 4) {
+                if ((dx == 0 && dy == 0) || (pc.half_pel_mode >= 2u && dx != 0 && dy != 0)) continue;
+                if (should_early_exit(best_dist, uint(bsize))) continue;
+                ivec2 cand = base + ivec2(dx, dy);
+                uint d = eval_bilinear(ref_base_bytes, pu_x, pu_y, lx, ly, bsize, cand);
+                if (d < best_dist) { best_dist = d; mv = cand; }
+            }
+        }
+    }
+    if (pc.quarter_pel_mode != 0u) {
+        ivec2 base = mv;
+        for (int dx = -2; dx <= 2; dx += 2) {
+            for (int dy = -2; dy <= 2; dy += 2) {
+                if ((dx == 0 && dy == 0) || (pc.quarter_pel_mode >= 2u && dx != 0 && dy != 0)) continue;
+                if (should_early_exit(best_dist, uint(bsize))) continue;
+                ivec2 cand = base + ivec2(dx, dy);
+                uint d = eval_bilinear(ref_base_bytes, pu_x, pu_y, lx, ly, bsize, cand);
+                if (d < best_dist) { best_dist = d; mv = cand; }
+            }
+        }
+    }
+}
+
+void search_16(uint ref_base_bytes, int pu_x, int pu_y, int lx, int ly,
+               inout ivec2 mv, out uint best_dist) {
+    best_dist = eval_8tap_16(ref_base_bytes, pu_x, pu_y, lx, ly, mv);
+    if (pc.half_pel_mode != 0u) {
+        ivec2 base = mv;
+        for (int dx = -4; dx <= 4; dx += 4) {
+            for (int dy = -4; dy <= 4; dy += 4) {
+                if ((dx == 0 && dy == 0) || (pc.half_pel_mode >= 2u && dx != 0 && dy != 0)) continue;
+                if (should_early_exit(best_dist, 16u)) continue;
+                ivec2 cand = base + ivec2(dx, dy);
+                uint d = eval_8tap_16(ref_base_bytes, pu_x, pu_y, lx, ly, cand);
+                if (d < best_dist) { best_dist = d; mv = cand; }
+            }
+        }
+    }
+    if (pc.quarter_pel_mode != 0u) {
+        ivec2 base = mv;
+        for (int dx = -2; dx <= 2; dx += 2) {
+            for (int dy = -2; dy <= 2; dy += 2) {
+                if ((dx == 0 && dy == 0) || (pc.quarter_pel_mode >= 2u && dx != 0 && dy != 0)) continue;
+                if (should_early_exit(best_dist, 16u)) continue;
+                ivec2 cand = base + ivec2(dx, dy);
+                uint d = eval_8tap_16(ref_base_bytes, pu_x, pu_y, lx, ly, cand);
+                if (d < best_dist) { best_dist = d; mv = cand; }
+            }
+        }
+    }
+}
+
+void compute_64_sharp_err32(uint ref_base_bytes, int sb_x, int sb_y, ivec2 mv64, uint rb) {
+    uint tid = gl_LocalInvocationID.x;
+    uint sg_id = gl_SubgroupID;
+    ivec2 pos, sp;
+    clamp_mv_luma(mv64, sb_x, sb_y, 64, pos, sp);
+    uint stride = uint(pc.slot_y_stride);
+    ivec2 pkx_s = get_pk_sharp(sp.x);
+    ivec4 fy0 = luts.k_sharp[sp.y * 2];
+    ivec4 fy1 = luts.k_sharp[sp.y * 2 + 1];
+
+    for (uint band = 0u; band < 2u; band++) {
+        int sL = 0; uint qL = 0u;
+        int sR = 0; uint qR = 0u;
+        for (uint strip = 0u; strip < 2u; strip++) {
+            uint y0 = band * 32u + strip * 16u;
+            if (sp.x != 0 && sp.y != 0) {
+                for (uint iy = 0u; iy < 23u; iy++) {
+                    uint off = ref_base_bytes + uint(pc.pad_y + pos.y + int(y0 + iy) - 3) * stride + uint(pc.pad_y + pos.x + int(tid) - 3);
+                    uint sh = (off & 3u) * 8u;
+                    uint wi = off >> 2u;
+                    uint w0 = ref_y[wi]; uint w1 = ref_y[wi + 1u]; uint w2 = ref_y[wi + 2u];
+                    uint p0 = funnel(w0, w1, sh) ^ 0x80808080u;
+                    uint p1 = funnel(w1, w2, sh) ^ 0x80808080u;
+                    int sum = dot8_dp4a(p0, p1, pkx_s, 32768);
+                    s_im[iy * 64u + tid] = (sum + 4) >> 3;
+                }
+                barrier();
+                for (uint ry = 0u; ry < 16u; ry++) {
+                    int sum = 524288 +
+                        fy0.x * s_im[(ry + 0u) * 64u + tid] + fy0.y * s_im[(ry + 1u) * 64u + tid] +
+                        fy0.z * s_im[(ry + 2u) * 64u + tid] + fy0.w * s_im[(ry + 3u) * 64u + tid] +
+                        fy1.x * s_im[(ry + 4u) * 64u + tid] + fy1.y * s_im[(ry + 5u) * 64u + tid] +
+                        fy1.z * s_im[(ry + 6u) * 64u + tid] + fy1.w * s_im[(ry + 7u) * 64u + tid];
+                    int pv = clamp(((sum + 1024) >> 11) - 384, 0, 255);
+                    uint sw = s_src[(y0 + ry) * 16u + (tid >> 2u)];
+                    int d = pv - int((sw >> ((tid & 3u) * 8u)) & 0xFFu);
+                    if (tid < 32u) { sL += d; qL += uint(d * d); }
+                    else           { sR += d; qR += uint(d * d); }
+                }
+                barrier();
+            } else if (sp.x == 0 && sp.y == 0) {
+                for (uint ry = 0u; ry < 16u; ry++) {
+                    uint off = ref_base_bytes + uint(pc.pad_y + pos.y + int(y0 + ry)) * stride + uint(pc.pad_y + pos.x + int(tid));
+                    int pv = int((ref_y[off >> 2u] >> ((off & 3u) * 8u)) & 0xFFu);
+                    uint sw = s_src[(y0 + ry) * 16u + (tid >> 2u)];
+                    int d = pv - int((sw >> ((tid & 3u) * 8u)) & 0xFFu);
+                    if (tid < 32u) { sL += d; qL += uint(d * d); }
+                    else           { sR += d; qR += uint(d * d); }
+                }
+            } else if (sp.x != 0) {
+                for (uint ry = 0u; ry < 16u; ry++) {
+                    uint off = ref_base_bytes + uint(pc.pad_y + pos.y + int(y0 + ry)) * stride + uint(pc.pad_y + pos.x + int(tid) - 3);
+                    uint sh = (off & 3u) * 8u;
+                    uint wi = off >> 2u;
+                    uint w0 = ref_y[wi]; uint w1 = ref_y[wi + 1u]; uint w2 = ref_y[wi + 2u];
+                    uint p0 = funnel(w0, w1, sh) ^ 0x80808080u;
+                    uint p1 = funnel(w1, w2, sh) ^ 0x80808080u;
+                    int sum = dot8_dp4a(p0, p1, pkx_s, 16384);
+                    int pv = clamp((((sum + 4) >> 3) + 8) >> 4, 0, 255);
+                    uint sw = s_src[(y0 + ry) * 16u + (tid >> 2u)];
+                    int d = pv - int((sw >> ((tid & 3u) * 8u)) & 0xFFu);
+                    if (tid < 32u) { sL += d; qL += uint(d * d); }
+                    else           { sR += d; qR += uint(d * d); }
+                }
+            } else {
+                for (uint ry = 0u; ry < 16u; ry++) {
+                    uint base = ref_base_bytes + uint(pc.pad_y + pos.y + int(y0 + ry) - 3) * stride + uint(pc.pad_y + pos.x + int(tid));
+                    uint o0 = base;                 uint o1 = base + stride;
+                    uint o2 = base + stride * 2u;   uint o3 = base + stride * 3u;
+                    uint o4 = base + stride * 4u;   uint o5 = base + stride * 5u;
+                    uint o6 = base + stride * 6u;   uint o7 = base + stride * 7u;
+                    int sum =
+                        fy0.x * int((ref_y[o0 >> 2u] >> ((o0 & 3u) * 8u)) & 0xFFu) +
+                        fy0.y * int((ref_y[o1 >> 2u] >> ((o1 & 3u) * 8u)) & 0xFFu) +
+                        fy0.z * int((ref_y[o2 >> 2u] >> ((o2 & 3u) * 8u)) & 0xFFu) +
+                        fy0.w * int((ref_y[o3 >> 2u] >> ((o3 & 3u) * 8u)) & 0xFFu) +
+                        fy1.x * int((ref_y[o4 >> 2u] >> ((o4 & 3u) * 8u)) & 0xFFu) +
+                        fy1.y * int((ref_y[o5 >> 2u] >> ((o5 & 3u) * 8u)) & 0xFFu) +
+                        fy1.z * int((ref_y[o6 >> 2u] >> ((o6 & 3u) * 8u)) & 0xFFu) +
+                        fy1.w * int((ref_y[o7 >> 2u] >> ((o7 & 3u) * 8u)) & 0xFFu);
+                    int pv = clamp((sum + 64) >> 7, 0, 255);
+                    uint sw = s_src[(y0 + ry) * 16u + (tid >> 2u)];
+                    int d = pv - int((sw >> ((tid & 3u) * 8u)) & 0xFFu);
+                    if (tid < 32u) { sL += d; qL += uint(d * d); }
+                    else           { sR += d; qR += uint(d * d); }
+                }
+            }
+        }
+        int ssL = subgroupAdd(sL); uint qqL = subgroupAdd(qL);
+        int ssR = subgroupAdd(sR); uint qqR = subgroupAdd(qR);
+        if (subgroupElect()) {
+            s_red_sum[sg_id]  = ssL; s_red_sse[sg_id]  = qqL;
+            s_red_sum2[sg_id] = ssR; s_red_sse2[sg_id] = qqR;
+        }
+        barrier();
+        int totSL = 0; uint totQL = 0u;
+        int totSR = 0; uint totQR = 0u;
+        for (uint s = 0u; s < gl_NumSubgroups; s++) {
+            totSL += s_red_sum[s];  totQL += s_red_sse[s];
+            totSR += s_red_sum2[s]; totQR += s_red_sse2[s];
+        }
+        if (tid == 0u) {
+            uint aL = uint(abs(totSL)); uint hL, lL; umulExtended(aL, aL, hL, lL);
+            uint aR = uint(abs(totSR)); uint hR, lR; umulExtended(aR, aR, hR, lR);
+            results[rb + 21u + band * 2u]      = totQL - ((hL << 22u) | (lL >> 10u));
+            results[rb + 21u + band * 2u + 1u] = totQR - ((hR << 22u) | (lR >> 10u));
+        }
+        barrier();
+    }
+}
+
+void main() {
+    uint task_id = gl_WorkGroupID.x;
+    if (task_id >= pc.num_tasks) return;
+    uint tid = gl_LocalInvocationID.x;
+
+    uint tb = task_id * 24u;
+    uint rb = task_id * 44u;
+    int sb_idx   = tasks[tb + 0u];
+    uint ref_slot = uint(tasks[tb + 1u]);
+    int sb_row = sb_idx / pc.blk_cols;
+    int sb_col = sb_idx - sb_row * pc.blk_cols;
+    int sb_x = sb_col * 64;
+    int sb_y = sb_row * 64;
+
+    uint slot_y_bytes   = uint(pc.slot_y_stride) * uint(pc.slot_y_height);
+    uint src_base_bytes = pc.src_slot * slot_y_bytes;
+    uint ref_base_bytes = ref_slot * slot_y_bytes;
+
+    // Coalesced load of 64x64 source block into SLM (16 lanes/row, 4 rows/iter)
+    uint x_w = tid & 15u;
+    uint y0  = tid >> 4u;
+    uint stride_u32 = uint(pc.slot_y_stride) >> 2u;
+    uint src_u32_base = (src_base_bytes >> 2u) + uint(pc.pad_y + sb_y) * stride_u32 + uint((pc.pad_y + sb_x) >> 2);
+    for (uint ry = y0; ry < 64u; ry += 4u) {
+        s_src[ry * 16u + x_w] = ref_y[src_u32_base + ry * stride_u32 + x_w];
+    }
+    barrier();
+
+    // 1. 64x64 bilinear search
+    ivec2 mv64 = unpack_mv(tasks[tb + 2u]);
+    uint err64;
+    search_bilinear(ref_base_bytes, sb_x, sb_y, 0, 0, 64, mv64, err64);
+
+    // 2. 32x32 bilinear search x4 (write straight to results[])
+    uint err32[4];
+    uint sum_err32 = 0u;
+    for (int q32 = 0; q32 < 4; q32++) {
+        int lx = (q32 & 1) * 32;
+        int ly = (q32 >> 1) * 32;
+        ivec2 mv = unpack_mv(tasks[tb + 3u + uint(q32)]);
+        search_bilinear(ref_base_bytes, sb_x + lx, sb_y + ly, lx, ly, 32, mv, err32[q32]);
+        sum_err32 += err32[q32];
+        if (tid == 0u) {
+            results[rb + 1u + uint(q32)]  = pack_mv(mv);
+            results[rb + 21u + uint(q32)] = err32[q32];
+        }
+    }
+
+    uint split_mask = 0u;
+    if ((uint64_t(err64) * 14ul < uint64_t(sum_err32) * 16ul) && (err64 < (1u << 18u))) {
+        split_mask = 1u;
+        if (tid == 0u) {
+            uint p64 = pack_mv(mv64);
+            results[rb + 1u] = p64; results[rb + 2u] = p64;
+            results[rb + 3u] = p64; results[rb + 4u] = p64;
+        }
+        compute_64_sharp_err32(ref_base_bytes, sb_x, sb_y, mv64, rb);
+    } else {
+        for (int q32 = 0; q32 < 4; q32++) {
+            if (err32[q32] < pc.pred_err_32_th) continue;
+            int q32_x = q32 & 1;
+            int q32_y = q32 >> 1;
+            uint sum_err16 = 0u;
+            for (int q16 = 0; q16 < 4; q16++) {
+                int idx = q32 * 4 + q16;
+                int lx = q32_x * 32 + (q16 & 1) * 16;
+                int ly = q32_y * 32 + (q16 >> 1) * 16;
+                ivec2 mv = unpack_mv(tasks[tb + 7u + uint(idx)]);
+                uint e16;
+                search_16(ref_base_bytes, sb_x + lx, sb_y + ly, lx, ly, mv, e16);
+                sum_err16 += e16;
+                if (tid == 0u) {
+                    results[rb + 5u + uint(idx)]  = pack_mv(mv);
+                    results[rb + 25u + uint(idx)] = e16;
+                }
+            }
+            if (int(err32[q32]) * 14 >= int(sum_err16) * 16) {
+                split_mask |= (1u << uint(q32 + 1));
+            }
+        }
+    }
+
+    if (tid == 0u) {
+        results[rb + 0u] = split_mask;
+    }
+}

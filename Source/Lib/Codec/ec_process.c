@@ -22,6 +22,7 @@
 #include "cabac_context_model.h"
 #include "svt_log.h"
 #include "common_dsp_rtcd.h"
+#include "vk_stage_prof.h"
 
 static void rest_context_dctor(EbPtr p) {
     EbThreadContext*      thread_ctx = (EbThreadContext*)p;
@@ -148,6 +149,7 @@ EbErrorType svt_aom_entropy_coding_kernel_iter(void* context) {
 
     // Get Mode Decision Results
     EB_GET_FULL_OBJECT(context_ptr->enc_dec_input_fifo_ptr, &rest_results_wrapper);
+    uint64_t _prof_t0 = svt_stage_prof_begin();
 
     RestResults*        rest_results = (RestResults*)rest_results_wrapper->object_ptr;
     PictureControlSet*  pcs          = (PictureControlSet*)rest_results->pcs_wrapper->object_ptr;
@@ -271,6 +273,7 @@ EbErrorType svt_aom_entropy_coding_kernel_iter(void* context) {
 
     // Release Mode Decision Results
     svt_release_object(rest_results_wrapper);
+    svt_stage_prof_end(SVT_PROF_EC, _prof_t0);
     return EB_ErrorNone;
 }
 

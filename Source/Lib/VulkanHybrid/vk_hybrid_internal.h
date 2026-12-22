@@ -25,7 +25,67 @@ typedef struct VkHybridStats {
     double   cdef_gpu_ms;
     double   cdef_wait_ms;
     double   cdef_readback_ms;
+
+    uint64_t mctf_dispatches;
+    uint64_t mctf_tasks;
+    uint64_t mctf_cache_hits;
+    uint64_t mctf_cache_misses;
+    double   mctf_upload_ms;
+    double   mctf_subpel_gpu_ms;
+    double   mctf_filt_gpu_ms;
+    double   mctf_gpu_ms;
+    double   mctf_wait_ms;
+    double   mctf_readback_ms;
 } VkHybridStats;
+
+#define VK_MCTF_CACHE_SLOTS 32
+
+typedef struct VkHybridMctfCacheSlot {
+    bool     valid;
+    uint64_t pic_num;
+    uint64_t last_use;
+} VkHybridMctfCacheSlot;
+
+typedef struct VkHybridMctfState {
+    bool                  ready;
+    VkDescriptorPool      desc_pool;
+    VkDescriptorSetLayout dsl_subpel;
+    VkPipelineLayout      pl_subpel;
+    VkPipeline            pipe_subpel;
+    VkDescriptorSet       ds_subpel;
+
+    VkDescriptorSetLayout dsl_filt;
+    VkPipelineLayout      pl_filt;
+    VkPipeline            pipe_filt;
+    VkDescriptorSet       ds_filt;
+
+    // Frame cache pool (all slots contiguous in unified memory)
+    VkHybridBuffer buf_pool_y;
+    VkHybridBuffer buf_pool_u;
+    VkHybridBuffer buf_pool_v;
+    int32_t        slot_mi_cols_px;
+    int32_t        slot_mi_rows_px;
+    int32_t        slot_y_stride;
+    int32_t        slot_y_height;
+    int32_t        slot_c_stride;
+    int32_t        slot_c_height;
+    VkHybridMctfCacheSlot cache[VK_MCTF_CACHE_SLOTS];
+    uint64_t       lru_clock;
+
+    // Per-dispatch buffers
+    VkHybridBuffer buf_luts;
+    VkHybridBuffer buf_tasks;
+    VkHybridBuffer buf_results;
+    VkHybridBuffer buf_sb_ranges;
+    VkHybridBuffer buf_out_y;
+    VkHybridBuffer buf_out_u;
+    VkHybridBuffer buf_out_v;
+    int32_t        cap_tasks;
+    int32_t        cap_sbs;
+    int32_t        cap_out_y_bytes;
+    int32_t        cap_out_c_bytes;
+    bool           descriptors_dirty;
+} VkHybridMctfState;
 
 typedef struct VkHybridCdefState {
     bool                  ready;
@@ -77,6 +137,7 @@ struct VkHybridContext {
 
     VkPhysicalDeviceMemoryProperties mem_props;
     VkHybridCdefState                cdef;
+    VkHybridMctfState                mctf;
     VkHybridStats                    stats;
 };
 
@@ -87,5 +148,8 @@ double         vk_hybrid_now_ms(void);
 
 bool vk_hybrid_cdef_init(VkHybridContext* ctx);
 void vk_hybrid_cdef_destroy(VkHybridContext* ctx);
+
+bool vk_hybrid_mctf_init(VkHybridContext* ctx);
+void vk_hybrid_mctf_destroy(VkHybridContext* ctx);
 
 #endif // VK_HYBRID_INTERNAL_H

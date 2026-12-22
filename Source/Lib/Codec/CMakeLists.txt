@@ -298,6 +298,8 @@ set(all_files
         utility.h
         vector.c
         vector.h
+        vk_stage_prof.c
+        vk_stage_prof.h
         warped_motion.c
         warped_motion.h
         )

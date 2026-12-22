@@ -33,6 +33,7 @@
 #include "firstpass.h"
 #include "initial_rc_process.h"
 #include "enc_mode_config.h"
+#include "vk_stage_prof.h"
 
 /* --32x32-
 |00||01|
@@ -99,7 +100,9 @@ EbErrorType svt_aom_motion_estimation_kernel_iter(void* context) {
 
     // Get Input Full Object
     EB_GET_FULL_OBJECT(me_context_ptr->picture_decision_results_input_fifo_ptr, &in_results_wrapper_ptr);
+    uint64_t                 _prof_t0       = svt_stage_prof_begin();
     PictureDecisionResults*  in_results_ptr = (PictureDecisionResults*)in_results_wrapper_ptr->object_ptr;
+    int                      _prof_id       = (in_results_ptr->task_type == TASK_TFME) ? SVT_PROF_ME_TF : SVT_PROF_ME_PAME;
     PictureParentControlSet* pcs            = (PictureParentControlSet*)in_results_ptr->pcs_wrapper->object_ptr;
     SequenceControlSet*      scs            = pcs->scs;
     if (in_results_ptr->task_type == TASK_TFME) {
@@ -319,6 +322,7 @@ EbErrorType svt_aom_motion_estimation_kernel_iter(void* context) {
         // Release the Input Results
         svt_release_object(in_results_wrapper_ptr);
     }
+    svt_stage_prof_end(_prof_id, _prof_t0);
     return EB_ErrorNone;
 }
 
