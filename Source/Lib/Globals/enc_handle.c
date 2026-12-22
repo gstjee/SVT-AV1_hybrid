@@ -4652,6 +4652,18 @@ static void copy_api_from_app(SequenceControlSet* scs, EbSvtAv1EncConfiguration*
     scs->static_config.max_intra_bitrate_pct    = config_struct->max_intra_bitrate_pct;
     scs->static_config.max_inter_bitrate_pct    = config_struct->max_inter_bitrate_pct;
     scs->static_config.sb_rate_control          = config_struct->sb_rate_control;
+    scs->static_config.enable_vk_hybrid         = config_struct->enable_vk_hybrid;
+    scs->static_config.enable_cdef_hybrid       = config_struct->enable_cdef_hybrid;
+    scs->static_config.enable_pa_hybrid         = config_struct->enable_pa_hybrid;
+    scs->static_config.enable_me_hybrid         = config_struct->enable_me_hybrid;
+    scs->static_config.enable_mctf_hybrid       = config_struct->enable_mctf_hybrid;
+    scs->static_config.enable_wiener_hybrid     = config_struct->enable_wiener_hybrid;
+    scs->static_config.enable_dlf_hybrid        = config_struct->enable_dlf_hybrid;
+    scs->static_config.enable_sgr_hybrid        = config_struct->enable_sgr_hybrid;
+    scs->static_config.enable_gm_hybrid         = config_struct->enable_gm_hybrid;
+    scs->static_config.enable_warp_hybrid       = config_struct->enable_warp_hybrid;
+    scs->static_config.enable_post_hybrid       = config_struct->enable_post_hybrid;
+    scs->static_config.vk_hybrid_stats          = config_struct->vk_hybrid_stats;
     scs->static_config.gop_constraint_rc        = config_struct->gop_constraint_rc;
     scs->static_config.maximum_buffer_size_ms   = config_struct->maximum_buffer_size_ms;
     scs->static_config.starting_buffer_level_ms = config_struct->starting_buffer_level_ms;
@@ -6045,7 +6057,7 @@ EB_API const char* svt_av1_get_version(void) {
 
 EB_API void svt_av1_print_version(void) {
     SVT_INFO("-------------------------------------------\n");
-    SVT_INFO("SVT [version]:\tSVT-AV1 Encoder Lib %s\n", SVT_AV1_CVS_VERSION);
+    SVT_INFO("SVT [version]:\tSVT-AV1 Encoder Lib %s (hybrid %s)\n", SVT_AV1_CVS_VERSION, SVT_AV1_HYBRID_VERSION);
     const char* compiler =
 #if defined(__clang__)
         __VERSION__ "\t"

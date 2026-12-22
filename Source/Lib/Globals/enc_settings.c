@@ -1079,6 +1079,18 @@ EbErrorType svt_av1_set_default_params(EbSvtAv1EncConfiguration* config_ptr) {
     config_ptr->max_intra_bitrate_pct    = 300;
     config_ptr->max_inter_bitrate_pct    = 0;
     config_ptr->sb_rate_control          = false;
+    config_ptr->enable_vk_hybrid         = false;
+    config_ptr->enable_cdef_hybrid       = false;
+    config_ptr->enable_pa_hybrid         = false;
+    config_ptr->enable_me_hybrid         = false;
+    config_ptr->enable_mctf_hybrid       = false;
+    config_ptr->enable_wiener_hybrid     = false;
+    config_ptr->enable_dlf_hybrid        = false;
+    config_ptr->enable_sgr_hybrid        = false;
+    config_ptr->enable_gm_hybrid         = false;
+    config_ptr->enable_warp_hybrid       = false;
+    config_ptr->enable_post_hybrid       = false;
+    config_ptr->vk_hybrid_stats          = false;
     config_ptr->gop_constraint_rc        = 0;
     config_ptr->maximum_buffer_size_ms   = 1000; // default settings for CBR
     config_ptr->starting_buffer_level_ms = 600; // default settings for CBR
@@ -2561,6 +2573,18 @@ EB_API EbErrorType svt_av1_enc_parse_parameter(EbSvtAv1EncConfiguration* config_
         {"avif", &config_struct->avif},
         {"rtc", &config_struct->rtc},
         {"sb-rate-control", &config_struct->sb_rate_control},
+        {"enable-vk-hybrid", &config_struct->enable_vk_hybrid},
+        {"enable-cdef-hybrid", &config_struct->enable_cdef_hybrid},
+        {"enable-pa-hybrid", &config_struct->enable_pa_hybrid},
+        {"enable-me-hybrid", &config_struct->enable_me_hybrid},
+        {"enable-mctf-hybrid", &config_struct->enable_mctf_hybrid},
+        {"enable-wiener-hybrid", &config_struct->enable_wiener_hybrid},
+        {"enable-dlf-hybrid", &config_struct->enable_dlf_hybrid},
+        {"enable-sgr-hybrid", &config_struct->enable_sgr_hybrid},
+        {"enable-gm-hybrid", &config_struct->enable_gm_hybrid},
+        {"enable-warp-hybrid", &config_struct->enable_warp_hybrid},
+        {"enable-post-hybrid", &config_struct->enable_post_hybrid},
+        {"vk-hybrid-stats", &config_struct->vk_hybrid_stats},
         {"adaptive-film-grain", &config_struct->adaptive_film_grain},
         {"enable-kf-tf", &config_struct->enable_tf_key},
         {"enable-intrabc", &config_struct->enable_intrabc},

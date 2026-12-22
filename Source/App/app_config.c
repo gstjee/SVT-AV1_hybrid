@@ -217,6 +217,20 @@
 #define HBD_MDS_TOKEN "--hbd-mds"
 #define ENABLE_INTRABC_TOKEN "--enable-intrabc"
 
+// Vulkan Compute Hybrid Offload tokens
+#define ENABLE_VK_HYBRID_TOKEN "--enable-vk-hybrid"
+#define ENABLE_CDEF_HYBRID_TOKEN "--enable-cdef-hybrid"
+#define ENABLE_PA_HYBRID_TOKEN "--enable-pa-hybrid"
+#define ENABLE_ME_HYBRID_TOKEN "--enable-me-hybrid"
+#define ENABLE_MCTF_HYBRID_TOKEN "--enable-mctf-hybrid"
+#define ENABLE_WIENER_HYBRID_TOKEN "--enable-wiener-hybrid"
+#define ENABLE_DLF_HYBRID_TOKEN "--enable-dlf-hybrid"
+#define ENABLE_SGR_HYBRID_TOKEN "--enable-sgr-hybrid"
+#define ENABLE_GM_HYBRID_TOKEN "--enable-gm-hybrid"
+#define ENABLE_WARP_HYBRID_TOKEN "--enable-warp-hybrid"
+#define ENABLE_POST_HYBRID_TOKEN "--enable-post-hybrid"
+#define VK_HYBRID_STATS_TOKEN "--vk-hybrid-stats"
+
 static EbErrorType validate_error(EbErrorType err, const char* token, const char* value) {
     switch (err) {
     case EB_ErrorNone:
@@ -741,6 +755,21 @@ typedef struct config_description_s {
 /**********************************
  * Config Entry Array
  **********************************/
+ConfigDescription config_entry_hybrid[] = {
+    {ENABLE_VK_HYBRID_TOKEN, "Master Vulkan compute hybrid offload switch, default is 0 [0-1]"},
+    {ENABLE_CDEF_HYBRID_TOKEN, "Offload CDEF strength search to Vulkan iGPU [stub in h_v0.1], default is 0 [0-1]"},
+    {ENABLE_PA_HYBRID_TOKEN, "Offload picture analysis downsample/SEA/var to Vulkan iGPU [stub], default is 0 [0-1]"},
+    {ENABLE_ME_HYBRID_TOKEN, "Offload open-loop HME + full-pel integer ME to Vulkan iGPU [stub], default is 0 [0-1]"},
+    {ENABLE_MCTF_HYBRID_TOKEN, "Offload MCTF / temporal filtering to Vulkan iGPU [stub], default is 0 [0-1]"},
+    {ENABLE_WIENER_HYBRID_TOKEN, "Offload Wiener stats/refinement to Vulkan iGPU [stub], default is 0 [0-1]"},
+    {ENABLE_DLF_HYBRID_TOKEN, "Offload DLF search & filtering to Vulkan iGPU [stub], default is 0 [0-1]"},
+    {ENABLE_SGR_HYBRID_TOKEN, "Offload SGR restoration search (M0-M3) to Vulkan iGPU [stub], default is 0 [0-1]"},
+    {ENABLE_GM_HYBRID_TOKEN, "Offload global motion detection to Vulkan iGPU [stub], default is 0 [0-1]"},
+    {ENABLE_WARP_HYBRID_TOKEN, "Offload warped motion affine batch eval to Vulkan iGPU [stub], default is 0 [0-1]"},
+    {ENABLE_POST_HYBRID_TOKEN, "Offload format convert/super-res/metrics to Vulkan iGPU [stub], default is 0 [0-1]"},
+    {VK_HYBRID_STATS_TOKEN, "Print per-stage Vulkan GPU timings & dispatch stats [stub], default is 0 [0-1]"},
+    {NULL, NULL}};
+
 ConfigDescription config_entry_options[] = {
     // File I/O
     {HELP_TOKEN, "Shows the command line options currently available"},
@@ -1103,6 +1132,20 @@ ConfigDescription config_entry_psychovisual[] = {
     {NULL, NULL}};
 
 ConfigEntry config_entry[] = {
+    // Vulkan Hybrid Options
+    {ENABLE_VK_HYBRID_TOKEN, "EnableVkHybrid", set_cfg_generic_token},
+    {ENABLE_CDEF_HYBRID_TOKEN, "EnableCdefHybrid", set_cfg_generic_token},
+    {ENABLE_PA_HYBRID_TOKEN, "EnablePaHybrid", set_cfg_generic_token},
+    {ENABLE_ME_HYBRID_TOKEN, "EnableMeHybrid", set_cfg_generic_token},
+    {ENABLE_MCTF_HYBRID_TOKEN, "EnableMctfHybrid", set_cfg_generic_token},
+    {ENABLE_WIENER_HYBRID_TOKEN, "EnableWienerHybrid", set_cfg_generic_token},
+    {ENABLE_DLF_HYBRID_TOKEN, "EnableDlfHybrid", set_cfg_generic_token},
+    {ENABLE_SGR_HYBRID_TOKEN, "EnableSgrHybrid", set_cfg_generic_token},
+    {ENABLE_GM_HYBRID_TOKEN, "EnableGmHybrid", set_cfg_generic_token},
+    {ENABLE_WARP_HYBRID_TOKEN, "EnableWarpHybrid", set_cfg_generic_token},
+    {ENABLE_POST_HYBRID_TOKEN, "EnablePostHybrid", set_cfg_generic_token},
+    {VK_HYBRID_STATS_TOKEN, "VkHybridStats", set_cfg_generic_token},
+
     // Options
     {INPUT_FILE_TOKEN, "InputFile", set_cfg_input_file},
     {INPUT_FILE_LONG_TOKEN, "InputFile", set_cfg_input_file},
@@ -1840,7 +1883,7 @@ int get_version(int argc, char* const argv[]) {
     if (find_token(argc, argv, VERSION_TOKEN, NULL)) {
         return 0;
     }
-    printf("SVT-AV1 %s (" BUILD_TYPE_STRING ")\n", svt_av1_get_version());
+    printf("SVT-AV1 %s (" BUILD_TYPE_STRING ", hybrid %s)\n", svt_av1_get_version(), SVT_AV1_HYBRID_VERSION);
     return 1;
 #undef BUILD_TYPE_STRING
 }
@@ -1852,9 +1895,12 @@ uint32_t get_help(int32_t argc, char* const argv[]) {
     }
 
     printf(
-        "Usage: SvtAv1EncApp <options> <-b dst_filename> -i src_filename\n"
-        "\n"
-        "Examples:\n"
+        "Usage: SvtAv1EncApp <options> <-b dst_filename> -i src_filename   [hybrid %s]\n"
+        "\n",
+        SVT_AV1_HYBRID_VERSION);
+    print_options("Vulkan Hybrid Options (" SVT_AV1_HYBRID_VERSION ")", config_entry_hybrid);
+    printf(
+        "\nExamples:\n"
         "Multi-pass encode (VBR):\n"
         "    SvtAv1EncApp <--stats svtav1_2pass.log> --passes 2 --rc 1 --tbr 1000 -b dst_filename "
         "-i src_filename\n"

@@ -1,0 +1,233 @@
+# SVT-AV1 Vulkan Compute Hybrid Offload — Implementation Plan
+
+> **Repository:** `SVT-AV1/`  
+> **Upstream Base:** `SVT-AV1 v4.3.1-g534665c` (commit `997cac9`)  
+> **Primary Target:** **Preset 5 (`--preset 5`) @ 1080p**, 100% **bit-exact** output vs. baseline  
+> **Baseline Binary:** `OriginalBin_LTO_PGO_off/SvtAv1EncApp` (built via `cd Build/linux && CC=gcc CXX=g++ ./build.sh release`, LTO=OFF, PGO=OFF)  
+> **Hybrid Output Dir:** `HybridBin/` (built with LTO=OFF, PGO=OFF to match baseline fairly)  
+> **Hybrid Versioning:** `h_v*.*` (starting at `h_v0.1`), printed both in `--help` and alongside `SVT [version]: SVT-AV1 Encoder Lib ...` at runtime.
+
+---
+
+## 1. Target Hardware & Bit-Exact Capability Snapshot
+
+| Component | Spec / Vulkan Capability | Design Impact |
+|---|---|---|
+| **CPU** | Intel Core i7-1185G7 (Tiger Lake-LP, 4C/8T, **AVX-512F/BW/VL/VNNI/VBMI**, 12 MiB L3) | 4 physical cores saturate quickly on M0–M6, **but** already run AVX-512 for several hot kernels. |
+| **iGPU** | Intel Iris Xe (TGL GT2, 96 EUs), **Vulkan 1.4.354 / Mesa 26.2.1** | Strong wide integer SIMD throughput; shares LPDDR4x bandwidth & package TDP with CPU. |
+| **Memory** | Unified memory: `memoryTypes[2]` = `DEVICE_LOCAL \| HOST_VISIBLE \| HOST_COHERENT \| HOST_CACHED` (`0x000f`) + `VK_EXT_external_memory_host` | **Zero-copy** shared buffers eliminate PCIe copy overhead. |
+| **Integer ISA** | `shaderInt8`, `shaderInt16`, `shaderInt64`, `storageBuffer8BitAccess`, `storageBuffer16BitAccess`, **`integerDotProduct4x8BitPacked*`** (`dp4a`), `subgroupSize = 32` (`BALLOT`/`SHUFFLE`/`ARITHMETIC`/`CLUSTERED`/`QUAD`/`ROTATE`), **48 KiB SLM**, `bufferDeviceAddress = true` | Exact bit-for-bit integer arithmetic matching C/AVX2/AVX-512; fast hardware `dp4a` and subgroup reductions. |
+| **Critical Limit** | **`shaderFloat64 = false`** | Any IEEE-754 `double` solver (SGR 2×2 solve, Wiener linear solve, `ransac`, `noise_model`) **must stay on CPU**. |
+
+### Key Architectural Principles for Guaranteed Bit-Exactness
+- Use **exact integer arithmetic** (`int8`/`uint8`/`int16`/`int32`/`int64`/`uint64`) matching SVT-AV1's C/SIMD rounding, shifts, and clamping.
+- Preserve **deterministic reduction and tie-breaking order** matching CPU loop order (e.g., strict `<` in raster `(y, x)` order — pack `(cost << tie_bits) | cand_idx` when using parallel `argmin`).
+- Keep tiny IEEE-754 `double` solvers on CPU (`< 20 ns`/unit), offloading only the heavy pixel/matrix-accumulation kernels to Vulkan.
+- **Frame-level command batching:** Submit 1–3 command buffers per frame/plane rather than tiny per-block dispatches, overlapping iGPU execution with CPU encoding via SVT-AV1's existing FIFO pipeline.
+
+---
+
+## 2. Full Initial Analysis — Top 10 Bit-Exact Offload Candidates
+
+> **% Conventions:**
+> - **End-to-End Speed Gain (%)**: Realistic whole-encoder speedup on **M2–M6 VOD presets** (Amdahl-bounded, accounting for CPU/iGPU overlap and shared LPDDR4x bandwidth/TDP on i7-1185G7 + Iris Xe). Speedups are **not linearly additive**.
+> - **Effort Needed (%)**: Relative engineering effort on a **0–100% scale**, where 100% represents a complete ground-up Vulkan compute offload subsystem with all kernels, zero-copy pools, batching, and bit-exact CI. *(Item #1 or the first implemented phase pays the one-time ~8–10% shared Vulkan runtime cost; later items reuse it.)*
+> - **Note:** `perf` is not installed on this machine, so initial % estimates come from static architecture, RTCD SIMD dispatch audit (`aom_dsp_rtcd.c`, `common_dsp_rtcd.c`, `ASM_AVX512/`), and algorithmic complexity. Exact Preset 5 @ 1080p stage timings will be captured in Phase 0.
+
+| Rank | Offload Target | Current CPU SIMD | Est. E2E Speed Gain (%) | Effort Needed (%) | Preset 5 @ 1080p Active? | Bit-Exact Strategy |
+|---:|---|---|---:|---:|:---:|---|
+| **1** | **Open-Loop HME (L0/L1/L2) + Full-Pel Integer ME** | AVX-512 (partial) / AVX2 | **18–30%** | **22%** *(incl. ~8% VK base)* | **Yes** | Exact `uint32` SAD via `dp4a`/SLM; raster-order tie-break. |
+| **2** | **MCTF / Temporal Filtering (ME + Subpel + Blending)** | **AVX2-only** (no AVX-512) | **12–22%** | **20%** | **Yes** (check config) | Pure integer SAD/SSD, 8-tap subpel, fixed-point `exp` LUT accumulation. |
+| **3** | **CDEF Strength Search (`cdef_filter_fb` + `compute_cdef_dist`)** | **AVX2-only** for dir/dist/8-bit filter (AVX-512 only on 16-bit helper) | **6–12%** | **9%** | **Yes** | Batch all 64×64 FBs × strengths per frame; integer filter + `uint64` MSE. |
+| **4** | **Loop Restoration — SGR Search (`selfguided` + `proj_subspace` stats)** | **AVX2-only** (except lowbd `proj_error` AVX-512) | **6–12%** *(M0–M3)* | **11%** | **No (OFF at M5!)**\* | Exact `int64` `H`/`C` sums on iGPU; tiny 2×2 `double` solve on CPU. |
+| **5** | **Loop Restoration — Wiener Stats (`compute_stats`) & Refinement** | AVX-512 (`compute_stats`, `wiener_convolve`) | **5–10%** | **10%** | **Yes** (`wn_lvl=5`) | Exact `int64` `M`/`H` Gram sums + batched 7/5-tap convolve & SSE; `linsolve_wiener` on CPU. |
+| **6** | **Loop Filter (DLF) Search & Frame Filtering** | **SSE2-only** for most `lpf_*` (3 `quad` AVX2; **0 AVX-512**) | **3–6%** | **8%** | **Yes** | Two-pass (vertical then horizontal) integer filter; batch candidate levels & exact `int64` SSE. |
+| **7** | **Global Motion Detection (FAST-9 + Match + Warp Eval)** | C / SSE4.1–AVX2 (no AVX-512) | **2–6%** | **7%** | Preset-gated (check M5) | FAST-9 + NMS + patch match + warp error on iGPU; tiny `ransac` solve on CPU. |
+| **8** | **Warped Motion Affine Prediction (`warp_affine`)** | **AVX2-only** (no AVX-512) | **2–4%** | **6%** | Preset-gated | Fixed-point 6-bit affine shear & rounding (`int32`), batched per tile/frame. |
+| **9** | **Picture Analysis Preprocessing (`downsample_2d`, `compute_sea_planes`, `b64_variance`, hist, VMAF blur)** | AVX2 / **scalar C** (`compute_sea_planes`) | **1.5–3.5%** | **5%** | **Yes** | Single fused dispatch feeding HME pyramids, SEA integral planes & SB stats directly into unified memory. |
+| **10** | **Post-Recon Format Convert, Super-Res Upscale & Metrics (PSNR/SSIM)** | AVX2 / SSE4.1 / C | **0.5–2%** | **4%** | Partial (metrics/8→16b) | Exact integer copy/widen, separable super-res filter, block-wise integer MSE/SSIM sums. |
+
+> **\*Preset 5 (`ENC_M5`) Discovery:** From [enc_mode_config.c](Source/Lib/Codec/enc_mode_config.c#L1365-L1426):
+> - `svt_aom_get_wn_filter_level_default()`: returns `5` for `enc_mode <= ENC_M8` on non-last temporal layers (**Wiener IS active at Preset 5**).
+> - `svt_aom_get_sg_filter_level_default()`: returns `0` for `enc_mode > ENC_M3` (**SGR is OFF at Preset 5** in default VOD mode).  
+> Therefore, for **Preset 5 @ 1080p**, **#4 (SGR) is deferred** until after Preset 5 targets (#3, #9, #1, #2, #5, #6) are complete.
+
+**Combined realistic E2E gain (pipelined CPU+iGPU on i7-1185G7 + Iris Xe):** **~35–55% faster encode (1.5×–2.2× throughput)** with 100% bit-exact output on VOD presets (M2–M5), when frame-level batching & unified memory zero-copy overlap iGPU work with CPU Mode Decision / EncDec.
+
+### Detailed Source References per Candidate
+
+1. **Open-Loop HME + Full-Pel Integer ME**
+   - `Source/Lib/Codec/me_process.c` (`L166–286`, `TASK_PAME`), `Source/Lib/Codec/motion_estimation.c` (`svt_ext_all_sad_calculation_8x8_16x16_c` `L230–310`, `hme_level_0` `L836–918`, `sixteenth_sad_loop`, `integer_search_b64`).
+   - Embarrassingly parallel across all 64×64 SBs and multiple reference frames/lists. Uses hardware `dp4a` + 48 KiB SLM reference window + subgroup-32 `argmin`.
+2. **MCTF / Temporal Filtering**
+   - `Source/Lib/Codec/temporal_filtering.c` (`L749–1250`, `L2960–3100`), `Source/Lib/ASM_AVX2/temporal_filtering_avx2.c` (`L208–885`).
+   - Verified in `Source/Lib/Codec/aom_dsp_rtcd.c` (`L593–602`): all `svt_av1_apply_temporal_filter_planewise_medium*`, `get_final_filtered_pixels`, `apply_filtering_central*` are `SET_SSE41_AVX2` (no AVX-512).
+   - Active paths use fixed-point `svt_aom_expf_tab`/integer tables (old `expf`/`sqrtf` paths are commented out). Keep `svt_vmaf_compute_gradient_coherence` on CPU.
+3. **CDEF Strength Search**
+   - `Source/Lib/Codec/cdef_process.c` (`L292–660`), `Source/Lib/Codec/enc_cdef.c` (`L24–152`, `L313–520`).
+   - Verified in `aom_dsp_rtcd.c` (`L259–260`) & `common_dsp_rtcd.c` (`L895–905`): `svt_compute_cdef_dist_{8,16}bit`, `svt_aom_cdef_find_dir*`, and `svt_cdef_filter_block_8bit*` are AVX2-only. Only `svt_cdef_filter_block_8xn_16` and `svt_search_one_dual_avx512` have AVX-512.
+   - Batch all 64×64 FBs × all candidate strengths per frame → output `pcs->mse_seg[plane][fb_idx][gi]`; keep tiny `joint_strength_search_dual` on CPU.
+4. **Loop Restoration — SGR Search** *(deferred for Preset 5; enabled on M0–M3)*
+   - `Source/Lib/Codec/restoration_pick.c` (`svt_get_proj_subspace_c` `L422–480`, `apply_sgr`/`search_selfguided_restoration` `L526–630`, `search_sgrproj_seg` `L1237–1274`).
+   - AVX2-only for `selfguided_restoration`, `apply_selfguided_restoration`, `get_proj_subspace`, `highbd_pixel_proj_error`.
+   - Even for 10-bit 256×256 units, the 5 `H`/`C` sums fit in exact `int64_t` (~1.7×10¹³ vs 9.2×10¹⁸ max); solve 2×2 `double` on CPU.
+5. **Loop Restoration — Wiener Stats & Refinement**
+   - `Source/Lib/Codec/restoration_pick.c` (`finer_tile_search_wiener_seg` `L1041–1152`, `search_wiener_seg` `L1306–1380`), `Source/Lib/ASM_AVX512/pickrst_avx512.c` (`L2478`).
+   - Has AVX-512 already, so verify real Preset 5 gain carefully. Compute exact `int64` `M`/`H` Gram matrices on iGPU, run `wiener_decompose_sep_sym`/`linsolve_wiener` on CPU, optionally batch refinement MSE eval on iGPU.
+6. **Loop Filter (DLF) Search & Filtering**
+   - `Source/Lib/Codec/dlf_process.c` (`L99–137`), `Source/Lib/Codec/deblocking_filter.c` (`L894–1156`).
+   - Verified in `common_dsp_rtcd.c` (`L916–946`): almost all `svt_aom_lpf_*` and `highbd_lpf_*` are **SSE2-only** (only 3 `quad` funcs AVX2; **0 AVX-512**).
+   - Strict vertical-then-horizontal phase ordering; evaluate candidate levels in parallel with exact `int64` SSE reduction.
+7. **Global Motion Estimation**
+   - `Source/Lib/Codec/global_me.c` (`L41–260`), `Source/Lib/Codec/corner_detect.c` (`L20–31`), `Source/Lib/Codec/corner_match.c`, `Source/Lib/Codec/global_motion.c` (`L117–220`).
+   - FAST-9 + NMS (raster compaction) + patch match + affine error scoring on iGPU; tiny `ransac` solver on CPU.
+8. **Warped Motion Affine Prediction**
+   - `Source/Lib/Codec/warped_motion.c` (`L571–850`), `common_dsp_rtcd.c` (`L909–912`, AVX2-only).
+   - Batch whole-frame/tile global-motion warp planes or large candidate groups (never tiny per-8×8 MD calls).
+9. **Picture Analysis Preprocessing**
+   - `Source/Lib/Codec/pic_analysis_process.c` (`compute_sea_planes` `L1505–1557` — **pure scalar C!**, `svt_aom_downsample_filtering_input_picture` `L1560–1614`, `vmaf_box_blur_frame` / `vmaf_unsharp_apply_frame` `L1840–1935`).
+   - Runs once per input frame immediately before HME (#1); fuse into the HME command buffer for zero extra round-trip.
+10. **Post-Recon Format Conversion, Super-Res Upscale & Metrics**
+    - `Source/Lib/Codec/cdef_process.c` (`L31–44`, `L152–206`), `Source/Lib/Codec/dlf_process.c` (`L74–89`), `Source/Lib/Codec/rest_process.c` (`L48–49`).
+
+### What NOT to Offload (Trap List)
+- **Mode Decision / Full Loop / RDO** (`mode_decision.c`, `full_loop.c`, `product_coding_loop.c`, `enc_dec_process.c`, ~21,900 lines): Tight causal neighbor dependencies, dynamic early-exits, and tiny 4×4–64×64 calls → launch/sync overhead beats AVX-512.
+- **Entropy Coding / CABAC / Packetization** (`entropy_coding.c`, `bitstream_unit.c`): Inherently sequential bit-level state machine.
+- **Double-precision solvers** (`ransac.c`, `noise_model.c`, `wiener_decompose_sep_sym`, final 2×2 solve in `svt_get_proj_subspace_c`): Tiny CPU cost (<0.1%), and `shaderFloat64 = false` on Iris Xe would break bit-exactness.
+
+---
+
+## 3. Versioning, Build, CLI & Feature Flag Rules
+
+### 3.1 Build & Output Directories
+- **Baseline (read-only reference):** `OriginalBin_LTO_PGO_off/SvtAv1EncApp` + `libSvtAv1Enc.so*` (LTO=OFF, PGO=OFF).
+- **Hybrid build output:** `HybridBin/` (created and updated by our reusable build script, always using **LTO=OFF, PGO=OFF** so comparisons isolate hybrid GPU offload gains).
+  ```bash
+  # Example hybrid build (scripted in tools/hybrid_bench/build_hybrid.sh)
+  cd Build/linux && CC=gcc CXX=g++ ./build.sh release   # with -DSVT_AV1_VULKAN=ON (no LTO, no PGO)
+  # Copies Bin/Release/* -> HybridBin/
+  ```
+- **No `ffmpeg` dependency:** All encoding tests, benchmarks, and bit-exact checks run directly via `SvtAv1EncApp` (comparing output `.ivf` SHA-256/MD5, byte size, fps, and elapsed time).
+
+### 3.2 Hybrid Version Tracking (`h_v*.*`)
+- Define a single version constant (e.g., `SVT_AV1_HYBRID_VERSION "h_v0.1"` in a small header `Source/Lib/Codec/vk_hybrid_version.h`).
+- Bump minor version per milestone/feature merged (`h_v0.1`, `h_v0.2`, …, `h_v1.0`).
+- Print `h_v*.*` in **both** places:
+  1. **Runtime banner** in `Source/Lib/Globals/enc_handle.c:6048` (`svt_av1_print_version()`):
+     ```
+     SVT [version]:	SVT-AV1 Encoder Lib v4.3.1-g534665c (hybrid h_v0.1)
+     ```
+  2. **CLI help header** in `Source/App/app_config.c:1854` (`get_help()`):
+     ```
+     Usage: SvtAv1EncApp <options> <-b dst_filename> -i src_filename   [hybrid h_v0.1]
+     ```
+
+### 3.3 CLI Flags (Top of `--help`, Toggleable per Feature)
+- Add a new `config_entry_hybrid[]` group in `Source/App/app_config.c` and print it **at the very top** of `get_help()` (immediately after `Usage:`, before `Examples:` and `Options`).
+- **Default = `0` (OFF)** during early development/validation so `HybridBin` with no flags behaves identically to baseline; flip defaults only after a phase passes bit-exact & speedup gates.
+- Planned per-feature CLI flags (each independently toggleable for A/B benchmarking & bisection):
+
+| CLI Flag | Phase | Controls |
+|---|---|---|
+| `--enable-vk-hybrid` | 1 | Master switch / Vulkan runtime init (0=CPU, 1=auto/iGPU) |
+| `--enable-cdef-hybrid` | 1 | CDEF strength search (#3) |
+| `--enable-pa-hybrid` | 1 | Picture Analysis: downsample + SEA planes + variance (#9) |
+| `--enable-me-hybrid` | 2 | Open-loop HME L0/L1/L2 + full-pel integer ME (#1) |
+| `--enable-mctf-hybrid` | 2 | MCTF / Temporal Filtering (#2) |
+| `--enable-wiener-hybrid` | 3 | Loop Restoration — Wiener stats & refinement (#5) |
+| `--enable-dlf-hybrid` | 3 | Deblocking Loop Filter search & filtering (#6) |
+| `--enable-sgr-hybrid` | 3b *(M0–M3)* | Loop Restoration — SGR search (#4, inactive at M5) |
+| `--enable-gm-hybrid` | 4 | Global Motion Estimation (#7) |
+| `--enable-warp-hybrid` | 4 | Warped Motion affine batch eval (#8) |
+| `--enable-post-hybrid` | 4 | Format convert / Super-Res / PSNR-SSIM metrics (#10) |
+| `--vk-hybrid-stats` | 1 | Print per-stage GPU kernel time (timestamp queries) & dispatch count |
+
+---
+
+## 4. Reusable Test & Benchmark Directory (`tools/hybrid_bench/`)
+
+To eliminate redundant setup and token waste across iterations, keep all reusable build/test/benchmark scripts in:
+
+```
+SVT-AV1/
+├── OriginalBin_LTO_PGO_off/     # Read-only baseline (LTO=OFF, PGO=OFF)
+├── HybridBin/                   # Latest hybrid build (LTO=OFF, PGO=OFF)
+├── IMPLEMENTATION_PLAN.md       # This document
+└── tools/hybrid_bench/          # Reusable build, verify & benchmark suite
+    ├── build_hybrid.sh          # Builds Release (LTO=OFF, PGO=OFF) -> HybridBin/
+    ├── verify_bitexact.sh       # Runs baseline vs HybridBin (Preset 5, 1080p) & checks SHA-256 of .ivf
+    ├── bench_p5_1080p.sh        # Repeatable multi-run timing/FPS benchmark + delta % table
+    ├── results.tsv              # Append-only log: date, h_v*, flags, clip, fps, delta%, sha256_match
+    └── clips.conf               # Paths to local .y4m/.yuv test clips (no ffmpeg needed)
+```
+
+### Initial Test Corpus (Direct `SvtAv1EncApp` Input, No `ffmpeg`)
+- **Primary 1080p clip already on disk (read-only):**  
+  `../vulkan_av1_encoder/build/test_out/ref_1080p_60.y4m`  
+  *(1920×1080, 30 fps, 8-bit 4:2:0 Y4M, 178 MiB)*
+- **Secondary sanity clip on disk (read-only):**  
+  `../vulkan_av1_encoder/build/test_out/ref_720p_60.y4m`  
+  *(1280×720, 80 MiB — quick smoke check when iterating on shaders)*
+- **Standard Preset 5 test command pattern:**
+  ```bash
+  <BIN>/SvtAv1EncApp --preset 5 --crf 32 -i <clip.y4m> -b <out.ivf> [hybrid flags]
+  ```
+- **Bit-exact gate (mandatory for every version bump):**
+  - `sha256sum baseline.ivf == sha256sum hybrid.ivf` across **Preset 5 @ 1080p** (and at least 2 QP/CRF points, e.g. `--crf 24` and `--crf 36`, plus `--keyint 30` to cover I/P/B frames and loop filters).
+  - Test **each flag solo** (`--enable-X-hybrid 1` only) **and all enabled flags combined**.
+- **Speed measurement gate:**
+  - Minimum 1 warmup run + 3 timed runs per config on AC power (log wall time, FPS, `% vs baseline`, CPU% if useful, and GPU timestamp breakdown via `--vk-hybrid-stats`).
+  - Record every run in `tools/hybrid_bench/results.tsv`.
+
+---
+
+## 5. Recommended Phased Implementation Roadmap (Preset 5 @ 1080p First)
+
+### Phase 0 — Scaffolding, Versioning, Bench Suite & Baseline Profiling (`h_v0.1`)
+- **Goals:**
+  - Create `Source/Lib/Codec/vk_hybrid_version.h` (`h_v0.1`) and wire version display into `enc_handle.c:6048` and `app_config.c:1854`.
+  - Add top-of-help `config_entry_hybrid[]` CLI flags (stubbed to no-op/config bools).
+  - Create `tools/hybrid_bench/` (`build_hybrid.sh`, `verify_bitexact.sh`, `bench_p5_1080p.sh`, `clips.conf`, `results.tsv`).
+  - Measure baseline **Preset 5 @ 1080p** FPS, `.ivf` SHA-256, and lightweight wall-clock stage timers (`svt_time` / internal counters) so Phase 1–4 targets are ranked by **measured** Preset 5 CPU share.
+- **Exit Gate:** `HybridBin/` matches `OriginalBin_LTO_PGO_off/` bit-for-bit with ~0% regression.
+
+### Phase 1 — Vulkan Runtime + First Bit-Exact Wins (`h_v0.2` – `h_v0.3`)
+- **Targets:**
+  - Minimal zero-copy Vulkan compute runtime (`Source/Lib/VulkanHybrid/`: instance/device init, `0x000f` host-cached coherent buffer pool, command-buffer ring, SPIR-V embedding, GPU timestamp profiler, graceful CPU fallback).
+  - **#3 CDEF Strength Search** (`--enable-cdef-hybrid`) — easiest isolated high-ROI kernel, AVX2-only on CPU.
+  - **#9 Picture Analysis Preprocessing** (`--enable-pa-hybrid`) — `downsample_2d`, scalar `compute_sea_planes`, `b64_variance`, histogram.
+- **Exit Gate:** Exact SHA-256 match on all Preset 5 @ 1080p test cases; measurable positive FPS gain logged in `results.tsv`.
+
+### Phase 2 — Headline Preset 5 Speedup (`h_v0.4` – `h_v0.5`)
+- **Targets:**
+  - **#1 Open-Loop HME (L0/L1/L2) + Full-Pel Integer ME** (`--enable-me-hybrid`), fused after PA (#9) in the same command buffer using `dp4a` + SLM + deterministic `argmin`.
+  - **#2 MCTF / Temporal Filtering** (`--enable-mctf-hybrid`), AVX2-only on CPU; overlap asynchronously with CPU Mode Decision / EncDec.
+- **Exit Gate:** Exact SHA-256 match; largest single FPS jump in `results.tsv`.
+
+### Phase 3 — Post-Loop Filtering & Restoration Chain (`h_v0.6` – `h_v0.8`)
+- **Targets:**
+  - **#5 Wiener Stats & Refinement** (`--enable-wiener-hybrid`) — **active at Preset 5** (`wn_lvl = 5`). Keep `linsolve_wiener` on CPU.
+  - **#6 DLF Search & Filtering** (`--enable-dlf-hybrid`) — mostly SSE2-only on CPU; strict vertical-then-horizontal phase order.
+  - Chain DLF → CDEF → Wiener on iGPU with minimal CPU syncs.
+  - *(Optional Phase 3b: **#4 SGR Search** `--enable-sgr-hybrid` — only active on M0–M3, validate later when expanding beyond Preset 5.)*
+- **Exit Gate:** Exact SHA-256 match solo and combined with Phases 1–2; verify net gain outweighs sync cost on Preset 5 @ 1080p.
+
+### Phase 4 — Polish & Secondary Kernels (`h_v0.9` – `h_v1.0`)
+- **Targets:**
+  - **#7 Global Motion Estimation** (`--enable-gm-hybrid`) — only if active/significant in Preset 5 profile.
+  - **#8 Warped Motion Affine Batch** (`--enable-warp-hybrid`).
+  - **#10 Post-Recon Format Convert / Super-Res / Metrics** (`--enable-post-hybrid`).
+- **Exit Gate:** Full combined `--enable-vk-hybrid 1` bit-exact across Preset 5 @ 1080p (+ 720p smoke test), documented final speedup table in `results.tsv`.
+
+---
+
+## 6. Risk Checklist
+
+| Risk | Mitigation |
+|---|---|
+| Subtle MV/strength tie-break drift breaking bit-exactness | Encode candidate index in low bits of reduction key or fixed raster reduction order; verify SHA-256 on every commit. |
+| CPU/iGPU LPDDR4x contention or power-limit throttling on Tiger Lake-LP | Test with AC power; measure combined FPS vs individual solo flags; tune async frame-in-flight depth (1 vs 2 vs 3). |
+| Small per-block Vulkan submit latency exceeding AVX-512 speed | Batch full frame/plane/candidates per dispatch; disable any kernel that measures negative net gain at Preset 5 @ 1080p. |
+| `shaderFloat64 = false` precision mismatch | Never convert `double` solvers to `float32`; accumulate exact `int64` on iGPU and solve `double` on CPU. |
+| Cache coherency bugs on unified memory | Use `HOST_COHERENT \| HOST_CACHED` (`0x000f`) with explicit Vulkan pipeline barriers and fence waits before CPU reads. |
+| CMake/build flag drift vs baseline | Always invoke `tools/hybrid_bench/build_hybrid.sh` with LTO=OFF, PGO=OFF, Release, same compiler (`gcc`/`g++`). |
