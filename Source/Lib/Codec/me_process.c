@@ -262,6 +262,20 @@ EbErrorType svt_aom_motion_estimation_kernel_iter(void* context) {
                             }
                         }
 
+#if SVT_AV1_HAVE_VULKAN
+                        if (!__atomic_load_n(&pcs->vk_hme_l0_attempted, __ATOMIC_ACQUIRE) &&
+                            scs->static_config.enable_vk_hybrid && scs->static_config.enable_me_hybrid &&
+                            !pcs->frame_superres_enabled && !pcs->frame_resize_enabled &&
+                            in_results_ptr->task_type == TASK_PAME) {
+                            svt_vk_hme_l0_prepare_frame(pcs,
+                                                        me_context_ptr->me_ctx,
+                                                        input_pic,
+                                                        sixteenth_picture_ptr,
+                                                        pic_width_in_b64,
+                                                        picture_height_in_b64);
+                        }
+#endif
+
                         svt_aom_motion_estimation_b64(
                             pcs, b64_index, b64_origin_x, b64_origin_y, me_context_ptr->me_ctx, input_pic);
 

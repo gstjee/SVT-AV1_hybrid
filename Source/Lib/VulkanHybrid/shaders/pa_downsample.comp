@@ -1,0 +1,67 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : enable
+#extension GL_EXT_buffer_reference : require
+
+/*
+ * Picture Analysis (#9) — Bit-Exact 2x2 Box Downsample + Edge Replication Padding
+ * Matches svt_aom_downsample_2d_c(step=2) + svt_aom_generate_padding() verbatim.
+ *
+ * Writes uint32-packed groups of 4 bytes covering the FULL padded destination [0..dst_w+2*dst_b).
+ */
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(push_constant) uniform PC {
+    int  in_w;       // visible input width
+    int  in_h;       // visible input height
+    int  in_stride;  // padded input stride
+    int  in_border;  // input border (padding)
+    int  out_w;      // visible output width  (in_w / 2)
+    int  out_h;      // visible output height (in_h / 2)
+    int  out_stride; // padded output stride
+    int  out_border; // output border (padding)
+    int  use_bda;    // 1 = read src from bda[0], 0 = read src from binding 1 (GPU-chained 1/4 -> 1/16)
+} pc;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32Buf { uint d[]; };
+
+layout(std430, binding = 0) readonly  buffer SrcBda { uint64_t src_bda[]; };
+layout(std430, binding = 1) readonly  buffer SrcBuf { uint src_u32[]; };
+layout(std430, binding = 2) writeonly buffer DstBuf { uint dst_u32[]; };
+
+uint load_u8_src(U32Buf b, uint byte_off) {
+    uint w = (pc.use_bda != 0) ? b.d[byte_off >> 2u] : src_u32[byte_off >> 2u];
+    return (w >> ((byte_off & 3u) * 8u)) & 0xFFu;
+}
+
+uint sample_ds(U32Buf b, int ox, int oy) {
+    int cx = clamp(ox, 0, pc.out_w - 1);
+    int cy = clamp(oy, 0, pc.out_h - 1);
+    int ix = cx * 2;
+    int iy = cy * 2;
+    uint st = uint(pc.in_stride);
+    uint r0 = uint(pc.in_border + iy) * st + uint(pc.in_border + ix);
+    uint r1 = r0 + st;
+    uint sum = load_u8_src(b, r0) + load_u8_src(b, r0 + 1u) +
+               load_u8_src(b, r1) + load_u8_src(b, r1 + 1u);
+    return (sum + 2u) >> 2u;
+}
+
+void main() {
+    int px4 = int(gl_GlobalInvocationID.x) * 4;
+    int py  = int(gl_GlobalInvocationID.y);
+    int tot_w = pc.out_w + 2 * pc.out_border;
+    int tot_h = pc.out_h + 2 * pc.out_border;
+    if (py >= tot_h || px4 >= tot_w) return;
+
+    U32Buf b = U32Buf(src_bda[0]);
+    int oy = py - pc.out_border;
+    int ox = px4 - pc.out_border;
+
+    uint v0 = sample_ds(b, ox + 0, oy);
+    uint v1 = (px4 + 1 < tot_w) ? sample_ds(b, ox + 1, oy) : 0u;
+    uint v2 = (px4 + 2 < tot_w) ? sample_ds(b, ox + 2, oy) : 0u;
+    uint v3 = (px4 + 3 < tot_w) ? sample_ds(b, ox + 3, oy) : 0u;
+
+    uint dst_off = uint(py) * uint(pc.out_stride) + uint(px4);
+    dst_u32[dst_off >> 2u] = v0 | (v1 << 8u) | (v2 << 16u) | (v3 << 24u);
+}

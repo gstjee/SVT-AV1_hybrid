@@ -387,6 +387,7 @@ VkHybridContext* vk_hybrid_create(bool enable_stats) {
     pthread_mutex_init(&ctx->mctf.sync.lock, NULL);
     pthread_mutex_init(&ctx->tpl.sync.lock, NULL);
     pthread_mutex_init(&ctx->pa.sync.lock, NULL);
+    pthread_mutex_init(&ctx->me.sync.lock, NULL);
     ctx->enable_stats = enable_stats;
 
     VkApplicationInfo app = {0};
@@ -652,8 +653,26 @@ void vk_hybrid_destroy(VkHybridContext* ctx) {
                 ctx->stats.pa_readback_ms / n);
     }
 
+    if (ctx->enable_stats && ctx->stats.me_dispatches > 0) {
+        double n = (double)ctx->stats.me_dispatches;
+        fprintf(stderr,
+                "[vk_hybrid stats] ME_HME_L0: %llu frames (avg %.1f tasks) | "
+                "upload=%.2fms (%.3fms/f) gpu=%.2fms (%.3fms/f) wait=%.2fms (%.3fms/f) readback=%.2fms (%.3fms/f)\n",
+                (unsigned long long)ctx->stats.me_dispatches,
+                (double)ctx->stats.me_tasks / n,
+                ctx->stats.me_upload_ms,
+                ctx->stats.me_upload_ms / n,
+                ctx->stats.me_gpu_ms,
+                ctx->stats.me_gpu_ms / n,
+                ctx->stats.me_wait_ms,
+                ctx->stats.me_wait_ms / n,
+                ctx->stats.me_readback_ms,
+                ctx->stats.me_readback_ms / n);
+    }
+
     if (ctx->device != VK_NULL_HANDLE) {
         vkDeviceWaitIdle(ctx->device);
+        vk_hybrid_me_destroy(ctx);
         vk_hybrid_pa_destroy(ctx);
         vk_hybrid_tpl_destroy(ctx);
         vk_hybrid_mctf_destroy(ctx);
@@ -664,6 +683,7 @@ void vk_hybrid_destroy(VkHybridContext* ctx) {
     if (ctx->instance != VK_NULL_HANDLE) {
         vkDestroyInstance(ctx->instance, NULL);
     }
+    pthread_mutex_destroy(&ctx->me.sync.lock);
     pthread_mutex_destroy(&ctx->pa.sync.lock);
     pthread_mutex_destroy(&ctx->tpl.sync.lock);
     pthread_mutex_destroy(&ctx->mctf.sync.lock);

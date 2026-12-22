@@ -49,6 +49,13 @@ typedef struct VkHybridStats {
     double   pa_gpu_ms;
     double   pa_wait_ms;
     double   pa_readback_ms;
+
+    uint64_t me_dispatches;
+    uint64_t me_tasks;
+    double   me_upload_ms;
+    double   me_gpu_ms;
+    double   me_wait_ms;
+    double   me_readback_ms;
 } VkHybridStats;
 
 typedef struct VkHybridSync {
@@ -107,6 +114,24 @@ typedef struct VkHybridMctfState {
     int32_t        cap_out_y_bytes;
     int32_t        cap_out_c_bytes;
     bool           descriptors_dirty;
+
+    // 1-frame-in-flight async state
+    bool           has_pending;
+    double         pending_t_submit;
+    int32_t        pending_num_tasks;
+    int32_t        pending_out_y_w;
+    int32_t        pending_out_y_h;
+    int32_t        pending_out_y_stride;
+    int32_t        pending_out_c_w;
+    int32_t        pending_out_c_h;
+    int32_t        pending_out_c_stride;
+    uint32_t       pending_tf_chroma;
+    uint8_t*       pending_dst_y;
+    int32_t        pending_dst_y_stride;
+    uint8_t*       pending_dst_u;
+    int32_t        pending_dst_u_stride;
+    uint8_t*       pending_dst_v;
+    int32_t        pending_dst_v_stride;
 } VkHybridMctfState;
 
 typedef struct VkHybridTplState {
@@ -135,11 +160,40 @@ typedef struct VkHybridPaState {
     VkPipeline            pipe_vsum;
     VkDescriptorSet       ds;
 
+    VkDescriptorSetLayout dsl_ds;
+    VkPipelineLayout      pl_ds;
+    VkPipeline            pipe_ds;
+    VkDescriptorSet       ds_qtr;
+    VkDescriptorSet       ds_six;
+    VkDescriptorSet       ds_sea_fused;
+
+    VkHybridBuffer buf_src_bda;
+    VkHybridBuffer buf_qtr;
+    VkHybridBuffer buf_six;
     VkHybridBuffer buf_hsum;
     VkHybridBuffer buf_sea;
     size_t         cap_bytes;
+    size_t         cap_qtr_bytes;
+    size_t         cap_six_bytes;
     bool           descriptors_dirty;
+    bool           fused_desc_dirty;
 } VkHybridPaState;
+
+typedef struct VkHybridMeState {
+    bool                  ready;
+    VkHybridSync          sync;
+    VkDescriptorPool      desc_pool;
+    VkDescriptorSetLayout dsl;
+    VkPipelineLayout      pl;
+    VkPipeline            pipe;
+    VkDescriptorSet       ds;
+
+    VkHybridBuffer buf_ref_y_bda;
+    VkHybridBuffer buf_tasks;
+    VkHybridBuffer buf_results;
+    uint32_t       cap_tasks;
+    bool           descriptors_dirty;
+} VkHybridMeState;
 
 typedef struct VkHybridCdefState {
     bool                  ready;
@@ -200,6 +254,7 @@ struct VkHybridContext {
     VkHybridMctfState                mctf;
     VkHybridTplState                 tpl;
     VkHybridPaState                  pa;
+    VkHybridMeState                  me;
     VkHybridStats                    stats;
 };
 
@@ -227,5 +282,8 @@ void vk_hybrid_tpl_destroy(VkHybridContext* ctx);
 
 bool vk_hybrid_pa_init(VkHybridContext* ctx);
 void vk_hybrid_pa_destroy(VkHybridContext* ctx);
+
+bool vk_hybrid_me_init(VkHybridContext* ctx);
+void vk_hybrid_me_destroy(VkHybridContext* ctx);
 
 #endif // VK_HYBRID_INTERNAL_H

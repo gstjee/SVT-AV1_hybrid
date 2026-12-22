@@ -29,6 +29,9 @@
 #include "svt_log.h"
 #include "resize.h"
 #include "enc_mode_config.h"
+#if SVT_AV1_HAVE_VULKAN
+#include "vk_hybrid.h"
+#endif
 
 /********************************************
  * Constants
@@ -1707,11 +1710,224 @@ static void get_worst_quadrant(MeContext* me_ctx, uint32_t list_index, uint32_t 
     }
 }
 
+#if SVT_AV1_HAVE_VULKAN
+void svt_vk_hme_l0_prepare_frame(PictureParentControlSet* pcs, MeContext* me_ctx, EbPictureBufferDesc* input_ptr,
+                                 EbPictureBufferDesc* sixteenth_pic, uint32_t pic_w_b64, uint32_t pic_h_b64) {
+    SequenceControlSet* scs = pcs->scs;
+    if (!scs || !scs->enc_ctx || !scs->enc_ctx->vk_hybrid_ctx) return;
+
+    svt_block_on_mutex(pcs->me_processed_b64_mutex);
+    if (pcs->vk_hme_l0_attempted != 0) {
+        svt_release_mutex(pcs->me_processed_b64_mutex);
+        return;
+    }
+
+    uint8_t status = 1; // 1 = skipped/fallback, 2 = valid GPU results ready
+
+    const bool full_sad = (me_ctx->hme_search_method == FULL_SAD_SEARCH);
+    const bool eligible =
+#if EN_AVX512_SUPPORT
+        (svt_aom_use_avx512 != 0) &&
+#else
+        false &&
+#endif
+        !pcs->frame_superres_enabled && !pcs->frame_resize_enabled &&
+        me_ctx->enable_hme_flag && me_ctx->enable_hme_level0_flag &&
+        me_ctx->num_hme_sa_w == 2 && me_ctx->num_hme_sa_h == 2 &&
+        me_ctx->reduce_hme_l0_sr_th_min == 0 && me_ctx->reduce_hme_l0_sr_th_max == 0 &&
+        sixteenth_pic != NULL && sixteenth_pic->buffer_alloc_raw != NULL &&
+        (sixteenth_pic->y_stride & 3) == 0 && (sixteenth_pic->border & 3) == 0 &&
+        me_ctx->num_of_list_to_search <= MAX_NUM_OF_REF_PIC_LIST &&
+        pic_w_b64 * pic_h_b64 <= pcs->b64_total_count;
+
+    if (eligible) {
+        const uint32_t total_b64   = pcs->b64_total_count;
+        const uint32_t total_slots = total_b64 * 2u * REF_LIST_MAX_DEPTH * 4u;
+        if (pcs->vk_hme_l0_cap < total_slots) {
+            free(pcs->vk_hme_l0_results);
+            pcs->vk_hme_l0_results = malloc((size_t)total_slots * sizeof(VkHybridHmeResult));
+            pcs->vk_hme_l0_cap     = pcs->vk_hme_l0_results ? total_slots : 0;
+        }
+        VkHybridHmeResult* dst_results = (VkHybridHmeResult*)pcs->vk_hme_l0_results;
+
+        if (dst_results) {
+            memset(dst_results, 0xFF, (size_t)total_slots * sizeof(VkHybridHmeResult));
+
+            VkHybridHmeL0Params hp;
+            memset(&hp, 0, sizeof(hp));
+            hp.src.y_alloc_raw = sixteenth_pic->buffer_alloc_raw;
+            hp.src.y_alloc_sz  = (size_t)sixteenth_pic->buffer_alloc_sz +
+                (size_t)(sixteenth_pic->buffer_alloc - sixteenth_pic->buffer_alloc_raw);
+            hp.src.y        = sixteenth_pic->y_buffer;
+            hp.src.y_stride = (int32_t)sixteenth_pic->y_stride;
+            hp.src.border   = (int32_t)sixteenth_pic->border;
+
+            bool ref_ok[MAX_NUM_OF_REF_PIC_LIST][REF_LIST_MAX_DEPTH] = {{false}};
+            int16_t ref_sa_w[MAX_NUM_OF_REF_PIC_LIST][REF_LIST_MAX_DEPTH] = {{0}};
+            int16_t ref_sa_h[MAX_NUM_OF_REF_PIC_LIST][REF_LIST_MAX_DEPTH] = {{0}};
+            EbPictureBufferDesc* ref_pics[MAX_NUM_OF_REF_PIC_LIST][REF_LIST_MAX_DEPTH] = {{NULL}};
+
+            SearchAreaMinMax base_hme_sa;
+            base_hme_sa.sa_min = (SearchArea){me_ctx->hme_l0_sa.sa_min.width, me_ctx->hme_l0_sa.sa_min.height};
+            base_hme_sa.sa_max = (SearchArea){me_ctx->hme_l0_sa.sa_max.width, me_ctx->hme_l0_sa.sa_max.height};
+
+            uint32_t active_refs = 0;
+            for (uint8_t list_index = 0; list_index < me_ctx->num_of_list_to_search; ++list_index) {
+                if (!(me_ctx->temporal_layer_index > 0 || list_index == 0)) continue;
+                const uint8_t nref = me_ctx->num_of_ref_pic_to_search[list_index];
+                if (nref > REF_LIST_MAX_DEPTH) continue;
+                for (uint8_t ref_idx = 0; ref_idx < nref; ++ref_idx) {
+                    uint16_t             dist = 0;
+                    EbPictureBufferDesc* rpic = get_me_reference(
+                        pcs, me_ctx, list_index, ref_idx, 0, &dist, input_ptr->width, input_ptr->height);
+#if EN_AVX512_SUPPORT
+                    const uint16_t* sea = full_sad ? (rpic ? rpic->sea_full : NULL) : (rpic ? rpic->sea_sub : NULL);
+#else
+                    const uint16_t* sea = NULL;
+#endif
+                    if (rpic && rpic->buffer_alloc_raw && sea &&
+                        rpic->y_stride == sixteenth_pic->y_stride &&
+                        rpic->border == sixteenth_pic->border) {
+                        const uint32_t rslot = list_index * REF_LIST_MAX_DEPTH + ref_idx;
+                        hp.refs[rslot].y_alloc_raw = rpic->buffer_alloc_raw;
+                        hp.refs[rslot].y_alloc_sz  = (size_t)rpic->buffer_alloc_sz +
+                            (size_t)(rpic->buffer_alloc - rpic->buffer_alloc_raw);
+                        hp.refs[rslot].y        = rpic->y_buffer;
+                        hp.refs[rslot].y_stride = (int32_t)rpic->y_stride;
+                        hp.refs[rslot].border   = (int32_t)rpic->border;
+                        int16_t sw = 0, sh = 0;
+                        get_hme_l0_search_area(me_ctx, list_index, ref_idx, dist, &sw, &sh);
+                        if (me_ctx->me_sr_adjustment_ctrls.enable_me_sr_adjustment &&
+                            me_ctx->me_sr_adjustment_ctrls.distance_based_hme_resizing) {
+                            me_ctx->hme_l0_sa.sa_min = base_hme_sa.sa_min;
+                            me_ctx->hme_l0_sa.sa_max = base_hme_sa.sa_max;
+                        }
+                        ref_sa_w[list_index][ref_idx] = sw;
+                        ref_sa_h[list_index][ref_idx] = sh;
+                        ref_pics[list_index][ref_idx] = rpic;
+                        ref_ok[list_index][ref_idx]   = (sw > 0 && sh > 0);
+                        if (ref_ok[list_index][ref_idx]) active_refs++;
+                    }
+                }
+            }
+
+            if (active_refs > 0) {
+                VkHybridHmeTask*   tasks   = (VkHybridHmeTask*)malloc((size_t)total_slots * sizeof(VkHybridHmeTask));
+                VkHybridHmeResult* tmp_res = (VkHybridHmeResult*)malloc((size_t)total_slots * sizeof(VkHybridHmeResult));
+                uint32_t*          slots   = (uint32_t*)malloc((size_t)total_slots * sizeof(uint32_t));
+                uint32_t           ntasks  = 0;
+
+                if (tasks && tmp_res && slots) {
+                    const uint16_t aligned_width  = (uint16_t)ALIGN_POWER_OF_TWO(input_ptr->width, 3);
+                    const uint16_t aligned_height = (uint16_t)ALIGN_POWER_OF_TWO(input_ptr->height, 3);
+
+                    for (uint32_t yb = 0; yb < pic_h_b64; ++yb) {
+                        const uint32_t b64_y = yb * 64u;
+                        const uint32_t bh = (aligned_height - b64_y) < BLOCK_SIZE_64 ? aligned_height - b64_y : BLOCK_SIZE_64;
+                        if (bh != BLOCK_SIZE_64) continue;
+                        const int16_t org_y = (int16_t)(b64_y >> 2);
+
+                        for (uint32_t xb = 0; xb < pic_w_b64; ++xb) {
+                            const uint32_t b64_x = xb * 64u;
+                            const uint32_t bw = (aligned_width - b64_x) < BLOCK_SIZE_64 ? aligned_width - b64_x : BLOCK_SIZE_64;
+                            if (bw != BLOCK_SIZE_64) continue;
+                            const int16_t  org_x   = (int16_t)(b64_x >> 2);
+                            const uint32_t b64_idx = xb + yb * pic_w_b64;
+
+                            for (uint8_t list_index = 0; list_index < me_ctx->num_of_list_to_search; ++list_index) {
+                                const uint8_t nref = me_ctx->num_of_ref_pic_to_search[list_index];
+                                if (nref > REF_LIST_MAX_DEPTH) continue;
+                                for (uint8_t ref_idx = 0; ref_idx < nref; ++ref_idx) {
+                                    if (!ref_ok[list_index][ref_idx]) continue;
+                                    const EbPictureBufferDesc* rpic      = ref_pics[list_index][ref_idx];
+                                    const int16_t              pad_w     = (int16_t)(rpic->border) - 1;
+                                    const int16_t              pad_h     = pad_w;
+                                    const int16_t              base_sw   = (int16_t)((ref_sa_w[list_index][ref_idx] + 7) & ~0x07);
+                                    const int16_t              base_sh   = ref_sa_h[list_index][ref_idx];
+                                    const uint32_t             rslot     = list_index * REF_LIST_MAX_DEPTH + ref_idx;
+
+                                    for (uint8_t sr_h = 0; sr_h < 2; ++sr_h) {
+                                        for (uint8_t sr_w = 0; sr_w < 2; ++sr_w) {
+                                            int16_t sa_w = base_sw;
+                                            int16_t sa_h = base_sh;
+                                            int16_t sa_ox = -(int16_t)((sa_w * 2) >> 1) + (int16_t)(sa_w * sr_w);
+                                            int16_t sa_oy = -(int16_t)((sa_h * 2) >> 1) + (int16_t)(sa_h * sr_h);
+
+                                            if ((org_x + sa_ox) < -pad_w) {
+                                                sa_ox = -pad_w - org_x;
+                                                sa_w  = sa_w - (-pad_w - (org_x + sa_ox));
+                                            }
+                                            if ((org_x + sa_ox) > (int16_t)rpic->width - 1) {
+                                                sa_ox = sa_ox - ((org_x + sa_ox) - ((int16_t)rpic->width - 1));
+                                            }
+                                            if ((org_x + sa_ox + sa_w) > (int16_t)rpic->width) {
+                                                sa_w = MAX(1, sa_w - ((org_x + sa_ox + sa_w) - (int16_t)rpic->width));
+                                            }
+                                            sa_w = (sa_w < 8) ? sa_w : (sa_w & ~0x07);
+
+                                            if ((org_y + sa_oy) < -pad_h) {
+                                                sa_oy = -pad_h - org_y;
+                                                sa_h  = sa_h - (-pad_h - (org_y + sa_oy));
+                                            }
+                                            if ((org_y + sa_oy) > (int16_t)rpic->height - 1) {
+                                                sa_oy = sa_oy - ((org_y + sa_oy) - ((int16_t)rpic->height - 1));
+                                            }
+                                            if ((org_y + sa_oy + sa_h) > (int16_t)rpic->height) {
+                                                sa_h = MAX(1, sa_h - ((org_y + sa_oy + sa_h) - (int16_t)rpic->height));
+                                            }
+
+                                            if (sa_w < 1 || sa_h < 1) continue;
+                                            if (!(sa_w == 8 || sa_w == 16 || (sa_w <= 496 && sa_h <= 128))) continue;
+
+                                            VkHybridHmeTask t;
+                                            t.org_x    = org_x;
+                                            t.org_y    = org_y;
+                                            t.sa_org_x = sa_ox;
+                                            t.sa_org_y = sa_oy;
+                                            t.sa_w     = sa_w;
+                                            t.sa_h     = sa_h;
+                                            t.ref_slot = rslot;
+                                            t.full_sad = full_sad ? 1u : 0u;
+                                            tasks[ntasks] = t;
+                                            slots[ntasks] = ((b64_idx * 2u + list_index) * REF_LIST_MAX_DEPTH + ref_idx) * 4u +
+                                                (sr_h * 2u + sr_w);
+                                            ntasks++;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (ntasks > 0) {
+                        hp.tasks       = tasks;
+                        hp.num_tasks   = ntasks;
+                        hp.out_results = tmp_res;
+                        if (vk_hybrid_me_hme_l0_frame((VkHybridContext*)scs->enc_ctx->vk_hybrid_ctx, &hp)) {
+                            for (uint32_t k = 0; k < ntasks; ++k) {
+                                dst_results[slots[k]] = tmp_res[k];
+                            }
+                            status = 2;
+                        }
+                    }
+                }
+                free(tasks);
+                free(tmp_res);
+                free(slots);
+            }
+        }
+    }
+
+    __atomic_store_n(&pcs->vk_hme_l0_attempted, status, __ATOMIC_RELEASE);
+    svt_release_mutex(pcs->me_processed_b64_mutex);
+}
+#endif
+
 /*******************************************
  * performs hierarchical ME level 0 for one 64x64 block (uni-prediction only)
  *******************************************/
-static void hme_level0_b64(PictureParentControlSet* pcs, uint32_t org_x, uint32_t org_y, MeContext* me_ctx,
-                           EbPictureBufferDesc* input_ptr) {
+static void hme_level0_b64(PictureParentControlSet* pcs, uint32_t b64_index, uint32_t org_x, uint32_t org_y,
+                           MeContext* me_ctx, EbPictureBufferDesc* input_ptr) {
     const uint32_t block_width  = me_ctx->b64_width;
     const uint32_t block_height = me_ctx->b64_height;
 
@@ -1783,6 +1999,23 @@ static void hme_level0_b64(PictureParentControlSet* pcs, uint32_t org_x, uint32_
                 get_hme_l0_search_area(me_ctx, list_index, ref_pic_index, dist, &sa_width, &sa_height);
                 for (uint8_t sr_h = 0; sr_h < me_ctx->num_hme_sa_h; sr_h++) {
                     for (uint8_t sr_w = 0; sr_w < me_ctx->num_hme_sa_w; sr_w++) {
+#if SVT_AV1_HAVE_VULKAN
+                        if (pcs->vk_hme_l0_results &&
+                            __atomic_load_n(&pcs->vk_hme_l0_attempted, __ATOMIC_ACQUIRE) == 2 &&
+                            me_ctx->me_type == ME_OPEN_LOOP &&
+                            me_ctx->num_hme_sa_w == 2 && me_ctx->num_hme_sa_h == 2 &&
+                            block_width == BLOCK_SIZE_64 && block_height == BLOCK_SIZE_64) {
+                            const VkHybridHmeResult* vr = &((const VkHybridHmeResult*)pcs->vk_hme_l0_results)
+                                [((b64_index * 2u + list_index) * REF_LIST_MAX_DEPTH + ref_pic_index) * 4u +
+                                 (sr_h * 2u + sr_w)];
+                            if (vr->best_sad != 0xFFFFFFFFu) {
+                                me_ctx->hme_level0_sad[list_index][ref_pic_index][sr_w][sr_h]             = vr->best_sad;
+                                me_ctx->x_hme_level0_search_center[list_index][ref_pic_index][sr_w][sr_h] = (int16_t)vr->mv_x;
+                                me_ctx->y_hme_level0_search_center[list_index][ref_pic_index][sr_w][sr_h] = (int16_t)vr->mv_y;
+                                continue;
+                            }
+                        }
+#endif
                         hme_level_0(me_ctx,
                                     ((int16_t)org_x) >> 2,
                                     ((int16_t)org_y) >> 2,
@@ -2314,7 +2547,7 @@ static void init_zz_sad(PictureParentControlSet* pcs, MeContext* me_ctx, uint32_
 /*******************************************
  * performs hierarchical ME for a 64x64 block for every ref frame
  *******************************************/
-static void hme_b64(PictureParentControlSet* pcs, uint32_t org_x, uint32_t org_y, MeContext* me_ctx,
+static void hme_b64(PictureParentControlSet* pcs, uint32_t b64_index, uint32_t org_x, uint32_t org_y, MeContext* me_ctx,
                     EbPictureBufferDesc* input_ptr, uint32_t l0r0_zz_sad) {
     // If needed, initialize the zz sad array
     if (me_ctx->me_early_exit_th || me_ctx->me_safe_limit_zz_th) {
@@ -2329,7 +2562,7 @@ static void hme_b64(PictureParentControlSet* pcs, uint32_t org_x, uint32_t org_y
     if (me_ctx->enable_hme_flag) {
         // perform hierarchical ME level 0
         if (me_ctx->enable_hme_level0_flag) {
-            hme_level0_b64(pcs, org_x, org_y, me_ctx, input_ptr);
+            hme_level0_b64(pcs, b64_index, org_x, org_y, me_ctx, input_ptr);
         }
 
         // perform hierarchical ME level 1
@@ -2984,7 +3217,7 @@ EbErrorType svt_aom_motion_estimation_b64(
         : 0;
     if (!me_static_b64_bypass(me_ctx, l0r0_zz_sad)) {
         // HME: Perform Hierarchical Motion Estimation for all reference frames for the current 64x64 block.
-        hme_b64(pcs, b64_origin_x, b64_origin_y, me_ctx, input_ptr, l0r0_zz_sad);
+        hme_b64(pcs, b64_index, b64_origin_x, b64_origin_y, me_ctx, input_ptr, l0r0_zz_sad);
 
         if (me_ctx->me_type == ME_MCTF && me_ctx->search_results[0][0].hme_sad < me_ctx->tf_me_exit_th) {
             me_ctx->tf_use_pred_64x64_only_th = (uint8_t)~0;

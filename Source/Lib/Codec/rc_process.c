@@ -700,6 +700,7 @@ static bool rc_handle_superres(PictureControlSet* pcs, RateControlContext* conte
         // Initialize Segments as picture decision process
         ppcs->me_segments_completion_count = 0;
         ppcs->me_processed_b64_count       = 0;
+        ppcs->vk_hme_l0_attempted          = 0;
 
         for (uint32_t segment_index = 0; segment_index < ppcs->me_segments_total_count; ++segment_index) {
             // Get Empty Results Object

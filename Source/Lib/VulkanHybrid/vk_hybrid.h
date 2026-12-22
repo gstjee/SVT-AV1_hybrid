@@ -125,6 +125,10 @@ typedef struct VkHybridMctfParams {
 // for an entire altref frame in 1 command buffer submission.
 bool vk_hybrid_mctf_filter_frame(VkHybridContext* ctx, const VkHybridMctfParams* p);
 
+// Async 1-frame-in-flight MCTF API: submit returns immediately without waiting on GPU fence.
+bool vk_hybrid_mctf_submit_async(VkHybridContext* ctx, const VkHybridMctfParams* p);
+bool vk_hybrid_mctf_finish_async(VkHybridContext* ctx);
+
 // ---------------- TPL Source Search Offload (Preset 5: 16x16 full-pel DC+Inter SAD + N4 DCT + quant_fp) ----------------
 
 #define VK_TPL_MAX_REFS 8
@@ -218,6 +222,77 @@ typedef struct VkHybridPaSeaParams {
 } VkHybridPaSeaParams;
 
 bool vk_hybrid_pa_compute_sea(VkHybridContext* ctx, const VkHybridPaSeaParams* p);
+
+typedef struct VkHybridPaFullParams {
+    const uint8_t* y_alloc_raw; // 4 KiB-aligned owner of full-res y
+    size_t         y_alloc_sz;
+    const uint8_t* y_src;
+    int32_t        src_w;
+    int32_t        src_h;
+    int32_t        src_stride;
+    int32_t        src_border;
+
+    uint8_t*       qtr_dst; // padded base (qtr->y_buffer - qtr_b*qtr_st - qtr_b)
+    int32_t        qtr_w;
+    int32_t        qtr_h;
+    int32_t        qtr_stride;
+    int32_t        qtr_border;
+
+    uint8_t*       six_dst; // padded base (six->y_buffer - six_b*six_st - six_b)
+    int32_t        six_w;
+    int32_t        six_h;
+    int32_t        six_stride;
+    int32_t        six_border;
+
+    bool           do_qtr;
+    bool           do_six;
+    bool           do_sea;
+    uint16_t*      sea_sub_dst;  // [six_stride * (six_h + 2*six_border)]
+    uint16_t*      sea_full_dst; // [six_stride * (six_h + 2*six_border)]
+} VkHybridPaFullParams;
+
+// Fused 1-command-buffer 1/4 downsample+pad -> 1/16 downsample+pad -> SEA box sums.
+bool vk_hybrid_pa_downsample_and_sea(VkHybridContext* ctx, const VkHybridPaFullParams* p);
+
+// ---------------- HME Level 0 Offload (#1: 1/16-res 16x8 Sub-SAD / 16x16 Full-SAD) ----------------
+
+#define VK_HME_MAX_REFS 8
+
+typedef struct VkHybridHmeRef {
+    const uint8_t* y_alloc_raw;
+    size_t         y_alloc_sz;
+    const uint8_t* y;
+    int32_t        y_stride;
+    int32_t        border;
+} VkHybridHmeRef;
+
+typedef struct VkHybridHmeTask {
+    int32_t  org_x;
+    int32_t  org_y;
+    int32_t  sa_org_x;
+    int32_t  sa_org_y;
+    int32_t  sa_w;
+    int32_t  sa_h;
+    uint32_t ref_slot;
+    uint32_t full_sad;
+} VkHybridHmeTask;
+
+typedef struct VkHybridHmeResult {
+    uint32_t best_sad;
+    int32_t  mv_x;
+    int32_t  mv_y;
+    uint32_t pad;
+} VkHybridHmeResult;
+
+typedef struct VkHybridHmeL0Params {
+    VkHybridHmeRef         src;
+    VkHybridHmeRef         refs[VK_HME_MAX_REFS];
+    const VkHybridHmeTask* tasks;
+    uint32_t               num_tasks;
+    VkHybridHmeResult*     out_results; // [num_tasks]
+} VkHybridHmeL0Params;
+
+bool vk_hybrid_me_hme_l0_frame(VkHybridContext* ctx, const VkHybridHmeL0Params* p);
 
 #ifdef __cplusplus
 }

@@ -585,6 +585,7 @@ EbErrorType svt_aom_packetization_kernel_iter(void* context) {
                 // Initialize Segments as picture decision process
                 ppcs->me_segments_completion_count = 0;
                 ppcs->me_processed_b64_count       = 0;
+                ppcs->vk_hme_l0_attempted          = 0;
 
                 if (ppcs->ref_pic_wrapper != NULL) {
                     // update mi_rows and mi_cols for the reference pic wrapper (used in mfmv

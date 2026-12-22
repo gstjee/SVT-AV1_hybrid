@@ -30,6 +30,11 @@ extern "C" {
 EbErrorType svt_aom_motion_estimation_b64(PictureParentControlSet* pcs, uint32_t b64_index, uint32_t b64_origin_x,
                                           uint32_t b64_origin_y, MeContext* me_ctx, EbPictureBufferDesc* input_ptr);
 
+#if SVT_AV1_HAVE_VULKAN
+void svt_vk_hme_l0_prepare_frame(PictureParentControlSet* pcs, MeContext* me_ctx, EbPictureBufferDesc* input_ptr,
+                                 EbPictureBufferDesc* sixteenth_pic, uint32_t pic_w_b64, uint32_t pic_h_b64);
+#endif
+
 void svt_aom_downsample_2d_c(uint8_t* input_samples, uint32_t input_stride, uint32_t input_area_width,
                              uint32_t input_area_height, uint8_t* decim_samples, uint32_t decim_stride,
                              uint32_t decim_step);

@@ -1167,6 +1167,10 @@ static void picture_parent_control_set_dctor(EbPtr ptr) {
     EB_DESTROY_MUTEX(obj->temp_filt_mutex);
     free(obj->vk_mctf_job);
     obj->vk_mctf_job = NULL;
+    free(obj->vk_hme_l0_results);
+    obj->vk_hme_l0_results   = NULL;
+    obj->vk_hme_l0_cap       = 0;
+    obj->vk_hme_l0_attempted = 0;
     EB_FREE_ARRAY(obj->tile_group_info);
     EB_DESTROY_MUTEX(obj->pa_me_done.mutex);
     if (obj->is_pcs_sb_params) {

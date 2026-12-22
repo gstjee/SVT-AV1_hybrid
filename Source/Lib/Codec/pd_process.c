@@ -4177,6 +4177,21 @@ static void mctf_frame(SequenceControlSet* scs, PictureParentControlSet* pcs, Pi
     }
     if (pcs->tf_ctrls.enabled) {
         derive_tf_window_params(scs, scs->enc_ctx, pcs, pd_ctx);
+#if SVT_AV1_HAVE_VULKAN
+        if (scs->enc_ctx->vk_mctf_pending_pcs) {
+            PictureParentControlSet* pend = (PictureParentControlSet*)scs->enc_ctx->vk_mctf_pending_pcs;
+            bool need_drain = (pend == pcs) || (pcs->slice_type == I_SLICE);
+            const int total = pcs->past_altref_nframes + pcs->future_altref_nframes + 1;
+            for (int i = 0; !need_drain && i < total; i++) {
+                if (pcs->temp_filt_pcs_list[i] == pend) {
+                    need_drain = true;
+                }
+            }
+            if (need_drain) {
+                svt_vk_mctf_finish_pending(scs->enc_ctx);
+            }
+        }
+#endif
         pcs->temp_filt_prep_done = 0;
         pcs->tf_tot_horz_blks = pcs->tf_tot_vert_blks = 0;
 
@@ -4208,6 +4223,11 @@ static void mctf_frame(SequenceControlSet* scs, PictureParentControlSet* pcs, Pi
                 svt_block_on_semaphore(pcs->temp_filt_done_semaphore);
             }
         }
+#if SVT_AV1_HAVE_VULKAN
+        if (pcs->slice_type == I_SLICE && scs->enc_ctx->vk_mctf_pending_pcs == pcs) {
+            svt_vk_mctf_finish_pending(scs->enc_ctx);
+        }
+#endif
 
         if (pcs->tf_tot_horz_blks > pcs->tf_tot_vert_blks * 6 / 4) {
             pd_ctx->tf_motion_direction = 0;
@@ -4335,6 +4355,7 @@ static void send_picture_out(SequenceControlSet* scs, PictureParentControlSet* p
     bool super_res_off = pcs->frame_superres_enabled == false && scs->static_config.resize_mode == RESIZE_NONE;
     svt_aom_set_gm_controls(pcs, svt_aom_derive_gm_level(pcs, super_res_off));
     pcs->me_processed_b64_count = 0;
+    pcs->vk_hme_l0_attempted    = 0;
 
     // NB: overlay frames should be non-ref
     // Before sending pics out to pic mgr, ensure that pic mgr can handle them
@@ -5082,6 +5103,11 @@ static void process_pics(SequenceControlSet* scs, PictureDecisionContext* ctx) {
     PictureParentControlSet* pcs     = NULL; // init'd to quiet build warnings
     const unsigned int       mg_size = ctx->mg_size;
     // Process previous delayed Intra if we have one
+#if SVT_AV1_HAVE_VULKAN
+    // Ensure all async GPU MCTF frames are copied back & padded before any frame is sent to ME/TPL.
+    svt_vk_mctf_finish_pending(scs->enc_ctx);
+#endif
+
     if (ctx->prev_delayed_intra) {
         pcs = ctx->prev_delayed_intra;
         store_gf_group(pcs, ctx, mg_size);
@@ -5094,6 +5120,11 @@ static void process_pics(SequenceControlSet* scs, PictureDecisionContext* ctx) {
         }
     }
     //Process previous delayed Intra if we have one
+#if SVT_AV1_HAVE_VULKAN
+    // Ensure all async GPU MCTF frames are copied back & padded before any frame is sent to ME/TPL.
+    svt_vk_mctf_finish_pending(scs->enc_ctx);
+#endif
+
     if (ctx->prev_delayed_intra) {
         pcs                      = ctx->prev_delayed_intra;
         ctx->base_counter        = 0;
@@ -5119,6 +5150,11 @@ static void process_pics(SequenceControlSet* scs, PictureDecisionContext* ctx) {
             ctx->gm_pp_last_detected = pcs->gm_pp_enabled ? pcs->gm_pp_detected : ctx->gm_pp_last_detected;
         }
     }
+
+#if SVT_AV1_HAVE_VULKAN
+    // Ensure all async GPU MCTF frames are copied back & padded before any frame is sent to ME/TPL.
+    svt_vk_mctf_finish_pending(scs->enc_ctx);
+#endif
 
     if (ctx->prev_delayed_intra) {
         pcs                     = ctx->prev_delayed_intra;

@@ -1068,7 +1068,10 @@ typedef struct PictureParentControlSet {
 
     uint8_t  temp_filt_prep_done;
     uint16_t temp_filt_seg_acc;
-    void*    vk_mctf_job; // VulkanHybrid MCTF per-frame task collector (NULL when disabled)
+    void*    vk_mctf_job;         // VulkanHybrid MCTF per-frame task collector (NULL when disabled)
+    void*    vk_hme_l0_results;   // VulkanHybrid HME L0 per-frame results (NULL when disabled)
+    uint32_t vk_hme_l0_cap;       // allocated result slot count for vk_hme_l0_results
+    uint8_t  vk_hme_l0_attempted; // 0 = not run, 1 = fallback/skipped, 2 = valid GPU results ready
     EbHandle tpl_disp_done_semaphore;
 
     AtomicVarU32 pa_me_done; // set when PA ME is done.

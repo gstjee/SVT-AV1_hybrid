@@ -1151,7 +1151,7 @@ typedef struct EbSvtAv1EncConfiguration {
     // clang-format on
 } EbSvtAv1EncConfiguration;
 
-#define SVT_AV1_HYBRID_VERSION "h_v0.5"
+#define SVT_AV1_HYBRID_VERSION "h_v0.6"
 
 /**
  * Returns a string containing "v$tag-$commit_count-g$hash${dirty:+-dirty}"

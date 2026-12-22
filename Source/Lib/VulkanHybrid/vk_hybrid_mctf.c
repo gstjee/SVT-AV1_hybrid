@@ -318,6 +318,9 @@ bool vk_hybrid_mctf_init(VkHybridContext* ctx) {
 
 void vk_hybrid_mctf_destroy(VkHybridContext* ctx) {
     VkHybridMctfState* st = &ctx->mctf;
+    if (st->has_pending) {
+        vk_hybrid_mctf_finish_async(ctx);
+    }
     if (ctx->device != VK_NULL_HANDLE) {
         vk_hybrid_sync_destroy(ctx, &st->sync);
         vk_hybrid_destroy_buffer(ctx, &st->buf_ref_y_bda);
@@ -416,7 +419,74 @@ static void update_descriptors(VkHybridContext* ctx) {
     st->descriptors_dirty = false;
 }
 
-bool vk_hybrid_mctf_filter_frame(VkHybridContext* ctx, const VkHybridMctfParams* p) {
+static bool mctf_finish_locked(VkHybridContext* ctx) {
+    VkHybridMctfState* st = &ctx->mctf;
+    if (!st->has_pending) {
+        return true;
+    }
+    VkFence     fnc = st->sync.fence;
+    VkQueryPool qp  = st->sync.query_pool;
+
+    VkResult wr = vkWaitForFences(ctx->device, 1, &fnc, VK_TRUE, UINT64_MAX);
+    if (wr != VK_SUCCESS) {
+        st->has_pending = false;
+        return false;
+    }
+
+    double t2 = ctx->enable_stats ? vk_hybrid_now_ms() : 0.0;
+
+    if (ctx->enable_stats && qp != VK_NULL_HANDLE) {
+        uint64_t ts[3] = {0, 0, 0};
+        if (vkGetQueryPoolResults(ctx->device, qp, 0, 3, sizeof(ts), ts, sizeof(uint64_t),
+                                  VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+            double pns = ctx->timestamp_period_ns;
+            ctx->stats.mctf_subpel_gpu_ms += (double)(ts[1] - ts[0]) * pns * 1e-6;
+            ctx->stats.mctf_filt_gpu_ms   += (double)(ts[2] - ts[1]) * pns * 1e-6;
+            ctx->stats.mctf_gpu_ms        += (double)(ts[2] - ts[0]) * pns * 1e-6;
+        }
+    }
+
+    // Copy filtered pixels back to centre_pcs->enhanced_unscaled_pic
+    const uint8_t* src_out_y = (const uint8_t*)st->buf_out_y.mapped;
+    for (int32_t r = 0; r < st->pending_out_y_h; r++) {
+        memcpy(st->pending_dst_y + (size_t)r * (size_t)st->pending_dst_y_stride,
+               src_out_y + (size_t)r * (size_t)st->pending_out_y_stride,
+               (size_t)st->pending_out_y_w);
+    }
+    if (st->pending_tf_chroma) {
+        const uint8_t* src_out_u = (const uint8_t*)st->buf_out_u.mapped;
+        const uint8_t* src_out_v = (const uint8_t*)st->buf_out_v.mapped;
+        for (int32_t r = 0; r < st->pending_out_c_h; r++) {
+            memcpy(st->pending_dst_u + (size_t)r * (size_t)st->pending_dst_u_stride,
+                   src_out_u + (size_t)r * (size_t)st->pending_out_c_stride,
+                   (size_t)st->pending_out_c_w);
+            memcpy(st->pending_dst_v + (size_t)r * (size_t)st->pending_dst_v_stride,
+                   src_out_v + (size_t)r * (size_t)st->pending_out_c_stride,
+                   (size_t)st->pending_out_c_w);
+        }
+    }
+
+    double t3 = ctx->enable_stats ? vk_hybrid_now_ms() : 0.0;
+    if (ctx->enable_stats) {
+        ctx->stats.mctf_dispatches++;
+        ctx->stats.mctf_tasks       += (uint64_t)st->pending_num_tasks;
+        ctx->stats.mctf_wait_ms     += (t2 - st->pending_t_submit);
+        ctx->stats.mctf_readback_ms += (t3 - t2);
+    }
+    st->has_pending = false;
+    return true;
+}
+
+bool vk_hybrid_mctf_finish_async(VkHybridContext* ctx) {
+    if (!ctx) return false;
+    VkHybridMctfState* st = &ctx->mctf;
+    pthread_mutex_lock(&st->sync.lock);
+    bool ok = mctf_finish_locked(ctx);
+    pthread_mutex_unlock(&st->sync.lock);
+    return ok;
+}
+
+bool vk_hybrid_mctf_submit_async(VkHybridContext* ctx, const VkHybridMctfParams* p) {
     if (!ctx || !p || p->num_refs < 0 || p->num_refs >= VK_MCTF_CACHE_SLOTS) {
         return false;
     }
@@ -443,6 +513,10 @@ bool vk_hybrid_mctf_filter_frame(VkHybridContext* ctx, const VkHybridMctfParams*
     VkHybridMctfState* st = &ctx->mctf;
     pthread_mutex_lock(&st->sync.lock);
     if (!st->ready && !vk_hybrid_mctf_init(ctx)) {
+        pthread_mutex_unlock(&st->sync.lock);
+        return false;
+    }
+    if (st->has_pending && !mctf_finish_locked(ctx)) {
         pthread_mutex_unlock(&st->sync.lock);
         return false;
     }
@@ -637,54 +711,34 @@ bool vk_hybrid_mctf_filter_frame(VkHybridContext* ctx, const VkHybridMctfParams*
         pthread_mutex_unlock(&st->sync.lock);
         return false;
     }
-    VkResult wr = vkWaitForFences(ctx->device, 1, &fnc, VK_TRUE, UINT64_MAX);
-    if (wr != VK_SUCCESS) {
-        pthread_mutex_unlock(&st->sync.lock);
-        return false;
-    }
 
-    double t2 = ctx->enable_stats ? vk_hybrid_now_ms() : 0.0;
-
-    if (ctx->enable_stats && qp != VK_NULL_HANDLE) {
-        uint64_t ts[3] = {0, 0, 0};
-        if (vkGetQueryPoolResults(ctx->device, qp, 0, 3, sizeof(ts), ts, sizeof(uint64_t),
-                                  VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
-            double pns = ctx->timestamp_period_ns;
-            ctx->stats.mctf_subpel_gpu_ms += (double)(ts[1] - ts[0]) * pns * 1e-6;
-            ctx->stats.mctf_filt_gpu_ms   += (double)(ts[2] - ts[1]) * pns * 1e-6;
-            ctx->stats.mctf_gpu_ms        += (double)(ts[2] - ts[0]) * pns * 1e-6;
-        }
-    }
-
-    // 4. Copy filtered pixels back to centre_pcs->enhanced_unscaled_pic
-    const uint8_t* src_out_y = (const uint8_t*)st->buf_out_y.mapped;
-    for (int32_t r = 0; r < out_y_h; r++) {
-        memcpy(p->dst_y + (size_t)r * (size_t)p->dst_y_stride,
-               src_out_y + (size_t)r * (size_t)out_y_stride,
-               (size_t)out_y_w);
-    }
-    if (p->tf_chroma) {
-        const uint8_t* src_out_u = (const uint8_t*)st->buf_out_u.mapped;
-        const uint8_t* src_out_v = (const uint8_t*)st->buf_out_v.mapped;
-        for (int32_t r = 0; r < out_c_h; r++) {
-            memcpy(p->dst_u + (size_t)r * (size_t)p->dst_u_stride,
-                   src_out_u + (size_t)r * (size_t)out_c_stride,
-                   (size_t)out_c_w);
-            memcpy(p->dst_v + (size_t)r * (size_t)p->dst_v_stride,
-                   src_out_v + (size_t)r * (size_t)out_c_stride,
-                   (size_t)out_c_w);
-        }
-    }
-
-    double t3 = ctx->enable_stats ? vk_hybrid_now_ms() : 0.0;
+    st->has_pending          = true;
+    st->pending_t_submit     = t1;
+    st->pending_num_tasks    = p->num_tasks;
+    st->pending_out_y_w      = out_y_w;
+    st->pending_out_y_h      = out_y_h;
+    st->pending_out_y_stride = out_y_stride;
+    st->pending_out_c_w      = out_c_w;
+    st->pending_out_c_h      = out_c_h;
+    st->pending_out_c_stride = out_c_stride;
+    st->pending_tf_chroma    = p->tf_chroma;
+    st->pending_dst_y        = p->dst_y;
+    st->pending_dst_y_stride = p->dst_y_stride;
+    st->pending_dst_u        = p->dst_u;
+    st->pending_dst_u_stride = p->dst_u_stride;
+    st->pending_dst_v        = p->dst_v;
+    st->pending_dst_v_stride = p->dst_v_stride;
     if (ctx->enable_stats) {
-        ctx->stats.mctf_dispatches++;
-        ctx->stats.mctf_tasks       += (uint64_t)p->num_tasks;
-        ctx->stats.mctf_upload_ms   += (t1 - t0);
-        ctx->stats.mctf_wait_ms     += (t2 - t1);
-        ctx->stats.mctf_readback_ms += (t3 - t2);
+        ctx->stats.mctf_upload_ms += (t1 - t0);
     }
 
     pthread_mutex_unlock(&st->sync.lock);
     return true;
+}
+
+bool vk_hybrid_mctf_filter_frame(VkHybridContext* ctx, const VkHybridMctfParams* p) {
+    if (!vk_hybrid_mctf_submit_async(ctx, p)) {
+        return false;
+    }
+    return vk_hybrid_mctf_finish_async(ctx);
 }

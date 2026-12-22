@@ -190,7 +190,8 @@ typedef struct EncodeContext {
 #if CONFIG_SINGLE_THREAD_KERNEL
     void* st_me_context; // MotionEstimationContext_t* for inline TF in ST mode
 #endif
-    void* vk_hybrid_ctx; // VkHybridContext* owned per encode instance (NULL if disabled)
+    void* vk_hybrid_ctx;       // VkHybridContext* owned per encode instance (NULL if disabled)
+    void* vk_mctf_pending_pcs; // PictureParentControlSet* with in-flight async GPU MCTF
 } EncodeContext;
 
 typedef struct EncodeContextInitData {

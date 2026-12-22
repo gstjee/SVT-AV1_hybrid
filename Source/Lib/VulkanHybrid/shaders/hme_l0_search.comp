@@ -1,0 +1,137 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : enable
+#extension GL_EXT_buffer_reference : require
+
+/*
+ * HME Level 0 (1/16 resolution) — Bit-Exact 16x8 Sub-SAD Search
+ * Matches svt_sad_loop_16xh_sea_avx512() tie-break order verbatim:
+ *   key = (sad << 16) | (y << x_bits) | x,  x_bits = (sa_width == 16) ? 4 : 9
+ *
+ * 1 workgroup (64 threads) per task (sb_idx, list, ref, sr_w, sr_h).
+ * Evaluates all (y, x) candidates in parallel from zero-copy BDA 1/16 planes.
+ */
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PC {
+    uint num_tasks;
+    uint src_slot;
+    int  stride;
+    int  pad;
+} pc;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32Buf { uint d[]; };
+
+struct HmeTask {
+    int  org_x;     // 1/16-res block origin x
+    int  org_y;     // 1/16-res block origin y
+    int  sa_org_x;  // clamped search area origin x relative to org_x
+    int  sa_org_y;  // clamped search area origin y relative to org_y
+    int  sa_w;      // clamped search area width (>= 1)
+    int  sa_h;      // clamped search area height (>= 1)
+    uint ref_slot;  // index into ref_y_bda[]
+    uint full_sad;  // 0 = SUB_SAD (8 even rows, sad*2), 1 = FULL_SAD (16 rows)
+};
+
+struct HmeResult {
+    uint best_sad;  // scaled by 2 if SUB_SAD
+    int  mv_x;      // (best_x + sa_org_x) * 4
+    int  mv_y;      // (best_y + sa_org_y) * 4
+    uint pad;
+};
+
+layout(std430, binding = 0) readonly  buffer RefAddrs { uint64_t ref_y_bda[]; };
+layout(std430, binding = 1) readonly  buffer Tasks    { HmeTask tasks[]; };
+layout(std430, binding = 2) writeonly buffer Results  { HmeResult results[]; };
+
+shared uint s_src[16 * 4]; // 16 rows x 4 uints (16 bytes) = 256 bytes
+shared uint s_min[8];
+
+uint load_u32_unaligned(U32Buf b, uint byte_off) {
+    uint wi = byte_off >> 2u;
+    uint sh = (byte_off & 3u) * 8u;
+    uint w0 = b.d[wi];
+    if (sh == 0u) return w0;
+    return (w0 >> sh) | (b.d[wi + 1u] << (32u - sh));
+}
+
+uint sad4(uint a, uint b) {
+    uint a0 = a & 0xFFu, b0 = b & 0xFFu;
+    uint a1 = (a >> 8u) & 0xFFu, b1 = (b >> 8u) & 0xFFu;
+    uint a2 = (a >> 16u) & 0xFFu, b2 = (b >> 16u) & 0xFFu;
+    uint a3 = (a >> 24u) & 0xFFu, b3 = (b >> 24u) & 0xFFu;
+    return uint(abs(int(a0) - int(b0)) + abs(int(a1) - int(b1)) +
+                abs(int(a2) - int(b2)) + abs(int(a3) - int(b3)));
+}
+
+void main() {
+    uint task_id = gl_WorkGroupID.x;
+    if (task_id >= pc.num_tasks) return;
+
+    uint tid = gl_LocalInvocationID.x;
+    HmeTask t = tasks[task_id];
+
+    // Load 16x16 src block into SLM (64 threads x 1 uint = 256 bytes)
+    U32Buf src_buf = U32Buf(ref_y_bda[pc.src_slot]);
+    uint sy = tid >> 2u;   // 0..15
+    uint sx = tid & 3u;    // 0..3
+    uint src_off = uint(pc.pad + t.org_y + int(sy)) * uint(pc.stride) + uint(pc.pad + t.org_x + int(sx * 4u));
+    s_src[tid] = load_u32_unaligned(src_buf, src_off);
+    barrier();
+
+    U32Buf ref_buf = U32Buf(ref_y_bda[t.ref_slot]);
+    uint st = uint(pc.stride);
+    int  rx0 = pc.pad + t.org_x + t.sa_org_x;
+    int  ry0 = pc.pad + t.org_y + t.sa_org_y;
+    uint x_bits = (t.sa_w == 16) ? 4u : 9u;
+    uint row_step = (t.full_sad != 0u) ? 1u : 2u;
+    uint num_rows = (t.full_sad != 0u) ? 16u : 8u;
+    uint total_pts = uint(t.sa_w) * uint(t.sa_h);
+
+    uint best_key = 0xFFFFFFFFu;
+    for (uint idx = tid; idx < total_pts; idx += 64u) {
+        uint y = idx / uint(t.sa_w);
+        uint x = idx - y * uint(t.sa_w);
+        uint sad = 0u;
+        uint r_row = uint(ry0 + int(y)) * st + uint(rx0 + int(x));
+        for (uint r = 0u; r < num_rows; r++) {
+            uint sbase = r * row_step * 4u;
+            uint roff  = r_row + r * row_step * st;
+            sad += sad4(s_src[sbase + 0u], load_u32_unaligned(ref_buf, roff + 0u));
+            sad += sad4(s_src[sbase + 1u], load_u32_unaligned(ref_buf, roff + 4u));
+            sad += sad4(s_src[sbase + 2u], load_u32_unaligned(ref_buf, roff + 8u));
+            sad += sad4(s_src[sbase + 3u], load_u32_unaligned(ref_buf, roff + 12u));
+        }
+        uint sad_clamped = min(sad, 65535u);
+        uint key = (sad_clamped << 16u) | (y << x_bits) | x;
+        best_key = min(best_key, key);
+    }
+
+    uint sg_min = subgroupMin(best_key);
+    if (subgroupElect()) {
+        s_min[gl_SubgroupID] = sg_min;
+    }
+    barrier();
+
+    if (tid == 0u) {
+        uint g_min = 0xFFFFFFFFu;
+        for (uint s = 0u; s < gl_NumSubgroups; s++) {
+            g_min = min(g_min, s_min[s]);
+        }
+        HmeResult out_r;
+        if (g_min == 0xFFFFFFFFu) {
+            out_r.best_sad = 0xFFFFFFu;
+            out_r.mv_x     = t.sa_org_x * 4;
+            out_r.mv_y     = t.sa_org_y * 4;
+        } else {
+            uint bs = g_min >> 16u;
+            int  bx = int(g_min & ((1u << x_bits) - 1u));
+            int  by = int((g_min & 0xFFFFu) >> x_bits);
+            out_r.best_sad = (t.full_sad != 0u) ? bs : (bs * 2u);
+            out_r.mv_x     = (bx + t.sa_org_x) * 4;
+            out_r.mv_y     = (by + t.sa_org_y) * 4;
+        }
+        out_r.pad = 0u;
+        results[task_id] = out_r;
+    }
+}

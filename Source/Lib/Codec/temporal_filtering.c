@@ -4313,11 +4313,30 @@ EbErrorType svt_av1_init_temporal_filtering(PictureParentControlSet** pcs_list, 
                 mp.num_tasks        = (int32_t)total_tasks;
                 mp.sb_ranges        = sb_ranges;
 
-                bool ok = vk_hybrid_mctf_filter_frame(
-                    (VkHybridContext*)centre_pcs->scs->enc_ctx->vk_hybrid_ctx, &mp);
-                if (!ok) {
-                    fprintf(stderr, "[vk_hybrid] MCTF GPU failed for pic %llu\n",
-                            (unsigned long long)centre_pcs->picture_number);
+                // Drain any prior async MCTF frame before reusing the single GPU output buffer.
+                svt_vk_mctf_finish_pending(centre_pcs->scs->enc_ctx);
+                bool submitted = false;
+                if (mp.num_tasks == 0) {
+                    // Nothing to filter; fall straight through to pad_and_decimate.
+                    submitted = true;
+                } else {
+                    bool ok = vk_hybrid_mctf_submit_async(
+                        (VkHybridContext*)centre_pcs->scs->enc_ctx->vk_hybrid_ctx, &mp);
+                    if (ok) {
+                        centre_pcs->scs->enc_ctx->vk_mctf_pending_pcs = centre_pcs;
+                        submitted = true;
+                    } else {
+                        fprintf(stderr, "[vk_hybrid] MCTF GPU failed for pic %llu\n",
+                                (unsigned long long)centre_pcs->picture_number);
+                    }
+                }
+                if (submitted && mp.num_tasks > 0) {
+                    free(compact);
+                    free(sb_ranges);
+                    vk_mctf_job_free(centre_pcs);
+                    svt_post_semaphore(centre_pcs->temp_filt_done_semaphore);
+                    svt_release_mutex(centre_pcs->temp_filt_mutex);
+                    return EB_ErrorNone;
                 }
             }
             free(compact);
@@ -4389,3 +4408,21 @@ EbErrorType svt_av1_init_temporal_filtering(PictureParentControlSet** pcs_list, 
 
     return EB_ErrorNone;
 }
+
+#if SVT_AV1_HAVE_VULKAN
+void svt_vk_mctf_finish_pending(EncodeContext* enc_ctx) {
+    if (!enc_ctx || !enc_ctx->vk_mctf_pending_pcs) {
+        return;
+    }
+    PictureParentControlSet* pending = (PictureParentControlSet*)enc_ctx->vk_mctf_pending_pcs;
+    enc_ctx->vk_mctf_pending_pcs = NULL;
+    if (enc_ctx->vk_hybrid_ctx) {
+        vk_hybrid_mctf_finish_async((VkHybridContext*)enc_ctx->vk_hybrid_ctx);
+    }
+    pad_and_decimate_filtered_pic(pending);
+    if (pending->slice_type == I_SLICE) {
+        EbPictureBufferDesc* input_pic = pending->enhanced_pic;
+        pending->filt_to_unfilt_diff   = filt_unfilt_dist(pending, input_pic, pending->saved_src_pic);
+    }
+}
+#endif

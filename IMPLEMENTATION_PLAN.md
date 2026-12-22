@@ -351,3 +351,52 @@ Inspection of `OriginalBin_LTO_PGO_off/libSvtAv1Enc.so.4.3.1` revealed **`585` `
     1. Keep **`CDEF+MCTF`** as the primary Preset 5 async pair and make **MCTF async (1-frame in flight)** to hide its `13 ms/f` GPU time behind CPU encode.
     2. **Fuse `PA` (`sea_planes`) → `HME L0` (`--enable-me-hybrid`)** in one command buffer to avoid `PA` readback + queue wait and offload true HME search work.
     3. **Add Preset 2–4 support** for TPL (`tpl_level==1`, where TPL is 8.1% CPU share) and MCTF (`enable_8x8_pred=1`).
+
+---
+
+## 9. `h_v0.6` Implementation Status & Verified Benchmarks
+
+*(Scope: Presets `>= 5` only; explicit Preset `< 5` support intentionally excluded per user direction.)*
+
+### Changes Completed in `h_v0.6`
+1. **Async MCTF (1-frame in flight):**
+   - Split `vk_hybrid_mctf.c` into `vk_hybrid_mctf_submit_async()` + `vk_hybrid_mctf_finish_async()` (`has_pending` + saved dst metadata in `VkHybridMctfState`; `vk_hybrid_mctf_destroy()` drains pending work).
+   - Added `vk_mctf_pending_pcs` in `encode_context.h` and `svt_vk_mctf_finish_pending()` in `temporal_filtering.{h,c}` so `mctf_frame` returns immediately after posting `temp_filt_done_semaphore`.
+   - Drained pending MCTF in `pd_process.c` before any dependent `temp_filt_pcs_list[]` / `I_SLICE` / `send_picture_out` consumer.
+2. **Fused `PA` (`1/4 downsample+pad → 1/16 downsample+pad → SEA`) in 1 command buffer (`--enable-pa-hybrid`):**
+   - Added `shaders/pa_downsample.comp` (bit-exact 2×2 box filter + edge clamp padding) and `vk_hybrid_pa_downsample_and_sea()` reading full-res via zero-copy BDA and keeping `buf_qtr`/`buf_six` on GPU/LLC between passes.
+   - Hooked at the top of `svt_aom_downsample_filtering_input_picture` in `pic_analysis_process.c`.
+3. **Bit-exact `HME L0` Vulkan Offload (`--enable-me-hybrid`):**
+   - Added `shaders/hme_l0_search.comp` + `vk_hybrid_me.c` matching `svt_sad_loop_16xh_sea_avx512()` tie-break order verbatim: `(min(sad, 65535) << 16) | (y << x_bits) | x` (`x_bits = (sa_w == 16) ? 4 : 9`).
+   - Added once-per-frame `svt_vk_hme_l0_prepare_frame()` in `motion_estimation.{h,c}` (called from `me_process.c` under double-checked locking on `pcs->vk_hme_l0_attempted`), using Preset 5's `reduce_hme_l0_sr_th_min/max == 0` independence to batch all full `64×64` SBs × `(list, ref, sr_w, sr_h)` in 1 zero-copy BDA dispatch. Bottom-row partial SBs (`bh != 64`) and `prehme` worst-quadrant replacement remain exact.
+
+### Preset 5 @ 1080p Benchmark Matrix vs True LTO=OFF Baseline (`ref_1080p_60.y4m`, 120f, CRF 32, `keyint=30`, `RUNS=3`, `WARMUP=1`, `SVT_AV1_STAGE_PROF=OFF`)
+
+| Config | `OriginalBin` (LTO=OFF) | `HybridBin` (LTO=OFF) | Wall Delta | Enc FPS (`Base → Hyb`) | Bit-Exact |
+|---|---:|---:|---:|---:|---|
+| `h_v0.6_off` (`--enable-vk-hybrid 0`) | `4.0168s` | `3.9804s` | `+0.91%` | `30.635 → 30.939` | YES |
+| `h_v0.6_cdef` | `4.0000s` | `4.0309s` | `-0.77%` | `30.841 → 30.666` | YES |
+| `h_v0.6_mctf_async` | `4.0736s` | `4.1368s` | `-1.53%` | `30.161 → 29.793` | YES |
+| `h_v0.6_pa_fused` | `4.0211s` | `4.2241s` | `-4.81%` | `30.583 → 29.292` | YES |
+| `h_v0.6_me` | `4.0507s` | `4.1979s` | `-3.51%` | `30.584 → 29.541` | YES |
+| **`h_v0.6_cm_async` (`CDEF+MCTF`)** | **`4.0482s`** | **`4.0141s`** | **`+0.85%`** | **`30.347 → 31.007` (`+2.17%`)** | YES |
+| `h_v0.6_pame` (`PA+ME`) | `4.0279s` | `4.3632s` | `-7.68%` | `30.503 → 28.309` | YES |
+| `h_v0.6_cm_pa` | `4.2208s`* | `4.1464s` | `+1.79%`* | `29.189 → 29.999`* | YES |
+| `h_v0.6_cm_me` | `4.0621s` | `4.1433s` | `-1.96%` | `30.511 → 29.762` | YES |
+| `h_v0.6_all5` (`CDEF+MCTF+PA+ME+TPL`) | `4.0898s` | `4.3842s` | `-6.72%` | `30.030 → 28.350` | YES |
+
+*\*`h_v0.6_cm_pa` baseline run 2 spiked to `4.7199s`; vs steady `~4.05s` baseline it is roughly `-2.3%`.*
+
+### Solo & Combined GPU Stats (`120f`, CRF 32, `--vk-hybrid-stats 1`)
+- **`CM_ASYNC` (`3,674 ms / 32.660 fps`):**
+  - `CDEF`: 101f | `upload=0.557 ms/f`, `dir=0.075 ms/f`, `mse=4.770 ms/f`, `gpu=4.844 ms/f`, `wait=7.077 ms/f`, `readback=0.035 ms/f`
+  - `MCTF`: 28f (`334 hits / 215 misses`) | `upload=0.122 ms/f`, `subpel=10.136 ms/f`, `filt=6.484 ms/f`, `gpu=16.620 ms/f`, `wait=18.858 ms/f`, `readback=0.438 ms/f`
+- **`PA_FUSED` (`4,021 ms / 29.841 fps`):** 148f | `upload=0.020 ms/f`, **`gpu=1.963 ms/f`**, `wait=3.130 ms/f`, **`readback=0.505 ms/f`** (vs `0.129 ms/f` GPU for SEA-only in `h_v0.5`).
+- **`ME_HME_L0` (`4,067 ms / 29.504 fps`):** 116f (avg `4,104.8` tasks/f) | `upload=0.073 ms/f`, **`gpu=4.401 ms/f`**, `wait=5.030 ms/f`, `readback=0.024 ms/f`.
+- **Bit-exactness verified across CRF 24 / 32 / 36 (60f)** for `PA`, `ME`, `PA+ME`, `CDEF+MCTF` async, and `ALL-5` (`120f` CRF 32 SHA-256: `9bba8ffc867e1689d1e2cadb13e356304186cb518a90e712491936d58e4b0b10`).
+
+### Key Takeaways & Recommended Next Moves (`h_v0.7`, Preset `>= 5`)
+1. **`CDEF + Async MCTF` (`h_v0.6_cm_async`) is the fastest Preset 5 configuration** (`+0.85%` wall / `+2.17%` enc fps median, `32.660 fps` in stats burst).
+2. **`PA_FUSED` regressed vs SEA-only `PA`:** adding `1/4 + 1/16` downsample in `pa_downsample.comp` inflated GPU time `15×` (`0.129 → 1.963 ms/f`) due to 64 scalar BDA loads per `uint32` output plus `~2 MiB/f` host readback (`0.505 ms/f`). Revert default `PA` to SEA-only (or optimize `pa_downsample.comp` to coalesced `uint32` row loads + zero-copy BDA writes).
+3. **`ME_HME_L0` is compute/memory-bound and serializes ME workers:** `hme_l0_search.comp` runs brute-force scalar `sad4()` with 64+ unaligned BDA loads/point (`4.401 ms/f` GPU) while blocking all ME threads on `pcs->me_processed_b64_mutex`. Next step: **SLM-tile the ref search strip + packed `dot4`/SEA pruning** or **submit HME L0 asynchronously from `pd_process`/PA** to overlap with CPU work.
+4. **Target `CDEF` (`4.84 ms/f`) & `MCTF` (`16.62 ms/f`) GPU kernel time directly:** both dominate Preset 5 GPU budget (~955 ms across 120f); cutting `mctf_subpel.comp` (`10.14 ms/f`) and `cdef_mse.comp` (`4.77 ms/f`) lowers contention and maximizes async overlap gains.
