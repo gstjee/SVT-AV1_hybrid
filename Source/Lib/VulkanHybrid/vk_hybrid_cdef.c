@@ -359,11 +359,11 @@ bool vk_hybrid_cdef_search_frame(VkHybridContext* ctx, const VkHybridCdefParams*
     memset(c->buf_mse_y.mapped,  0, (size_t)num_active * 64u * sizeof(uint32_t));
     memset(c->buf_mse_uv.mapped, 0, (size_t)num_active * 64u * sizeof(uint32_t));
 
-    // Pass 2: 1-row/thread dispatch (num_active_fbs * 8 x total_fs) — 8x fewer threads, packed uint loads!
+    // Pass 2: SLM-tiled 1-row/thread dispatch, GI_BATCH=8 strengths per WG
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c->pipe_mse);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c->pl_mse, 0, 1, &c->ds_mse, 0, NULL);
     vkCmdPushConstants(cmd, c->pl_mse, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc_mse), &pc_mse);
-    vkCmdDispatch(cmd, (uint32_t)num_active * 8u, (uint32_t)total_fs, 1);
+    vkCmdDispatch(cmd, (uint32_t)num_active * 8u, (uint32_t)((total_fs + 7) / 8), 1);
 
     if (qp != VK_NULL_HANDLE) {
         vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qp, 2);

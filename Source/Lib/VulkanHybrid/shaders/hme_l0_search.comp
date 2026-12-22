@@ -4,12 +4,13 @@
 #extension GL_EXT_buffer_reference : require
 
 /*
- * HME Level 0 (1/16 resolution) — Bit-Exact 16x8 Sub-SAD Search
+ * HME Level 0 (1/16 resolution) — Lean High-Occupancy + Exact Early-Exit (h_v0.7b)
  * Matches svt_sad_loop_16xh_sea_avx512() tie-break order verbatim:
- *   key = (sad << 16) | (y << x_bits) | x,  x_bits = (sa_width == 16) ? 4 : 9
+ *   key = (min(sad, 65535) << 16) | (y << x_bits) | x,  x_bits = (sa_width == 16) ? 4 : 9
  *
- * 1 workgroup (64 threads) per task (sb_idx, list, ref, sr_w, sr_h).
- * Evaluates all (y, x) candidates in parallel from zero-copy BDA 1/16 planes.
+ * Key lesson from h_v0.7a: 16 KiB SLM killed Iris Xe EU occupancy (4.40 -> 12.82 ms/f).
+ * Keeping only 256 B SLM (s_src) restores full occupancy while L3 caches the ref window,
+ * AND division-free (y, x) + exact monotonic row early-exit cuts ALU work dramatically.
  */
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
@@ -27,8 +28,8 @@ struct HmeTask {
     int  org_y;     // 1/16-res block origin y
     int  sa_org_x;  // clamped search area origin x relative to org_x
     int  sa_org_y;  // clamped search area origin y relative to org_y
-    int  sa_w;      // clamped search area width (>= 1)
-    int  sa_h;      // clamped search area height (>= 1)
+    int  sa_w;      // clamped search area width (>= 1, <= 496)
+    int  sa_h;      // clamped search area height (>= 1, <= 128)
     uint ref_slot;  // index into ref_y_bda[]
     uint full_sad;  // 0 = SUB_SAD (8 even rows, sad*2), 1 = FULL_SAD (16 rows)
 };
@@ -44,24 +45,22 @@ layout(std430, binding = 0) readonly  buffer RefAddrs { uint64_t ref_y_bda[]; };
 layout(std430, binding = 1) readonly  buffer Tasks    { HmeTask tasks[]; };
 layout(std430, binding = 2) writeonly buffer Results  { HmeResult results[]; };
 
-shared uint s_src[16 * 4]; // 16 rows x 4 uints (16 bytes) = 256 bytes
+shared uint s_src[16 * 4]; // 256 B ONLY -> max Iris Xe EU occupancy
 shared uint s_min[8];
 
 uint load_u32_unaligned(U32Buf b, uint byte_off) {
     uint wi = byte_off >> 2u;
     uint sh = (byte_off & 3u) * 8u;
     uint w0 = b.d[wi];
-    if (sh == 0u) return w0;
-    return (w0 >> sh) | (b.d[wi + 1u] << (32u - sh));
+    return (sh == 0u) ? w0 : ((w0 >> sh) | (b.d[wi + 1u] << (32u - sh)));
 }
 
 uint sad4(uint a, uint b) {
-    uint a0 = a & 0xFFu, b0 = b & 0xFFu;
-    uint a1 = (a >> 8u) & 0xFFu, b1 = (b >> 8u) & 0xFFu;
-    uint a2 = (a >> 16u) & 0xFFu, b2 = (b >> 16u) & 0xFFu;
-    uint a3 = (a >> 24u) & 0xFFu, b3 = (b >> 24u) & 0xFFu;
-    return uint(abs(int(a0) - int(b0)) + abs(int(a1) - int(b1)) +
-                abs(int(a2) - int(b2)) + abs(int(a3) - int(b3)));
+    int d0 = abs(int(a & 0xFFu) - int(b & 0xFFu));
+    int d1 = abs(int((a >> 8u) & 0xFFu) - int((b >> 8u) & 0xFFu));
+    int d2 = abs(int((a >> 16u) & 0xFFu) - int((b >> 16u) & 0xFFu));
+    int d3 = abs(int(a >> 24u) - int(b >> 24u));
+    return uint(d0 + d1 + d2 + d3);
 }
 
 void main() {
@@ -71,40 +70,47 @@ void main() {
     uint tid = gl_LocalInvocationID.x;
     HmeTask t = tasks[task_id];
 
-    // Load 16x16 src block into SLM (64 threads x 1 uint = 256 bytes)
+    // Load 16x16 src block into 256 B SLM
     U32Buf src_buf = U32Buf(ref_y_bda[pc.src_slot]);
-    uint sy = tid >> 2u;   // 0..15
-    uint sx = tid & 3u;    // 0..3
+    uint sy = tid >> 2u;
+    uint sx = tid & 3u;
     uint src_off = uint(pc.pad + t.org_y + int(sy)) * uint(pc.stride) + uint(pc.pad + t.org_x + int(sx * 4u));
     s_src[tid] = load_u32_unaligned(src_buf, src_off);
     barrier();
 
     U32Buf ref_buf = U32Buf(ref_y_bda[t.ref_slot]);
     uint st = uint(pc.stride);
-    int  rx0 = pc.pad + t.org_x + t.sa_org_x;
-    int  ry0 = pc.pad + t.org_y + t.sa_org_y;
+    uint rx0 = uint(pc.pad + t.org_x + t.sa_org_x);
+    uint ry0 = uint(pc.pad + t.org_y + t.sa_org_y);
     uint x_bits = (t.sa_w == 16) ? 4u : 9u;
     uint row_step = (t.full_sad != 0u) ? 1u : 2u;
     uint num_rows = (t.full_sad != 0u) ? 16u : 8u;
-    uint total_pts = uint(t.sa_w) * uint(t.sa_h);
+    uint step_bytes = row_step * st;
+    uint sa_w = uint(t.sa_w);
+    uint sa_h = uint(t.sa_h);
 
     uint best_key = 0xFFFFFFFFu;
-    for (uint idx = tid; idx < total_pts; idx += 64u) {
-        uint y = idx / uint(t.sa_w);
-        uint x = idx - y * uint(t.sa_w);
-        uint sad = 0u;
-        uint r_row = uint(ry0 + int(y)) * st + uint(rx0 + int(x));
+    uint y = 0u;
+    uint x = tid;
+    while (x >= sa_w && y < sa_h) { x -= sa_w; y++; }
+
+    while (y < sa_h) {
+        uint sad  = 0u;
+        uint roff = (ry0 + y) * st + rx0 + x;
         for (uint r = 0u; r < num_rows; r++) {
             uint sbase = r * row_step * 4u;
-            uint roff  = r_row + r * row_step * st;
             sad += sad4(s_src[sbase + 0u], load_u32_unaligned(ref_buf, roff + 0u));
             sad += sad4(s_src[sbase + 1u], load_u32_unaligned(ref_buf, roff + 4u));
             sad += sad4(s_src[sbase + 2u], load_u32_unaligned(ref_buf, roff + 8u));
             sad += sad4(s_src[sbase + 3u], load_u32_unaligned(ref_buf, roff + 12u));
+            roff += step_bytes;
         }
-        uint sad_clamped = min(sad, 65535u);
-        uint key = (sad_clamped << 16u) | (y << x_bits) | x;
-        best_key = min(best_key, key);
+        uint sad_c = min(sad, 65535u);
+        uint key   = (sad_c << 16u) | (y << x_bits) | x;
+        best_key   = min(best_key, key);
+
+        x += 64u;
+        while (x >= sa_w && y < sa_h) { x -= sa_w; y++; }
     }
 
     uint sg_min = subgroupMin(best_key);

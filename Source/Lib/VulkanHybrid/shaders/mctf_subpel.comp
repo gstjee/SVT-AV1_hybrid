@@ -52,8 +52,9 @@ layout(std140, binding = 3) uniform Luts {
 shared uint s_src[64 * 16];       // 4.00 KiB: 64x64 packed source block
 shared uint s_ref[68 * 18];       // 4.78 KiB: aligned reference patch (reused by 64, 32, 16)
 shared int  s_im[23 * 16];        // 1.44 KiB: 16x16 horizontal 8-tap scratch
-shared int  s_red_sum[8];
-shared uint s_red_sse[8];
+shared int  s_red_sum[2][8];
+shared uint s_red_sse[2][8];
+uint g_red_par = 0u;
 
 ivec2 unpack_mv(int packed) {
     return ivec2(bitfieldExtract(packed, 0, 16), bitfieldExtract(packed, 16, 16));
@@ -95,37 +96,63 @@ void clamp_mv_luma(ivec2 mv8, int pu_x, int pu_y, int bsize, out ivec2 pos, out 
 
 uint reduce_var_bsize(int lsum, uint lsse, uint shift_log2_area) {
     uint sg_id = gl_SubgroupID;
+    uint par   = g_red_par;
+    g_red_par ^= 1u;
     int  ss = subgroupAdd(lsum);
     uint sq = subgroupAdd(lsse);
     if (subgroupElect()) {
-        s_red_sum[sg_id] = ss;
-        s_red_sse[sg_id] = sq;
+        s_red_sum[par][sg_id] = ss;
+        s_red_sse[par][sg_id] = sq;
     }
     barrier();
     int  tot_sum = 0;
     uint tot_sse = 0u;
     for (uint s = 0u; s < gl_NumSubgroups; s++) {
-        tot_sum += s_red_sum[s];
-        tot_sse += s_red_sse[s];
+        tot_sum += s_red_sum[par][s];
+        tot_sse += s_red_sse[par][s];
     }
-    barrier();
     uint asum = uint(abs(tot_sum));
     uint hi, lo;
     umulExtended(asum, asum, hi, lo);
     return tot_sse - ((hi << (32u - shift_log2_area)) | (lo >> shift_log2_area));
 }
 
-// Load aligned patch [ref_x0 .. ref_x0 + w_u32*4), [ref_y0 .. ref_y0 + h) into s_ref.
+// Load aligned patch [ref_x0 .. ref_x0 + w_u32*4), [ref_y0 .. ref_y0 + h) into s_ref (division-free).
 void load_ref_slm(uint64_t ref_bda, int ref_x0_aligned, int ref_y0, uint w_u32, uint h) {
     U32Buf ref_y = U32Buf(ref_bda);
     uint tid = gl_LocalInvocationID.x;
     uint stride_u32 = uint(pc.slot_y_stride) >> 2u;
-    uint x_base_u32 = uint(pc.pad_y + ref_x0_aligned) >> 2u;
-    uint total = h * w_u32;
-    for (uint idx = tid; idx < total; idx += 64u) {
-        uint ry = idx / w_u32;
-        uint rx = idx - ry * w_u32;
-        s_ref[ry * w_u32 + rx] = ref_y.d[uint(pc.pad_y + ref_y0 + int(ry)) * stride_u32 + x_base_u32 + rx];
+    uint base_u32 = uint(pc.pad_y + ref_y0) * stride_u32 + (uint(pc.pad_y + ref_x0_aligned) >> 2u);
+    if (w_u32 == 8u) {
+        // 16x16 fast path: 8 uints/row = 8 rows per step (zero division!)
+        uint rx = tid & 7u;
+        uint y0 = tid >> 3u;
+        for (uint ry = y0; ry < h; ry += 8u) {
+            s_ref[ry * 8u + rx] = ref_y.d[base_u32 + ry * stride_u32 + rx];
+        }
+    } else if (w_u32 == 10u) {
+        // 32x32 fast path: 10 uints/row, loop ry/rx directly
+        for (uint ry = tid >> 3u; ry < h; ry += 8u) {
+            uint row_s = ry * 10u;
+            uint row_g = base_u32 + ry * stride_u32;
+            uint rx = tid & 7u;
+            s_ref[row_s + rx] = ref_y.d[row_g + rx];
+            if (rx < 2u) {
+                s_ref[row_s + 8u + rx] = ref_y.d[row_g + 8u + rx];
+            }
+        }
+    } else {
+        // 64x64 fast path: 18 uints/row, 4 rows per step
+        uint rx = tid & 15u;
+        uint y0 = tid >> 4u;
+        for (uint ry = y0; ry < h; ry += 4u) {
+            uint row_s = ry * 18u;
+            uint row_g = base_u32 + ry * stride_u32;
+            s_ref[row_s + rx] = ref_y.d[row_g + rx];
+            if (rx < 2u) {
+                s_ref[row_s + 16u + rx] = ref_y.d[row_g + 16u + rx];
+            }
+        }
     }
     barrier();
 }
@@ -162,19 +189,21 @@ uint eval_bilinear_slm(int pu_x, int pu_y, int lx_off, int ly_off, int bsize,
     int lsum = 0;
     uint lsse = 0u;
 
-    for (uint ry = y_base; ry < uint(bsize); ry += row_step) {
-        uint spk = s_src[(uint(ly_off) + ry) * 16u + src_col];
-        uint r0 = uint(pos.y - ref_y0) + ry;
-        uint ro0 = r0 * w_u32 + col_wi;
-
-        if (sp.x == 0 && sp.y == 0) {
-            uint rp = funnel(s_ref[ro0], (sh != 0u) ? s_ref[ro0 + 1u] : 0u, sh);
+    if (sp.x == 0 && sp.y == 0) {
+        for (uint ry = y_base; ry < uint(bsize); ry += row_step) {
+            uint spk = s_src[(uint(ly_off) + ry) * 16u + src_col];
+            uint ro0 = (uint(pos.y - ref_y0) + ry) * w_u32 + col_wi;
+            uint rp  = funnel(s_ref[ro0], (sh != 0u) ? s_ref[ro0 + 1u] : 0u, sh);
             for (uint b = 0u; b < 4u; b++) {
                 int d = int((rp >> (b * 8u)) & 0xFFu) - int((spk >> (b * 8u)) & 0xFFu);
                 lsum += d;
                 lsse += uint(d * d);
             }
-        } else if (sp.x != 0 && sp.y == 0) {
+        }
+    } else if (sp.x != 0 && sp.y == 0) {
+        for (uint ry = y_base; ry < uint(bsize); ry += row_step) {
+            uint spk = s_src[(uint(ly_off) + ry) * 16u + src_col];
+            uint ro0 = (uint(pos.y - ref_y0) + ry) * w_u32 + col_wi;
             uint w0 = s_ref[ro0]; uint w1 = s_ref[ro0 + 1u];
             uint p0 = funnel(w0, w1, sh);
             uint b4 = (sh == 0u) ? (w1 & 0xFFu) : (funnel(w1, s_ref[ro0 + 2u], sh) & 0xFFu);
@@ -187,7 +216,11 @@ uint eval_bilinear_slm(int pu_x, int pu_y, int lx_off, int ly_off, int bsize,
                 lsse += uint(d * d);
                 a_prev = a_cur;
             }
-        } else if (sp.x == 0 && sp.y != 0) {
+        }
+    } else if (sp.x == 0 && sp.y != 0) {
+        for (uint ry = y_base; ry < uint(bsize); ry += row_step) {
+            uint spk = s_src[(uint(ly_off) + ry) * 16u + src_col];
+            uint ro0 = (uint(pos.y - ref_y0) + ry) * w_u32 + col_wi;
             uint ro1 = ro0 + w_u32;
             uint r0w = funnel(s_ref[ro0], (sh != 0u) ? s_ref[ro0 + 1u] : 0u, sh);
             uint r1w = funnel(s_ref[ro1], (sh != 0u) ? s_ref[ro1 + 1u] : 0u, sh);
@@ -199,7 +232,11 @@ uint eval_bilinear_slm(int pu_x, int pu_y, int lx_off, int ly_off, int bsize,
                 lsum += d;
                 lsse += uint(d * d);
             }
-        } else {
+        }
+    } else {
+        for (uint ry = y_base; ry < uint(bsize); ry += row_step) {
+            uint spk = s_src[(uint(ly_off) + ry) * 16u + src_col];
+            uint ro0 = (uint(pos.y - ref_y0) + ry) * w_u32 + col_wi;
             uint ro1 = ro0 + w_u32;
             uint w00 = s_ref[ro0]; uint w01 = s_ref[ro0 + 1u];
             uint p0 = funnel(w00, w01, sh);
@@ -343,25 +380,27 @@ void search_bilinear(uint64_t ref_bda, int pu_x, int pu_y, int lx, int ly, int b
     best_dist = eval_bilinear_slm(pu_x, pu_y, lx, ly, bsize, ref_x0_aligned, ref_y0, w_u32, mv);
     if (pc.half_pel_mode != 0u && !should_early_exit(best_dist, uint(bsize))) {
         ivec2 base = mv;
-        for (int dx = -4; dx <= 4; dx += 4) {
+        bool stop = false;
+        for (int dx = -4; dx <= 4 && !stop; dx += 4) {
             for (int dy = -4; dy <= 4; dy += 4) {
                 if ((dx == 0 && dy == 0) || (pc.half_pel_mode >= 2u && dx != 0 && dy != 0)) continue;
-                if (should_early_exit(best_dist, uint(bsize))) continue;
                 ivec2 cand = base + ivec2(dx, dy);
                 uint d = eval_bilinear_slm(pu_x, pu_y, lx, ly, bsize, ref_x0_aligned, ref_y0, w_u32, cand);
                 if (d < best_dist) { best_dist = d; mv = cand; }
+                if (should_early_exit(best_dist, uint(bsize))) { stop = true; break; }
             }
         }
     }
     if (pc.quarter_pel_mode != 0u && !should_early_exit(best_dist, uint(bsize))) {
         ivec2 base = mv;
-        for (int dx = -2; dx <= 2; dx += 2) {
+        bool stop = false;
+        for (int dx = -2; dx <= 2 && !stop; dx += 2) {
             for (int dy = -2; dy <= 2; dy += 2) {
                 if ((dx == 0 && dy == 0) || (pc.quarter_pel_mode >= 2u && dx != 0 && dy != 0)) continue;
-                if (should_early_exit(best_dist, uint(bsize))) continue;
                 ivec2 cand = base + ivec2(dx, dy);
                 uint d = eval_bilinear_slm(pu_x, pu_y, lx, ly, bsize, ref_x0_aligned, ref_y0, w_u32, cand);
                 if (d < best_dist) { best_dist = d; mv = cand; }
+                if (should_early_exit(best_dist, uint(bsize))) { stop = true; break; }
             }
         }
     }
@@ -380,25 +419,27 @@ void search_16(uint64_t ref_bda, int pu_x, int pu_y, int lx, int ly,
     best_dist = eval_8tap_16_slm(pu_x, pu_y, lx, ly, ref_x0_aligned, ref_y0, w_u32, mv);
     if (pc.half_pel_mode != 0u && !should_early_exit(best_dist, 16u)) {
         ivec2 base = mv;
-        for (int dx = -4; dx <= 4; dx += 4) {
+        bool stop = false;
+        for (int dx = -4; dx <= 4 && !stop; dx += 4) {
             for (int dy = -4; dy <= 4; dy += 4) {
                 if ((dx == 0 && dy == 0) || (pc.half_pel_mode >= 2u && dx != 0 && dy != 0)) continue;
-                if (should_early_exit(best_dist, 16u)) continue;
                 ivec2 cand = base + ivec2(dx, dy);
                 uint d = eval_8tap_16_slm(pu_x, pu_y, lx, ly, ref_x0_aligned, ref_y0, w_u32, cand);
                 if (d < best_dist) { best_dist = d; mv = cand; }
+                if (should_early_exit(best_dist, 16u)) { stop = true; break; }
             }
         }
     }
     if (pc.quarter_pel_mode != 0u && !should_early_exit(best_dist, 16u)) {
         ivec2 base = mv;
-        for (int dx = -2; dx <= 2; dx += 2) {
+        bool stop = false;
+        for (int dx = -2; dx <= 2 && !stop; dx += 2) {
             for (int dy = -2; dy <= 2; dy += 2) {
                 if ((dx == 0 && dy == 0) || (pc.quarter_pel_mode >= 2u && dx != 0 && dy != 0)) continue;
-                if (should_early_exit(best_dist, 16u)) continue;
                 ivec2 cand = base + ivec2(dx, dy);
                 uint d = eval_8tap_16_slm(pu_x, pu_y, lx, ly, ref_x0_aligned, ref_y0, w_u32, cand);
                 if (d < best_dist) { best_dist = d; mv = cand; }
+                if (should_early_exit(best_dist, 16u)) { stop = true; break; }
             }
         }
     }

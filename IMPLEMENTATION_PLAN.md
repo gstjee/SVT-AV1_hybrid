@@ -400,3 +400,55 @@ Inspection of `OriginalBin_LTO_PGO_off/libSvtAv1Enc.so.4.3.1` revealed **`585` `
 2. **`PA_FUSED` regressed vs SEA-only `PA`:** adding `1/4 + 1/16` downsample in `pa_downsample.comp` inflated GPU time `15×` (`0.129 → 1.963 ms/f`) due to 64 scalar BDA loads per `uint32` output plus `~2 MiB/f` host readback (`0.505 ms/f`). Revert default `PA` to SEA-only (or optimize `pa_downsample.comp` to coalesced `uint32` row loads + zero-copy BDA writes).
 3. **`ME_HME_L0` is compute/memory-bound and serializes ME workers:** `hme_l0_search.comp` runs brute-force scalar `sad4()` with 64+ unaligned BDA loads/point (`4.401 ms/f` GPU) while blocking all ME threads on `pcs->me_processed_b64_mutex`. Next step: **SLM-tile the ref search strip + packed `dot4`/SEA pruning** or **submit HME L0 asynchronously from `pd_process`/PA** to overlap with CPU work.
 4. **Target `CDEF` (`4.84 ms/f`) & `MCTF` (`16.62 ms/f`) GPU kernel time directly:** both dominate Preset 5 GPU budget (~955 ms across 120f); cutting `mctf_subpel.comp` (`10.14 ms/f`) and `cdef_mse.comp` (`4.77 ms/f`) lowers contention and maximizes async overlap gains.
+
+---
+
+## 10. `h_v0.7` Implementation Status & Verified Benchmarks
+
+*(Scope: Presets `>= 5` only; explicit Preset `< 5` support remains excluded.)*
+
+### Changes Completed in `h_v0.7`
+1. **`cdef_mse.comp` + `vk_hybrid_cdef.c` (SLM-tiled + `GI_BATCH=8`):**
+   - Cached the `68×12` luma (`816 B`) + `36×8×2` chroma (`576 B`) source strips in SLM once per workgroup with coalesced `uint` loads.
+   - Looped `GI_BATCH=8` strength indices per workgroup (8× fewer global reads, metadata lookups, and direction fetches), precomputed identity MSE for strength `0`, ping-ponged reduction SLM `[2][8]`, and preserved SVT-AV1's `pri_base == 0 → dir = 0` rule for secondary taps.
+   - **`CDEF` GPU time dropped `-38.0%`** (`4.844 → 3.004 ms/f`; `mse_gpu` `4.770 → 2.920 ms/f`; `wait` `7.077 → 4.631 ms/f`).
+2. **`mctf_subpel.comp` (barrier & branch optimizations):**
+   - Ping-ponged `s_red_sum/sse[2][8]` to halve workgroup barriers (`546 → 273` barriers/task).
+   - Eliminated integer division (`idx / w_u32`) in `load_ref_slm()` with specialized `w_u32=8/10/18` paths.
+   - Hoisted the 4-way subpel branch outside the row loop in `eval_bilinear_slm()` and changed early-exit to `break`.
+   - **`MCTF` GPU time in `CM_ASYNC` dropped `-8.0%`** (`16.620 → 15.283 ms/f`; `subpel_gpu` `10.136 → 9.143 ms/f`; `wait` `18.858 → 17.014 ms/f`).
+3. **`PA` reverted to SEA-only (`pic_analysis_process.c`):**
+   - Removed the fused `1/4 + 1/16` downsample dispatch from `svt_aom_downsample_filtering_input_picture`, keeping fast SEA-only `vk_hybrid_pa_compute_sea`.
+   - **`PA` readback dropped `-64.4%`** (`0.505 → 0.180 ms/f`) and **`PA` GPU dropped `1.963 → 0.567 ms/f` solo (`0.253 ms/f` in `ALL5`)**.
+4. **`hme_l0_search.comp` occupancy & divergence experiments:**
+   - Verified 16 KiB SLM tiling (`s_ref[4096]`) crushed Iris Xe EU occupancy (`4.40 → 12.82 ms/f` GPU), and divergent row `break` inside `for (y) for (x)` stalled SIMD lanes (`6.59 ms/f` GPU).
+   - Kept the lean 256 B SLM (`s_src` only) 100%-lane-active flat loop with division-free `while` carry (`4.69 ms/f` GPU, `upload` `0.047 ms/f`).
+
+### Preset 5 @ 1080p Benchmark Matrix vs True LTO=OFF Baseline (`ref_1080p_60.y4m`, 120f, CRF 32, `keyint=30`, `RUNS=3`, `WARMUP=1`, `SVT_AV1_STAGE_PROF=OFF`)
+
+| Config | `OriginalBin` (LTO=OFF) | `HybridBin` (LTO=OFF) | Wall Delta | Enc FPS (`Base → Hyb`) | Bit-Exact |
+|---|---:|---:|---:|---:|---|
+| `h_v0.7_off` (`--enable-vk-hybrid 0`) | `3.9586s` | `4.0557s` | `-2.39%` | `31.024 → 30.270` | YES |
+| `h_v0.7_cdef` | `3.9759s` | `3.9988s` | `-0.57%` | `30.935 → 30.998` | YES |
+| **`h_v0.7_mctf` (async)** | `4.0129s` | **`3.9884s`** | **`+0.61%`** | **`30.832 → 31.186`** | YES |
+| `h_v0.7_pa_sea` | `3.9937s` | `4.0502s` | `-1.39%` | `30.772 → 30.607` | YES |
+| `h_v0.7_me` | `4.0165s` | `4.1806s` | `-3.93%` | `30.568 → 29.642` | YES |
+| **`h_v0.7_cm` (`CDEF+MCTF`)** | `4.1835s`* | **`3.9931s`** | **`+4.77%`*** | **`29.350 → 31.163`*** | YES |
+| `h_v0.7_cm_pa` | `4.0126s` | `4.0264s` | `-0.34%` | `30.615 → 30.891` | YES |
+| `h_v0.7_all5` | `4.0831s` | `4.3175s` | `-5.43%` | `30.175 → 28.657` | YES |
+
+*\*`h_v0.7_cm` baseline run 2 spiked to `4.4833s`; note `h_v0.7_cm` run 1 hit **`3.9184s (31.576 fps)`** — faster than every baseline run across the suite (`3.9586–4.4833s`). vs steady `~4.01s` baseline: `~+0.4%` wall / `+1.8%` enc fps.*
+
+### GPU Stats Comparison (`h_v0.6 → h_v0.7`, `120f` CRF 32, `--vk-hybrid-stats 1`)
+- **`CM_ASYNC` total GPU:** `954.66 ms → 731.32 ms` (**`-23.4%`**)
+  - `CDEF`: `489.29 ms (4.844 ms/f) → 303.41 ms (3.004 ms/f)` (**`-38.0%`**)
+  - `MCTF`: `465.37 ms (16.620 ms/f) → 427.91 ms (15.283 ms/f)` (**`-8.0%`**)
+- **`PA`:** `290.55 ms (1.963 ms/f) → 83.94 ms (0.567 ms/f)` solo (`37.42 ms / 0.253 ms/f` in `ALL5`); `readback 0.505 → 0.180 ms/f` (**`-64.4%`**)
+- **`ME_HME_L0`:** `544.48 ms (4.694 ms/f)`, `upload 0.047 ms/f`
+- **Bit-exactness verified across CRF 24 / 32 / 36 (60f)** for `CDEF`, `MCTF`, `PA`, `ME`, `CM`, and `ALL-5` (`120f` CRF 32 SHA-256: `9bba8ffc867e1689d1e2cadb13e356304186cb518a90e712491936d58e4b0b10`).
+
+### Recommended Next Moves (`h_v0.8`, Preset `>= 5`)
+1. **Optimize `mctf_mc_filt.comp` (`6.14 ms/f`) & `mctf_subpel.comp` (`9.14 ms/f`) further:** `MCTF` is now `58.5%` of `CM_ASYNC` GPU time (`427.9 / 731.3 ms`). Next big wins: packed 4-byte `dp4a` / SLM-reuse across `64→32` in `mctf_subpel.comp` and double-buffered `s_sse_red[2][8]` + coalesced loads in `mctf_mc_filt.comp`.
+2. **Async `CDEF` / overlap `CDEF` with CPU loop-restoration:** `CDEF` is now only `3.00 ms/f` GPU (`303 ms` total), so hiding even half of its `4.63 ms/f` wait time gives another clean wall-time bump.
+3. **Evaluate dropping `--enable-me-hybrid` and `--enable-tpl-hybrid` from Preset 5 recommendations** (AVX-512 CPU SEA & TPL dominate at Preset 5 on Tiger Lake-LP; keep flags for experiments/future discrete GPUs).
+4. **Profile Preset 5 `Wiener` stats (`#5`)** to check whether the remaining CPU share is large enough to beat `CDEF+MCTF` async headroom.
