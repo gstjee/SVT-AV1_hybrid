@@ -276,6 +276,15 @@ void svt_aom_enable_avx512_tx_opt(EbCpuFlags flags) {
         svt_av1_get_nz_map_contexts_2d_rows = svt_av1_get_nz_map_contexts_2d_rows_avx512;
         svt_av1_get_nz_map_contexts         = svt_av1_get_nz_map_contexts_avx512;
         svt_av1_apply_temporal_filter_planewise_medium = svt_av1_apply_temporal_filter_planewise_medium_avx512;
+        svt_compute_cdef_dist_8bit                     = svt_aom_compute_cdef_dist_8bit_avx512;
+        svt_aom_sad64x128x4d                           = svt_aom_sad64x128x4d_avx512;
+        svt_aom_sad64x64x4d                            = svt_aom_sad64x64x4d_avx512;
+        svt_aom_sad64x32x4d                            = svt_aom_sad64x32x4d_avx512;
+        svt_aom_sad64x16x4d                            = svt_aom_sad64x16x4d_avx512;
+        svt_aom_sad32x64x4d                            = svt_aom_sad32x64x4d_avx512;
+        svt_aom_sad32x32x4d                            = svt_aom_sad32x32x4d_avx512;
+        svt_aom_sad32x16x4d                            = svt_aom_sad32x16x4d_avx512;
+        svt_aom_sad32x8x4d                             = svt_aom_sad32x8x4d_avx512;
     }
     svt_release_mutex(rtcd_init_mutex);
 #else

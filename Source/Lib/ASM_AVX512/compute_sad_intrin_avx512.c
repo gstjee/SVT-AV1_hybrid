@@ -5188,4 +5188,84 @@ void svt_ext_all_sad_pre_8x8_16x16_avx512(const uint8_t* prep, uint8_t* ref, uin
     }
 }
 
+// ---------- h_v1.7: AVX-512 4-way ME SADs (64x*x4d, 32x*x4d) ----------
+
+static INLINE void sad64xh_x4d_avx512(const uint8_t* src, int src_stride, const uint8_t* const ref[4], int ref_stride,
+                                      int h, uint32_t res[4]) {
+    const uint8_t* r0   = ref[0];
+    const uint8_t* r1   = ref[1];
+    const uint8_t* r2   = ref[2];
+    const uint8_t* r3   = ref[3];
+    __m512i        sum0 = _mm512_setzero_si512();
+    __m512i        sum1 = _mm512_setzero_si512();
+    __m512i        sum2 = _mm512_setzero_si512();
+    __m512i        sum3 = _mm512_setzero_si512();
+    for (int i = 0; i < h; i++) {
+        const __m512i s = _mm512_loadu_si512((const __m512i*)src);
+        sum0            = _mm512_add_epi64(sum0, _mm512_sad_epu8(s, _mm512_loadu_si512((const __m512i*)r0)));
+        sum1            = _mm512_add_epi64(sum1, _mm512_sad_epu8(s, _mm512_loadu_si512((const __m512i*)r1)));
+        sum2            = _mm512_add_epi64(sum2, _mm512_sad_epu8(s, _mm512_loadu_si512((const __m512i*)r2)));
+        sum3            = _mm512_add_epi64(sum3, _mm512_sad_epu8(s, _mm512_loadu_si512((const __m512i*)r3)));
+        src += src_stride;
+        r0 += ref_stride;
+        r1 += ref_stride;
+        r2 += ref_stride;
+        r3 += ref_stride;
+    }
+    res[0] = (uint32_t)_mm512_reduce_add_epi64(sum0);
+    res[1] = (uint32_t)_mm512_reduce_add_epi64(sum1);
+    res[2] = (uint32_t)_mm512_reduce_add_epi64(sum2);
+    res[3] = (uint32_t)_mm512_reduce_add_epi64(sum3);
+}
+
+static INLINE __m512i sad_load_2x32_avx512(const uint8_t* p, int stride) {
+    return _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_loadu_si256((const __m256i*)p)),
+                              _mm256_loadu_si256((const __m256i*)(p + stride)),
+                              1);
+}
+
+static INLINE void sad32xh_x4d_avx512(const uint8_t* src, int src_stride, const uint8_t* const ref[4], int ref_stride,
+                                      int h, uint32_t res[4]) {
+    const uint8_t* r0   = ref[0];
+    const uint8_t* r1   = ref[1];
+    const uint8_t* r2   = ref[2];
+    const uint8_t* r3   = ref[3];
+    __m512i        sum0 = _mm512_setzero_si512();
+    __m512i        sum1 = _mm512_setzero_si512();
+    __m512i        sum2 = _mm512_setzero_si512();
+    __m512i        sum3 = _mm512_setzero_si512();
+    for (int i = 0; i < h; i += 2) {
+        const __m512i s = sad_load_2x32_avx512(src, src_stride);
+        sum0            = _mm512_add_epi64(sum0, _mm512_sad_epu8(s, sad_load_2x32_avx512(r0, ref_stride)));
+        sum1            = _mm512_add_epi64(sum1, _mm512_sad_epu8(s, sad_load_2x32_avx512(r1, ref_stride)));
+        sum2            = _mm512_add_epi64(sum2, _mm512_sad_epu8(s, sad_load_2x32_avx512(r2, ref_stride)));
+        sum3            = _mm512_add_epi64(sum3, _mm512_sad_epu8(s, sad_load_2x32_avx512(r3, ref_stride)));
+        src += src_stride * 2;
+        r0 += ref_stride * 2;
+        r1 += ref_stride * 2;
+        r2 += ref_stride * 2;
+        r3 += ref_stride * 2;
+    }
+    res[0] = (uint32_t)_mm512_reduce_add_epi64(sum0);
+    res[1] = (uint32_t)_mm512_reduce_add_epi64(sum1);
+    res[2] = (uint32_t)_mm512_reduce_add_epi64(sum2);
+    res[3] = (uint32_t)_mm512_reduce_add_epi64(sum3);
+}
+
+#define SAD_X4D_AVX512(w, h)                                                                            \
+    void svt_aom_sad##w##x##h##x4d_avx512(const uint8_t* src, int src_stride,                           \
+                                          const uint8_t* const ref[4], int ref_stride, uint32_t res[4]) \
+    {                                                                                                   \
+        sad##w##xh_x4d_avx512(src, src_stride, ref, ref_stride, h, res);                                \
+    }
+
+SAD_X4D_AVX512(64, 128);
+SAD_X4D_AVX512(64, 64);
+SAD_X4D_AVX512(64, 32);
+SAD_X4D_AVX512(64, 16);
+SAD_X4D_AVX512(32, 64);
+SAD_X4D_AVX512(32, 32);
+SAD_X4D_AVX512(32, 16);
+SAD_X4D_AVX512(32, 8);
+
 #endif // EN_AVX512_SUPPORT

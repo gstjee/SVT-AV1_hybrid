@@ -856,3 +856,32 @@ All 6/6 SHA-256 matched on the first compile:
 | **`testsrc2_1080p_60.y4m`** | **`2.245->2.205s`** | **`+1.81%`** | **`+2.27%`** | **`11.13->10.84s`** | **`-2.65%` (`-0.29s`)** | `510->506%` | `2916->2906` |
 
 - **Takeaway (best overall result so far):** Zero outliers across all 16 rounds; **4/4 rounds faster on both clips** in user CPU (`H_10s` `-2.54%`, `testsrc2` `-2.65%`) AND **4/4 rounds faster on `H_10s` in wall/FPS** (`+2.58%` wall, `+2.79%` FPS). Pure-CPU contiguous AVX-512 beats both Vulkan GPU offload and gather-based RDOQ on Tiger Lake-LP.
+
+---
+
+## 21. `h_v1.7` Pure-CPU AVX-512 `compute_cdef_dist_8bit` + `sad{64x*,32x*}x4d`
+
+*(Scope: Preset 5 @ 1080p, LTO=OFF, PGO=OFF, `SVT_AV1_STAGE_PROF=OFF`, `-mno-avx` untouched on `CODEC`, 100% bit-exact.)*
+
+### Changes Completed in `h_v1.7` (52 total AVX-512/`int16` RTCD bindings under `--enable-avx512-tx-opt`)
+1. **Added `svt_aom_compute_cdef_dist_8bit_avx512`** (`Source/Lib/ASM_AVX512/cdef_avx512.c`):
+   - Single-ZMM 8×8 load & squared-error accumulation for `BLOCK_8X8` (`subsampling_factor == 1` and `2`), clean fallback to AVX2 for other block sizes.
+2. **Added 8 AVX-512 4-way ME SADs** (`Source/Lib/ASM_AVX512/compute_sad_intrin_avx512.c`):
+   - `svt_aom_sad{64x128,64x64,64x32,64x16}x4d_avx512` (1 row/ZMM, reuses `src` across all 4 refs).
+   - `svt_aom_sad{32x64,32x32,32x16,32x8}x4d_avx512` (2 rows/ZMM, reuses `src` across all 4 refs).
+3. **Skipped `svt_av1_selfguided_restoration`** (SGR is not the primary restoration path at Preset 5).
+4. **Bumped `SVT_AV1_HYBRID_VERSION` to `"h_v1.7"`**; verified `0` `lto_priv`, `0` `vk_stage_prof`, `9` new AVX-512 symbols.
+
+### Bit-Exact Verification (vs `OriginalBin_LTO_PGO_off`, Preset 5, explicit `LD_LIBRARY_PATH`)
+All 6/6 SHA-256 matched on the first compile:
+- `H_10s.y4m` CRF 12 / 34 / 55: PASS (`be178d39abd6ba73...`, `2,561,893 B` at CRF 34)
+- `testsrc2_1080p_60.y4m` CRF 18 / 34 / 50: PASS (`a1cb40ac247974b8...`, `1,305,311 B` at CRF 34)
+
+### Interleaved Benchmarks (Preset 5, CRF 34, default keyint, `WARMUP=2`, `RUNS=4`)
+
+| Clip | Wall (Base -> Hyb) | Wall Delta | FPS Delta | User CPU (Base -> Hyb) | User Delta | CPU% | MHz |
+|---|---|---:|---:|---:|---:|---:|---:|
+| **`H_10s.y4m`** | **`7.850->7.690s`** | **`+2.08%`** | **`+2.15%`** | **`50.12->48.88s`** | **`-2.47%` (`-1.24s`)** | `648->644%` | `2663->2653` |
+| **`testsrc2_1080p_60.y4m`** | **`2.230->2.175s`** | **`+2.53%`** | **`+1.91%`** | **`11.12->10.93s`** | **`-1.75%`** | `516->514%` | `2786->2724` |
+
+- **Takeaway:** Zero outliers across all 16 rounds; **4/4 rounds faster on both clips in user CPU** (and 4/4 on `H_10s` in wall/FPS). Both `h_v1.6` and `h_v1.7` sit squarely in the **`+2.1% to +2.6%` wall / `-1.8% to -2.6%` user CPU** band — pure-CPU RTCD AVX-512 headroom at Preset 5 @ 1080p (`LTO=OFF`, `PGO=OFF`, `-mno-avx`) is now effectively saturated.
