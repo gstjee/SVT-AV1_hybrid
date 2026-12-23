@@ -43,6 +43,7 @@
 #include "adaptive_mv_pred.h"
 #include "segmentation.h"
 #include "bitstream_unit.h"
+#include "vk_stage_prof.h"
 
 #define INIT_BIT_EST 6000
 #define DIVIDE_AND_ROUND(x, y) (((x) + ((y) >> 1)) / (y))
@@ -2925,12 +2926,16 @@ static void read_refine_me_mvs(PictureControlSet* pcs, ModeDecisionContext* ctx,
                 // Set ref MV
                 Mv      best_pred_mv[2] = {{{0}}, {{0}}};
                 uint8_t drl_index       = 0;
+                uint64_t _pmv = svt_stage_prof_begin();
                 svt_aom_choose_best_av1_mv_pred(ctx, ref_pair, NEWMV, me_mv, (Mv){{0}}, &drl_index, best_pred_mv);
+                svt_stage_prof_end(SVT_PROF_PREP_MVP, _pmv);
                 ctx->ref_mv.as_int = best_pred_mv[0].as_int;
                 if (b_w_ne_h) {
                     if (md_nsq_me_enabled) {
+                        uint64_t _pnsq = svt_stage_prof_begin();
                         md_nsq_motion_search(
                             pcs, ctx, input_pic, input_origin_index, rf[0], me_results, &me_mv.x, &me_mv.y);
+                        svt_stage_prof_end(SVT_PROF_PREP_NSQ, _pnsq);
                     }
 #if CONFIG_ENABLE_PSAD_SEARCH
                 } else if (md_sq_me_enabled) {
@@ -2941,6 +2946,7 @@ static void read_refine_me_mvs(PictureControlSet* pcs, ModeDecisionContext* ctx,
                 ctx->fp_me_mv[list][ref].as_int        = me_mv.as_int;
 
                 if (do_subpel) {
+                    uint64_t _psub = svt_stage_prof_begin();
                     if (ctx->md_subpel_me_ctrls.subpel_search_method == SUBPEL_FIXED_STAGE_SEARCH) {
                         const uint8_t* src = input_pic->y_buffer + ctx->blk_org_x +
                             (ctx->blk_org_y) * input_pic->y_stride;
@@ -2950,6 +2956,7 @@ static void read_refine_me_mvs(PictureControlSet* pcs, ModeDecisionContext* ctx,
                         ctx->post_subpel_me_mv_cost[list][ref] = md_subpel_search(
                             SPEL_ME, pcs, ctx, md_subpel_me_ctrls, rf[0], &me_mv);
                     }
+                    svt_stage_prof_end(SVT_PROF_PREP_SUBP, _psub);
                     if (ctx->post_subpel_me_mv_cost[list][ref] < ctx->md_me_dist) {
                         ctx->md_me_dist = ctx->post_subpel_me_mv_cost[list][ref];
                     }
@@ -7055,6 +7062,7 @@ static void full_loop_core(PictureControlSet* pcs, ModeDecisionContext* ctx, Mod
     cand_bf->full_dist          = 0;
     // Set Skip Flag
     cand->block_mi.skip_mode = false;
+    uint64_t _fl_p0 = svt_stage_prof_begin();
     if (is_inter_mode(cand->block_mi.mode)) {
         opt_non_translation_motion_mode(pcs, ctx, cand_bf, cand);
         if (ctx->mds_do_chroma || ctx->mds_do_ifs || cand_bf->valid_luma_pred == 0 || ctx->need_hbd_comp_mds3) {
@@ -7072,6 +7080,7 @@ static void full_loop_core(PictureControlSet* pcs, ModeDecisionContext* ctx, Mod
         product_prediction_fun_table[cand_bf->cand->block_mi.use_intrabc](
             SVT_EFFECTIVE_HBD_MD(ctx->hbd_md), ctx, pcs, cand_bf);
     }
+    svt_stage_prof_end(SVT_PROF_FL_PRED, _fl_p0);
     // Initialize luma CBF
     cand_bf->y_has_coeff   = 0;
     cand_bf->u_has_coeff   = 0;
@@ -7098,6 +7107,7 @@ static void full_loop_core(PictureControlSet* pcs, ModeDecisionContext* ctx, Mod
                                 ctx->blk_geom->bheight >> ctx->mds_subres_step);
     }
     // Check if should perform TX type search
+    uint64_t _fl_tx0 = svt_stage_prof_begin();
     if (ctx->blk_geom->sq_size <= 64 && start_tx_depth == 0 && end_tx_depth == 0 && // TXS off
         search_dct_dct_only(pcs,
                             ctx,
@@ -7118,6 +7128,7 @@ static void full_loop_core(PictureControlSet* pcs, ModeDecisionContext* ctx, Mod
         perform_tx_partitioning(
             cand_bf, ctx, pcs, start_tx_depth, end_tx_depth, ctx->blk_ptr->qindex, &y_coeff_bits, y_full_distortion);
     }
+    svt_stage_prof_end(SVT_PROF_FL_TX, _fl_tx0);
     // Update coeff info based on luma TX so that chroma can take advantage of most accurate info
     cand_bf->block_has_coeff = (cand_bf->y_has_coeff) ? 1 : 0;
 
@@ -7128,6 +7139,7 @@ static void full_loop_core(PictureControlSet* pcs, ModeDecisionContext* ctx, Mod
     }
     //CHROMA
     if (ctx->mds_do_chroma) {
+        uint64_t _fl_c0 = svt_stage_prof_begin();
         assert(ctx->has_uv && ctx->uv_ctrls.uv_mode <= CHROMA_MODE_1);
         ctx->chroma_complexity = COMPONENT_LUMA;
         ctx->cfl_complexity    = COMPONENT_LUMA;
@@ -7211,8 +7223,10 @@ static void full_loop_core(PictureControlSet* pcs, ModeDecisionContext* ctx, Mod
                 cand_bf->fast_chroma_rate = svt_aom_get_intra_uv_fast_rate(pcs, ctx, cand_bf, 1);
             }
         }
+        svt_stage_prof_end(SVT_PROF_FL_CHROMA, _fl_c0);
     }
     cand_bf->block_has_coeff = (cand_bf->y_has_coeff || cand_bf->u_has_coeff || cand_bf->v_has_coeff) ? true : false;
+    uint64_t _fl_fc0 = svt_stage_prof_begin();
     svt_aom_full_cost(pcs,
                       ctx,
                       cand_bf,
@@ -7223,6 +7237,7 @@ static void full_loop_core(PictureControlSet* pcs, ModeDecisionContext* ctx, Mod
                       &y_coeff_bits,
                       &cb_coeff_bits,
                       &cr_coeff_bits);
+    svt_stage_prof_end(SVT_PROF_FL_COST, _fl_fc0);
     ctx->spatial_sse_recon_cand = ctx->mds_do_spatial_sse ? cand_bf : NULL;
 }
 
@@ -9234,8 +9249,10 @@ static void md_encode_block_light_pd1(PictureControlSet* pcs, ModeDecisionContex
     // If there is only a single candidate, skip compensation if transform will be skipped (unless compensation is needed for recon)
     if (fast_candidate_total_count > 1 || perform_md_recon || ctx->lpd1_tx_skip_decision_ctrls.skip_tx_score_th ||
         ctx->lpd1_tx_ctrls.use_mds3_shortcuts_th || is_intra_mode(fast_cand_array[0].block_mi.mode)) {
+        uint64_t _lpd0 = svt_stage_prof_begin();
         md_stage_0_light_pd1(
             pcs, ctx, cand_bf_ptr_array_base, fast_cand_array, fast_candidate_total_count, input_pic, &loc);
+        svt_stage_prof_end(SVT_PROF_MD_LPD1_0, _lpd0);
         cand_bf = cand_bf_ptr_array_base[ctx->mds0_best_idx];
         if (!cand_bf->valid_luma_pred) {
             if (SVT_EFFECTIVE_BIT_DEPTH(ctx->encoder_bit_depth) == EB_EIGHT_BIT) {
@@ -9308,7 +9325,9 @@ static void md_encode_block_light_pd1(PictureControlSet* pcs, ModeDecisionContex
         quant_in_sb.v_buffer                = sb_coeff->v_buffer + ctx->coded_area_sb_uv * sizeof(int32_t);
         cand_bf->quant                      = &quant_in_sb;
     }
+    uint64_t _lpd3 = svt_stage_prof_begin();
     md_stage_3_light_pd1(pcs, ctx, input_pic, &loc);
+    svt_stage_prof_end(SVT_PROF_MD_LPD1_3, _lpd3);
 
     // Full Mode Decision (choose the best mode)
     svt_aom_product_full_mode_decision_light_pd1(pcs, ctx, cand_bf);
@@ -9591,7 +9610,9 @@ static void md_encode_block(PictureControlSet* pcs, ModeDecisionContext* ctx, co
             build_single_ref_mvp_array(pcs, ctx);
         }
         // Read and (if needed) perform 1/8 Pel ME MVs refinement
+        uint64_t _mp_t0 = svt_stage_prof_begin();
         read_refine_me_mvs(pcs, ctx, pc_tree);
+        svt_stage_prof_end(SVT_PROF_MD_PREP, _mp_t0);
 
         ctx->md_pme_dist = (uint32_t)~0;
         for (uint8_t list_idx = 0; list_idx < MAX_NUM_OF_REF_PIC_LIST; list_idx++) {
@@ -9601,11 +9622,15 @@ static void md_encode_block(PictureControlSet* pcs, ModeDecisionContext* ctx, co
         }
         // Perform md reference pruning
         if (ctx->ref_pruning_ctrls.enabled) {
+            uint64_t _rp_t0 = svt_stage_prof_begin();
             perform_md_reference_pruning(pcs, ctx);
+            svt_stage_prof_end(SVT_PROF_MD_REFPRN, _rp_t0);
         }
         // Perform ME search around the best MVP
         if (ctx->updated_enable_pme) {
+            uint64_t _pm_t0 = svt_stage_prof_begin();
             pme_search(pcs, ctx, input_pic);
+            svt_stage_prof_end(SVT_PROF_MD_PME, _pm_t0);
         }
         if (ctx->inter_intra_comp_ctrls.enabled && svt_aom_is_interintra_allowed_bsize(ctx->blk_geom->bsize)) {
             svt_aom_precompute_intra_pred_for_inter_intra(pcs, ctx);
@@ -9613,7 +9638,9 @@ static void md_encode_block(PictureControlSet* pcs, ModeDecisionContext* ctx, co
     }
     uint32_t fast_candidate_total_count;
     ctx->md_stage = MD_STAGE_0;
+    uint64_t _g0_t0 = svt_stage_prof_begin();
     generate_md_stage_0_cand(pcs, ctx, pc_tree, &fast_candidate_total_count);
+    svt_stage_prof_end(SVT_PROF_MD_GEN0, _g0_t0);
     if (pcs->slice_type != I_SLICE && ctx->approx_inter_rate < 2) {
         if (!ctx->shut_fast_rate) {
             estimate_ref_frames_num_bits(ctx, pcs);
@@ -9683,6 +9710,7 @@ static void md_encode_block(PictureControlSet* pcs, ModeDecisionContext* ctx, co
             ctx->target_class     = cand_class_it;
             ctx->intra_edge.on    = true;
             ctx->intra_edge.valid = false;
+            uint64_t _m0_t0 = svt_stage_prof_begin();
             md_stage_0(pcs,
                        ctx,
                        cand_bf_ptr_array_base,
@@ -9693,6 +9721,7 @@ static void md_encode_block(PictureControlSet* pcs, ModeDecisionContext* ctx, co
                        &loc,
                        buffer_start_idx,
                        buffer_count_for_curr_class);
+            svt_stage_prof_end(SVT_PROF_MD_MDS0, _m0_t0);
             ctx->intra_edge.on = false;
             //Sort:  md_stage_1_count[cand_class_it]
             uint32_t* cand_buff_indices = ctx->cand_buff_indices[cand_class_it];
@@ -9746,7 +9775,9 @@ static void md_encode_block(PictureControlSet* pcs, ModeDecisionContext* ctx, co
             if (ctx->bypass_md_stage_1 == false && ctx->md_stage_1_count[cand_class_it] > 0 &&
                 ctx->md_stage_2_count[cand_class_it] > 0) {
                 ctx->target_class = cand_class_it;
+                uint64_t _m1_t0 = svt_stage_prof_begin();
                 md_stage_1(pcs, ctx, input_pic, &loc);
+                svt_stage_prof_end(SVT_PROF_MD_MDS1, _m1_t0);
 
                 // Sort the candidates of the target class based on the 1st full loop cost
 
@@ -9789,7 +9820,9 @@ static void md_encode_block(PictureControlSet* pcs, ModeDecisionContext* ctx, co
                 ctx->md_stage_3_count[cand_class_it] > 0) {
                 ctx->target_class = cand_class_it;
 
+                uint64_t _m2_t0 = svt_stage_prof_begin();
                 md_stage_2(pcs, ctx, input_pic, &loc);
+                svt_stage_prof_end(SVT_PROF_MD_MDS2, _m2_t0);
                 // Sort the candidates of the target class based on the 1st full loop cost
 
                 //sort the new set of candidates
@@ -9817,6 +9850,7 @@ static void md_encode_block(PictureControlSet* pcs, ModeDecisionContext* ctx, co
     // and if the search is allowed (if there are intra candidates remaining or based on speed features).
     if (ctx->uv_ctrls.uv_mode == CHROMA_MODE_0 && ctx->uv_ctrls.ind_uv_last_mds && ctx->blk_geom->sq_size < 128 &&
         ctx->has_uv && perform_ind_uv_search_last_mds(ctx, cand_bf_ptr_array, ctx->best_candidate_index_array)) {
+        uint64_t _uv_t0 = svt_stage_prof_begin();
         if (ctx->uv_ctrls.ind_uv_last_mds == 2) {
             search_best_mds3_uv_mode(pcs,
                                      input_pic,
@@ -9833,6 +9867,7 @@ static void md_encode_block(PictureControlSet* pcs, ModeDecisionContext* ctx, co
                     pcs, input_pic, loc.input_cb_origin_in_index, loc.input_cb_origin_in_index, 0, ctx);
             }
         }
+        svt_stage_prof_end(SVT_PROF_MD_INDUV, _uv_t0);
     }
 
     const uint8_t org_hbd          = SVT_EFFECTIVE_HBD_MD(ctx->hbd_md);
@@ -9863,7 +9898,9 @@ static void md_encode_block(PictureControlSet* pcs, ModeDecisionContext* ctx, co
                             pcs->slice_type != I_SLICE && ctx->pd_pass == PD_PASS_1)
         ? SSIM_LVL_3
         : SSIM_LVL_0;
+    uint64_t _m3_t0 = svt_stage_prof_begin();
     md_stage_3(pcs, ctx, input_pic, &loc, ctx->md_stage_3_total_count);
+    svt_stage_prof_end(SVT_PROF_MD_MDS3, _m3_t0);
 
     // Full Mode Decision (choose the best mode)
     uint32_t candidate_index = svt_aom_product_full_mode_decision(
@@ -9871,7 +9908,9 @@ static void md_encode_block(PictureControlSet* pcs, ModeDecisionContext* ctx, co
     ModeDecisionCandidateBuffer* cand_bf = cand_bf_ptr_array[candidate_index];
     //perform inverse transform recon when needed
     if (perform_md_recon) {
+        uint64_t _rc_t0 = svt_stage_prof_begin();
         av1_perform_inverse_transform_recon(pcs, ctx, cand_bf, ctx->blk_geom, ctx->spatial_sse_recon_cand == cand_bf);
+        svt_stage_prof_end(SVT_PROF_MD_RECON, _rc_t0);
     }
     if (ctx->shape == PART_N &&
         ((!ctx->md_disallow_nsq_search && ctx->nsq_search_ctrls.max_part0_to_part1_dev &&
