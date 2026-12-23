@@ -24,6 +24,10 @@ static const char* k_prof_names[SVT_PROF_COUNT] = {
     "  MD_PD0",
     "  MD_PD1",
     "  MD_ENC",
+    "  ME_B64",
+    "  ME_MTX",
+    "  ME_GM",
+    "  ME_DGDET",
 };
 
 static void svt_stage_prof_print(void) {

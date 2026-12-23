@@ -276,18 +276,24 @@ EbErrorType svt_aom_motion_estimation_kernel_iter(void* context) {
                         }
 #endif
 
+                        uint64_t _me_t0 = svt_stage_prof_begin();
                         svt_aom_motion_estimation_b64(
                             pcs, b64_index, b64_origin_x, b64_origin_y, me_context_ptr->me_ctx, input_pic);
+                        svt_stage_prof_end(SVT_PROF_ME_B64, _me_t0);
 
                         if ((in_results_ptr->task_type == TASK_PAME) ||
                             (in_results_ptr->task_type == TASK_SUPERRES_RE_ME)) {
+                            uint64_t _mtx_t0 = svt_stage_prof_begin();
                             svt_block_on_mutex(pcs->me_processed_b64_mutex);
+                            svt_stage_prof_end(SVT_PROF_ME_MTX, _mtx_t0);
                             pcs->me_processed_b64_count++;
                             // We need to finish ME for all SBs to do GM
                             if (pcs->me_processed_b64_count == pcs->b64_total_count) {
 #if CONFIG_ENABLE_GLOBAL_MOTION
                                 if (pcs->gm_ctrls.enabled && (!pcs->gm_ctrls.pp_enabled || pcs->gm_pp_detected)) {
+                                    uint64_t _gm_t0 = svt_stage_prof_begin();
                                     svt_aom_global_motion_estimation(pcs, input_pic);
+                                    svt_stage_prof_end(SVT_PROF_ME_GM, _gm_t0);
                                 } else
 #endif // CONFIG_ENABLE_GLOBAL_MOTION
                                 {
@@ -331,7 +337,9 @@ EbErrorType svt_aom_motion_estimation_kernel_iter(void* context) {
         svt_release_object(in_results_wrapper_ptr);
     } else if (in_results_ptr->task_type == TASK_DG_DETECTOR_HME) {
         // dynamic gop detector
+        uint64_t _dg_t0 = svt_stage_prof_begin();
         dg_detector_hme_level0(pcs, in_results_ptr->segment_index);
+        svt_stage_prof_end(SVT_PROF_ME_DGDET, _dg_t0);
 
         // Release the Input Results
         svt_release_object(in_results_wrapper_ptr);

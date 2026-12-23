@@ -1,12 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Repeatable Preset 5 @ 1080p benchmark: OriginalBin_LTO_PGO_off vs HybridBin.
-# Logs every run summary to tools/hybrid_bench/results.tsv.
+# Interleaved Preset 5 @ 1080p benchmark: OriginalBin_LTO_PGO_off vs HybridBin.
+# Measures wall, enc_fps, user CPU, sys CPU, cpu%, avg cpuMHz, and max temp (maxC).
+# Alternates base/hyb vs hyb/base each round to cancel thermal/turbo drift.
+# Outlier policy: reruns any run >6% off median once; drops stubborn outliers >8%.
+#
 # Usage:
 #   ./tools/hybrid_bench/bench_p5_1080p.sh [clip_key_or_path] [extra hybrid flags...]
+# Clip keys: CLIP_H10S (default), CLIP_TESTSRC2, CLIP_1080P, CLIP_720P, or absolute path
 # Env overrides:
-#   RUNS=3 WARMUP=1 CRF=32 KEYINT=30 PRESET=5 LABEL="h_v0.1"
+#   RUNS=4 WARMUP=2 CRF=34 KEYINT="" PRESET=5 FRAMES="" LABEL="h_v1.0"
 
 BENCH_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$BENCH_DIR/../.." && pwd)"
@@ -19,24 +23,29 @@ RESULTS="$BENCH_DIR/results.tsv"
 TMP_DIR="$BENCH_DIR/tmp_bench"
 mkdir -p "$TMP_DIR"
 
-CLIP_ARG="${1:-CLIP_1080P}"
+CLIP_ARG="${1:-CLIP_H10S}"
 if [[ $# -gt 0 ]]; then shift; fi
 HYB_FLAGS=("$@")
 
 case "$CLIP_ARG" in
-    CLIP_1080P) CLIP="$CLIP_1080P" ;;
-    CLIP_720P)  CLIP="$CLIP_720P" ;;
-    *)          CLIP="$CLIP_ARG" ;;
+    CLIP_H10S)     CLIP="$CLIP_H10S" ;;
+    CLIP_TESTSRC2) CLIP="$CLIP_TESTSRC2" ;;
+    CLIP_1080P)    CLIP="$CLIP_1080P" ;;
+    CLIP_720P)     CLIP="$CLIP_720P" ;;
+    *)             CLIP="$CLIP_ARG" ;;
 esac
 
 PRESET="${PRESET:-$DEFAULT_PRESET}"
 CRF="${CRF:-$DEFAULT_CRF}"
-KEYINT="${KEYINT:-$DEFAULT_KEYINT}"
-WARMUP="${WARMUP:-1}"
-RUNS="${RUNS:-3}"
+KEYINT="${KEYINT-$DEFAULT_KEYINT}"
+WARMUP="${WARMUP:-2}"
+RUNS="${RUNS:-4}"
 FRAMES="${FRAMES:-}"
-FRAMES_ARG=()
-if [[ -n "$FRAMES" ]]; then FRAMES_ARG=(--frames "$FRAMES"); fi
+
+COMMON_ARGS=(--preset "$PRESET" --crf "$CRF" --no-progress 1)
+if [[ -n "$KEYINT" ]]; then COMMON_ARGS+=(--keyint "$KEYINT"); fi
+if [[ -n "$FRAMES" ]]; then COMMON_ARGS+=(--frames "$FRAMES"); fi
+KEYINT_LOG="${KEYINT:-default}"
 CLIP_NAME="$(basename "$CLIP")"
 FLAG_STR="${HYB_FLAGS[*]:-none}"
 
@@ -46,73 +55,173 @@ if [[ ! -f "$CLIP" ]]; then
 fi
 
 if [[ ! -f "$RESULTS" ]]; then
-    printf "date\tversion\tflags\tclip\tpreset\tcrf\tkeyint\tbase_fps\thyb_fps\tdelta_pct\tbase_sec\thyb_sec\tsha256_match\tivf_sha256\n" > "$RESULTS"
+    printf "date\tversion\tflags\tclip\tpreset\tcrf\tkeyint\tbase_fps\thyb_fps\tdelta_pct\tbase_sec\thyb_sec\tsha256_match\tivf_sha256\tbase_user\thyb_user\tuser_delta_pct\tbase_cpu_pct\thyb_cpu_pct\tbase_mhz\thyb_mhz\tbase_maxc\thyb_maxc\n" > "$RESULTS"
 fi
 
 HYB_VER="$(LD_LIBRARY_PATH="$HYB_DIR" "$HYB_DIR/SvtAv1EncApp" --version 2>&1 | grep -oE 'h_v[0-9]+\.[0-9]+' | head -n1 || echo 'unknown')"
 LABEL="${LABEL:-$HYB_VER}"
 
-run_series() {
+# Run one encode and echo: wall|fps|user|sys|cpu_pct|cpu_mhz|max_c|hash
+run_one() {
     local name="$1"
     local bin_dir="$2"
     shift 2
     local out_ivf="$TMP_DIR/${name}.ivf"
+    local log_file="$TMP_DIR/${name}.log"
+    local flog="$TMP_DIR/${name}.freq"
     local extra=("$@")
 
-    for ((i = 1; i <= WARMUP; i++)); do
-        LD_LIBRARY_PATH="$bin_dir" "$bin_dir/SvtAv1EncApp" \
-            --preset "$PRESET" --crf "$CRF" --keyint "$KEYINT" --no-progress 1 "${FRAMES_ARG[@]}" \
-            -i "$CLIP" -b "$out_ivf" "${extra[@]}" >/dev/null 2>&1
-    done
+    rm -f "$flog"
+    (
+        while true; do
+            local cf tp
+            cf="$(awk '{s+=$1; n++} END{if(n) printf "%.0f", s/n/1000; else print 0}' /sys/devices/system/cpu/cpu*/cpufreq/scaling_cur_freq 2>/dev/null || echo 0)"
+            tp="$(cat /sys/class/thermal/thermal_zone*/temp 2>/dev/null | sort -nr | head -n1 || echo 0)"
+            echo "$cf $tp" >> "$flog"
+            sleep 0.2
+        done
+    ) &
+    local spid=$!
 
-    local times=()
-    local fpss=()
-    for ((i = 1; i <= RUNS; i++)); do
-        local log_file="$TMP_DIR/${name}_r${i}.log"
-        local t0 t1 elapsed fps
-        t0="$(date +%s%N)"
-        LD_LIBRARY_PATH="$bin_dir" "$bin_dir/SvtAv1EncApp" \
-            --preset "$PRESET" --crf "$CRF" --keyint "$KEYINT" --no-progress 1 "${FRAMES_ARG[@]}" \
-            -i "$CLIP" -b "$out_ivf" "${extra[@]}" >"$log_file" 2>&1
-        t1="$(date +%s%N)"
-        elapsed="$(awk -v a="$t0" -v b="$t1" 'BEGIN { printf "%.4f", (b-a)/1e9 }')"
-        fps="$(grep -oE '[0-9]+\.[0-9]+ fps' "$log_file" | tail -n1 | awk '{print $1}' || echo '0')"
-        if [[ -z "$fps" ]]; then fps="0"; fi
-        times+=("$elapsed")
-        fpss+=("$fps")
-        echo "  [$name run $i/$RUNS] wall=${elapsed}s enc_fps=${fps}" >&2
-    done
+    /usr/bin/time -f "TIME wall=%e user=%U sys=%S cpu=%P" \
+        env LD_LIBRARY_PATH="$bin_dir" "$bin_dir/SvtAv1EncApp" \
+        "${COMMON_ARGS[@]}" -i "$CLIP" -b "$out_ivf" "${extra[@]}" >"$log_file" 2>&1
 
-    local hash
+    kill "$spid" 2>/dev/null || true
+    wait "$spid" 2>/dev/null || true
+
+    local tline wall user sys cpup fps mhz maxc hash
+    tline="$(grep '^TIME ' "$log_file" | tail -n1 || true)"
+    wall="$(echo "$tline" | sed -n 's/.*wall=\([0-9.]*\).*/\1/p')"
+    user="$(echo "$tline" | sed -n 's/.*user=\([0-9.]*\).*/\1/p')"
+    sys="$(echo "$tline"  | sed -n 's/.*sys=\([0-9.]*\).*/\1/p')"
+    cpup="$(echo "$tline" | sed -n 's/.*cpu=\([0-9]*\)%.*/\1/p')"
+    fps="$(grep -oE '[0-9]+\.[0-9]+ fps' "$log_file" | tail -n1 | awk '{print $1}' || echo '0')"
+    if [[ -z "$fps" ]]; then fps="0"; fi
+    read -r mhz maxc < <(awk '{c+=$1; t+=$2; n++} END{if(n) printf "%.0f %.1f", c/n, t/n/1000; else print "0 0.0"}' "$flog" 2>/dev/null)
     hash="$(sha256sum "$out_ivf" | awk '{print $1}')"
-    # Median of elapsed and fps
-    local med_t med_fps
-    med_t="$(printf '%s\n' "${times[@]}" | sort -n | sed -n "$(( (RUNS + 1) / 2 ))p")"
-    med_fps="$(printf '%s\n' "${fpss[@]}" | sort -n | sed -n "$(( (RUNS + 1) / 2 ))p")"
-    echo "${med_t}|${med_fps}|${hash}"
+    echo "${wall}|${fps}|${user}|${sys}|${cpup}|${mhz}|${maxc}|${hash}"
 }
 
-echo "[bench] Clip=$CLIP_NAME preset=$PRESET crf=$CRF keyint=$KEYINT warmup=$WARMUP runs=$RUNS version=$LABEL flags='$FLAG_STR'"
-BASE_RES="$(run_series base "$BASE_DIR")"
-HYB_RES="$(run_series hyb "$HYB_DIR" "${HYB_FLAGS[@]}")"
+median_col() {
+    awk '{a[NR]=$1} END{
+        if (NR==0) { print "0"; exit }
+        # simple insertion sort
+        for (i=2; i<=NR; i++) {
+            k=a[i]; j=i-1
+            while (j>=1 && a[j]>k) { a[j+1]=a[j]; j-- }
+            a[j+1]=k
+        }
+        if (NR%2==1) printf "%.4f", a[(NR+1)/2]
+        else printf "%.4f", (a[NR/2]+a[NR/2+1])/2.0
+    }'
+}
 
-IFS='|' read -r BASE_SEC BASE_FPS BASE_HASH <<< "$BASE_RES"
-IFS='|' read -r HYB_SEC HYB_FPS HYB_HASH <<< "$HYB_RES"
+echo "[bench] Clip=$CLIP_NAME preset=$PRESET crf=$CRF keyint=$KEYINT_LOG warmup=$WARMUP runs=$RUNS interleaved=1 version=$LABEL flags='$FLAG_STR'"
+
+# Warmup alternating to bring package cleanly to steady thermal state
+for ((w = 1; w <= WARMUP; w++)); do
+    LD_LIBRARY_PATH="$BASE_DIR" "$BASE_DIR/SvtAv1EncApp" "${COMMON_ARGS[@]}" -i "$CLIP" -b "$TMP_DIR/w_base.ivf" >/dev/null 2>&1
+    LD_LIBRARY_PATH="$HYB_DIR"  "$HYB_DIR/SvtAv1EncApp"  "${COMMON_ARGS[@]}" -i "$CLIP" -b "$TMP_DIR/w_hyb.ivf"  "${HYB_FLAGS[@]}" >/dev/null 2>&1
+done
+
+declare -a BASE_ROWS=()
+declare -a HYB_ROWS=()
+BASE_HASH=""
+HYB_HASH=""
+
+for ((r = 1; r <= RUNS; r++)); do
+    if (( r % 2 == 1 )); then
+        row_b="$(run_one base "$BASE_DIR")"
+        row_h="$(run_one hyb  "$HYB_DIR" "${HYB_FLAGS[@]}")"
+    else
+        row_h="$(run_one hyb  "$HYB_DIR" "${HYB_FLAGS[@]}")"
+        row_b="$(run_one base "$BASE_DIR")"
+    fi
+    BASE_ROWS+=("$row_b")
+    HYB_ROWS+=("$row_h")
+    IFS='|' read -r bw bf bu bs bc bm bt bh <<< "$row_b"
+    IFS='|' read -r hw hf hu hs hc hm ht hh <<< "$row_h"
+    BASE_HASH="$bh"
+    HYB_HASH="$hh"
+    order="B->H"; if (( r % 2 == 0 )); then order="H->B"; fi
+    echo "  [round $r/$RUNS $order] BASE wall=${bw}s fps=${bf} user=${bu}s cpu=${bc}% ${bm}MHz ${bt}C | HYB wall=${hw}s fps=${hf} user=${hu}s cpu=${hc}% ${hm}MHz ${ht}C"
+done
+
+# Outlier detection (>6% off median wall time): rerun once, drop if still >8% off
+filter_and_rerun() {
+    local tag="$1"
+    local dir="$2"
+    shift 2
+    local -n rows_ref="$1"
+    shift 1
+    local extra=("$@")
+
+    local init_med
+    init_med="$(for row in "${rows_ref[@]}"; do echo "${row%%|*}"; done | median_col)"
+    local -a clean=()
+    for ((i = 0; i < ${#rows_ref[@]}; i++)); do
+        local row="${rows_ref[$i]}"
+        local w="${row%%|*}"
+        local dev
+        dev="$(awk -v x="$w" -v m="$init_med" 'BEGIN{d=(x-m)/m; if(d<0)d=-d; printf "%.4f", d}')"
+        if awk -v d="$dev" 'BEGIN{exit !(d > 0.06)}'; then
+            echo "  [outlier $tag r$((i+1))] wall=${w}s (${dev} vs med ${init_med}s) -> rerunning once" >&2
+            local rr rw rdev
+            rr="$(run_one "$tag" "$dir" "${extra[@]}")"
+            rw="${rr%%|*}"
+            rdev="$(awk -v x="$rw" -v m="$init_med" 'BEGIN{d=(x-m)/m; if(d<0)d=-d; printf "%.4f", d}')"
+            if awk -v d="$rdev" 'BEGIN{exit !(d > 0.08)}'; then
+                echo "  [drop $tag r$((i+1))] rerun wall=${rw}s still >8% off med -> skipped" >&2
+            else
+                echo "  [replace $tag r$((i+1))] rerun wall=${rw}s accepted" >&2
+                clean+=("$rr")
+            fi
+        else
+            clean+=("$row")
+        fi
+    done
+    if [[ ${#clean[@]} -eq 0 ]]; then clean=("${rows_ref[@]}"); fi
+    rows_ref=("${clean[@]}")
+}
+
+filter_and_rerun base "$BASE_DIR" BASE_ROWS
+filter_and_rerun hyb  "$HYB_DIR"  HYB_ROWS "${HYB_FLAGS[@]}"
+
+stats_of() {
+    local -n arr="$1"
+    local c1 c2 c3 c5 c6 c7
+    c1="$(for r in "${arr[@]}"; do echo "$r" | cut -d'|' -f1; done | median_col)"
+    c2="$(for r in "${arr[@]}"; do echo "$r" | cut -d'|' -f2; done | median_col)"
+    c3="$(for r in "${arr[@]}"; do echo "$r" | cut -d'|' -f3; done | median_col)"
+    c5="$(for r in "${arr[@]}"; do echo "$r" | cut -d'|' -f5; done | median_col)"
+    c6="$(for r in "${arr[@]}"; do echo "$r" | cut -d'|' -f6; done | median_col)"
+    c7="$(for r in "${arr[@]}"; do echo "$r" | cut -d'|' -f7; done | median_col)"
+    echo "${c1}|${c2}|${c3}|${c5}|${c6}|${c7}"
+}
+
+IFS='|' read -r BASE_SEC BASE_FPS BASE_USER BASE_CPU BASE_MHZ BASE_MAXC <<< "$(stats_of BASE_ROWS)"
+IFS='|' read -r HYB_SEC  HYB_FPS  HYB_USER  HYB_CPU  HYB_MHZ  HYB_MAXC  <<< "$(stats_of HYB_ROWS)"
 
 DELTA_PCT="$(awk -v b="$BASE_SEC" -v h="$HYB_SEC" 'BEGIN { printf "%+.2f", ((b/h) - 1.0) * 100.0 }')"
+FPS_DELTA="$(awk -v b="$BASE_FPS" -v h="$HYB_FPS" 'BEGIN { printf "%+.2f", ((h/b) - 1.0) * 100.0 }')"
+USER_DELTA="$(awk -v b="$BASE_USER" -v h="$HYB_USER" 'BEGIN { printf "%+.2f", ((h-b)/b) * 100.0 }')"
 MATCH="NO"
 if [[ "$BASE_HASH" == "$HYB_HASH" ]]; then MATCH="YES"; fi
 
 NOW="$(date '+%Y-%m-%d %H:%M:%S')"
-printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" \
-    "$NOW" "$LABEL" "$FLAG_STR" "$CLIP_NAME" "$PRESET" "$CRF" "$KEYINT" \
-    "$BASE_FPS" "$HYB_FPS" "$DELTA_PCT" "$BASE_SEC" "$HYB_SEC" "$MATCH" "$HYB_HASH" >> "$RESULTS"
+printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%.0f\t%.0f\t%.0f\t%.0f\t%.1f\t%.1f\n" \
+    "$NOW" "$LABEL" "$FLAG_STR" "$CLIP_NAME" "$PRESET" "$CRF" "$KEYINT_LOG" \
+    "$BASE_FPS" "$HYB_FPS" "$DELTA_PCT" "$BASE_SEC" "$HYB_SEC" "$MATCH" "$HYB_HASH" \
+    "$BASE_USER" "$HYB_USER" "$USER_DELTA" "$BASE_CPU" "$HYB_CPU" "$BASE_MHZ" "$HYB_MHZ" "$BASE_MAXC" "$HYB_MAXC" >> "$RESULTS"
 
 echo "----------------------------------------------------------------"
-echo "  Baseline : ${BASE_SEC}s (${BASE_FPS} fps)  sha256=${BASE_HASH:0:16}..."
-echo "  Hybrid   : ${HYB_SEC}s (${HYB_FPS} fps)  sha256=${HYB_HASH:0:16}..."
-echo "  Delta    : ${DELTA_PCT}% wall-time speedup  |  Bit-exact: ${MATCH}"
-echo "  Logged   : $RESULTS"
+printf "  Baseline (n=%d) : %.4fs (%.3f fps) | user=%.2fs cpu=%.0f%% %.0fMHz %.1fC | sha=%s...\n" \
+    "${#BASE_ROWS[@]}" "$BASE_SEC" "$BASE_FPS" "$BASE_USER" "$BASE_CPU" "$BASE_MHZ" "$BASE_MAXC" "${BASE_HASH:0:16}"
+printf "  Hybrid   (n=%d) : %.4fs (%.3f fps) | user=%.2fs cpu=%.0f%% %.0fMHz %.1fC | sha=%s...\n" \
+    "${#HYB_ROWS[@]}" "$HYB_SEC" "$HYB_FPS" "$HYB_USER" "$HYB_CPU" "$HYB_MHZ" "$HYB_MAXC" "${HYB_HASH:0:16}"
+echo "  Delta          : wall ${DELTA_PCT}% | fps ${FPS_DELTA}% | user CPU ${USER_DELTA}% | Bit-exact: ${MATCH}"
+echo "  Logged         : $RESULTS"
 echo "----------------------------------------------------------------"
 
 rm -rf "$TMP_DIR"

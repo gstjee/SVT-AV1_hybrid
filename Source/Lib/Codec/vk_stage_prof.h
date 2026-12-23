@@ -29,6 +29,10 @@ enum SvtStageProfId {
     SVT_PROF_MD_PD0,
     SVT_PROF_MD_PD1,
     SVT_PROF_MD_ENCDEC_SB,
+    SVT_PROF_ME_B64,
+    SVT_PROF_ME_MTX,
+    SVT_PROF_ME_GM,
+    SVT_PROF_ME_DGDET,
     SVT_PROF_COUNT
 };
 
