@@ -827,3 +827,32 @@ All 6/6 SHA-256 matched on the first try:
 
 - **Root cause:** On Tiger Lake-LP, `_mm512_i32gather_epi32` (re-gathering overlapping 16-element windows around sparse non-zeros) plus replacing SVT-AV1's already-branchless `abs(qc) <= 1` path with a branchy `qc == 0` check caused **gather latency + branch misprediction overhead** exceeding the skipped `RDCOST` multiplies.
 - **Action:** Reverted source & `HybridBin/` cleanly back to `h_v1.5` (`2e1da6c`); kept benchmark log in `tools/hybrid_bench/results.tsv`.
+
+---
+
+## 20. `h_v1.6` Batch C — Pure-CPU AVX-512 `MCTF` (`planewise_medium`)
+
+*(Scope: Preset 5 @ 1080p, LTO=OFF, PGO=OFF, `SVT_AV1_STAGE_PROF=OFF`, 100% bit-exact.)*
+
+### Changes Completed in `h_v1.6` (43 total AVX-512/`int16` RTCD bindings under `--enable-avx512-tx-opt`)
+1. **Added `Source/Lib/ASM_AVX512/temporal_filtering_avx512.c`** (registered in `Source/Lib/ASM_AVX512/CMakeLists.txt`):
+   - `svt_av1_apply_temporal_filter_planewise_medium_avx512`:
+     - Dual-quadrant single-pass squared-error kernel (`sq_err_2x16xh_avx512` for luma 32×32, computing left+right 16×16 quadrants in one ZMM; `sq_err_2x8xh_avx512` for chroma 16×16).
+     - 16/32 px-per-row AVX-512 accumulate loop (2 ZMMs/row for 32px luma; 1 masked ZMM/row for 16px chroma), replacing AVX2's 8 px/iter loop.
+     - Zero gather, 100% contiguous loads/stores, zero GPU sync/thermal contention.
+2. **Wired `svt_av1_apply_temporal_filter_planewise_medium`** in `Source/Lib/Codec/aom_dsp_rtcd.{h,c}` under `--enable-avx512-tx-opt` (42 -> 43 total bindings).
+3. **Bumped `SVT_AV1_HYBRID_VERSION` to `"h_v1.6"`**; verified `0` `lto_priv`, `0` `vk_stage_prof`, `1` `mctf_sym`.
+
+### Bit-Exact Verification (vs `OriginalBin_LTO_PGO_off`, Preset 5, explicit `LD_LIBRARY_PATH`)
+All 6/6 SHA-256 matched on the first compile:
+- `H_10s.y4m` CRF 12 / 34 / 55: PASS (`be178d39abd6ba73...`, `2,561,893 B` at CRF 34)
+- `testsrc2_1080p_60.y4m` CRF 18 / 34 / 50: PASS (`a1cb40ac247974b8...`, `1,305,311 B` at CRF 34)
+
+### Interleaved Benchmarks (Preset 5, CRF 34, default keyint, `WARMUP=2`, `RUNS=4`)
+
+| Clip | Wall (Base -> Hyb) | Wall Delta | FPS Delta | User CPU (Base -> Hyb) | User Delta | CPU% | MHz |
+|---|---|---:|---:|---:|---:|---:|---:|
+| **`H_10s.y4m`** | **`7.945->7.745s`** | **`+2.58%`** | **`+2.79%`** | **`50.26->48.99s`** | **`-2.54%` (`-1.27s`)** | `642->642%` | `2697->2659` |
+| **`testsrc2_1080p_60.y4m`** | **`2.245->2.205s`** | **`+1.81%`** | **`+2.27%`** | **`11.13->10.84s`** | **`-2.65%` (`-0.29s`)** | `510->506%` | `2916->2906` |
+
+- **Takeaway (best overall result so far):** Zero outliers across all 16 rounds; **4/4 rounds faster on both clips** in user CPU (`H_10s` `-2.54%`, `testsrc2` `-2.65%`) AND **4/4 rounds faster on `H_10s` in wall/FPS** (`+2.58%` wall, `+2.79%` FPS). Pure-CPU contiguous AVX-512 beats both Vulkan GPU offload and gather-based RDOQ on Tiger Lake-LP.

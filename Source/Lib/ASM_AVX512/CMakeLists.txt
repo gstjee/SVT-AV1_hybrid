@@ -62,6 +62,7 @@ set(all_files
     pickrst_avx512.c
     pic_operators_intrin_avx512.c
     synonyms_avx512.h
+    temporal_filtering_avx512.c
     transpose_avx512.h
     transpose_encoder_avx512.h
     variance_avx512.c

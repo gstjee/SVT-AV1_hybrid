@@ -275,6 +275,7 @@ void svt_aom_enable_avx512_tx_opt(EbCpuFlags flags) {
         svt_av1_fwd_txfm2d_32x32_N4         = svt_av1_fwd_txfm2d_32x32_N4_avx512;
         svt_av1_get_nz_map_contexts_2d_rows = svt_av1_get_nz_map_contexts_2d_rows_avx512;
         svt_av1_get_nz_map_contexts         = svt_av1_get_nz_map_contexts_avx512;
+        svt_av1_apply_temporal_filter_planewise_medium = svt_av1_apply_temporal_filter_planewise_medium_avx512;
     }
     svt_release_mutex(rtcd_init_mutex);
 #else
