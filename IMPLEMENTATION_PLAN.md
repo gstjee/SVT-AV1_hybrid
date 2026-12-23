@@ -767,3 +767,41 @@ All 6/6 tested clip/CRF combinations matched SHA-256 on the first try:
 1. **Keep `h_v1.4` as the clean bit-exact baseline for `--enable-avx512-tx-opt`** — `30` verified AVX-512/`int16` kernels, `6/6` SHA-256 bit-exact, **`+2.1%` wall / `-2.2% to -2.4%` user** on `H_10s.y4m` with zero sync/bus overhead.
 2. **Next real lever is compiler/profile optimization (when ready to revisit scope):** test **LTO + PGO** consistently on both `OriginalBin` and `HybridBin` (lets GCC inline across `ASM_AVX512` / `Codec` boundaries and optimize hot `MD_PD1` branches).
 3. **For future dGPU hardware:** revisit Vulkan compute offload (`CDEF`, `MCTF`, `ME`) where PCIe/UMA memory contention and shared 22W TDP ceiling do not apply.
+
+---
+
+## 18. `h_v1.5` Batch A — 4-Row Packed `sub_pixel_variance{16x*, 8x*, 4x*}` (A/B Isolated)
+
+*(Scope: Preset 5 @ 1080p, LTO=OFF, PGO=OFF, `SVT_AV1_STAGE_PROF=OFF`, 100% bit-exact.)*
+
+### Changes Completed in `h_v1.5` (42 total AVX-512/`int16` RTCD bindings under `--enable-avx512-tx-opt`)
+1. **Added 12 4-row-packed `sub_pixel_variance` kernels** (`Source/Lib/ASM_AVX512/variance_avx512.c`):
+   - Upgraded `svt_aom_sub_pixel_variance16x{4,8,16,32,64}` from AVX2 to **AVX-512** (4 rows/ZMM via `load_rows_64b(p, stride, 16)`).
+   - Upgraded `svt_aom_sub_pixel_variance8x{4,8,16,32}` from **SSSE3-only** to 4-row-packed **AVX2**.
+   - Upgraded `svt_aom_sub_pixel_variance4x{4,8,16}` from **SSSE3-only** to 4-row-packed **SSE4.1**.
+2. **A/B-tested & dropped regressed candidates** (not kept in `h_v1.5`):
+   - `svt_full_distortion_kernel{32,16}_bits_avx512` and `svt_av1_fwd_txfm2d_16x16_N4_sub_dct_avx512` were benchmarked and **dropped** after A/B isolation proved they reduced user CPU savings (`-1.59%` all / `-1.29%` no-spv vs `-2.18%` spv-only on `H_10s.y4m`) and lowered `cpu%` (`616%` vs `648%` baseline).
+3. **Bumped `SVT_AV1_HYBRID_VERSION` to `"h_v1.5"`**; verified `0` `lto_priv`, `0` `vk_stage_prof`.
+
+### Bit-Exact Verification (vs `OriginalBin_LTO_PGO_off`, Preset 5, explicit `LD_LIBRARY_PATH`)
+All 6/6 SHA-256 matched on the first try:
+- `H_10s.y4m` CRF 12: `29b54888cca39c49e899e2d92762d899fe2d0b3e420353dc78f59ea6d16b7cdd` (`9,325,870 B`)
+- `H_10s.y4m` CRF 34: `be178d39abd6ba73498c3a24dfc5362c57c0b8a63fb73b833a148030c3440343` (`2,561,893 B`)
+- `H_10s.y4m` CRF 55: `4946486e3c473b5e176b64844e5ee4f32cae3777f5c93769856c01d7c9ed9f5d` (`854,830 B`)
+- `testsrc2_1080p_60.y4m` CRF 18: `1ca47fbb94e776250c040d28afeeb2d22783cf700fbe428b5b0dbb117be351e0` (`2,671,726 B`)
+- `testsrc2_1080p_60.y4m` CRF 34: `a1cb40ac247974b8381aee2e019d4e9eb17e2517bc96ccc49b8b08e683ef6b4b` (`1,305,311 B`)
+- `testsrc2_1080p_60.y4m` CRF 50: `4e4556e984a648707aa7f3fdcfbb724c3d7d1eb058b7b11e77bf22fc1b893032` (`224,406 B`)
+
+### Interleaved A/B Benchmarks (Preset 5, CRF 34, default keyint, `WARMUP=2`, `RUNS=4`)
+
+| Variant | Clip | Wall (Base -> Hyb) | Wall Delta | FPS Delta | User CPU (Base -> Hyb) | User Delta | CPU% |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `h_v1.5_txopt` (all 15) | `H_10s.y4m` | `7.805->7.870s` | `-0.83%` | `-0.66%` | `49.48->48.69s` | `-1.59%` | `646->628%` |
+| `h_v1.5_no_spv` (dist+sub_dct) | `H_10s.y4m` | `7.780->8.075s` | `-3.65%` | `-3.55%` | `49.76->49.12s` | `-1.29%` | `648->616%` |
+| **`h_v1.5_spv_only` (kept: 12 spv)** | **`H_10s.y4m`** | `7.455->7.455s` | `+0.00%` | `+0.07%` | **`49.48->48.40s`** | **`-2.18%` (`-1.08s`)** | `672->660%` |
+| `h_v1.5_txopt` (all 15) | `testsrc2` | `2.195->2.200s` | `-0.23%` | `-0.13%` | `10.93->10.90s` | `-0.27%` | `510->510%` |
+| `h_v1.5_no_spv` (dist+sub_dct) | `testsrc2` | `2.220->2.190s` | `+1.37%` | `+1.53%` | `10.97->10.94s` | `-0.32%` | `508->514%` |
+| **`h_v1.5_spv_only` (kept: 12 spv)** | **`testsrc2`** | **`2.260->2.200s`** | **`+2.73%`** | **`+2.98%`** | **`11.17->10.94s`** | **`-2.06%`** | `508->514%` |
+
+- **Takeaway:** Upgrading `sub_pixel_variance{16x*, 8x*, 4x*}` delivered our **best `testsrc2` result yet** (`+2.73%` wall, `+2.98%` FPS, `-2.06%` user CPU) and preserved `-2.18%` (`-1.08s`) user CPU on `H_10s.y4m` across 4/4 rounds.
+- **Next recommended batch:** **Batch B (`Q_OPTB` / `svt_av1_optimize_b` scalar inner loops in `full_loop.c`, `5.7%–10.2%` of total Preset 5 CPU)** or **Batch C (pure-CPU AVX-512 `MCTF`, `7.0%` CPU)** — both attack much larger remaining slices than leaf RTCD kernels.

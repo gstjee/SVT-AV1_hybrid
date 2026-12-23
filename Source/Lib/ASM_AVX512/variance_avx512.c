@@ -14,6 +14,7 @@
 #if EN_AVX512_SUPPORT
 
 #include <immintrin.h>
+#include <string.h>
 
 /* clang-format off */
 DECLARE_ALIGNED(32, static const uint8_t, bilinear_filters_avx2[512]) = {
@@ -898,5 +899,513 @@ void svt_aom_sub_pixel_variance_cross_half_avx512(const uint8_t* ref, int ref_st
         var[k] = variance_reduce_avx512(vsse[k], vsum[k], log2_n, &sse[k]);
     }
 }
+
+// ---------- h_v1.5: sub_pixel_variance for widths 16, 8, 4 (4 rows/iter) ----------
+// Upgrades 16x* from AVX2->AVX-512, and 8x*/4x* from SSSE3->AVX2/SSE4.1+4-row packing.
+
+static INLINE __m512i load_bilinear_filter_512(const int offset) {
+    const __m256i f256 = _mm256_load_si256((const __m256i*)(bilinear_filters_avx2 + (offset << 5)));
+    return _mm512_inserti64x4(_mm512_castsi256_si512(f256), f256, 1);
+}
+
+static INLINE __m512i subpix_filter_rows_512(const __m512i a, const __m512i b, const __m512i filter, const __m512i pw8) {
+    __m512i lo = _mm512_unpacklo_epi8(a, b);
+    __m512i hi = _mm512_unpackhi_epi8(a, b);
+    lo         = _mm512_srai_epi16(_mm512_add_epi16(_mm512_maddubs_epi16(lo, filter), pw8), 4);
+    hi         = _mm512_srai_epi16(_mm512_add_epi16(_mm512_maddubs_epi16(hi, filter), pw8), 4);
+    return _mm512_packus_epi16(lo, hi);
+}
+
+static INLINE unsigned int svt_aom_sub_pixel_variance16xh_avx512(const uint8_t* src, int src_stride, int x_offset,
+                                                                 int y_offset, const uint8_t* dst, int dst_stride,
+                                                                 int height, unsigned int* sse) {
+    __m512i       exp_src_lo, exp_src_hi;
+    int           sum;
+    __m512i       sum_reg  = _mm512_setzero_si512();
+    __m512i       sse_reg  = _mm512_setzero_si512();
+    const __m512i zero_reg = _mm512_setzero_si512();
+    const __m512i pw8      = _mm512_set1_epi16(8);
+
+    if (x_offset == 0) {
+        if (y_offset == 0) {
+            for (int i = 0; i < height; i += 4) {
+                const __m512i src_reg = load_rows_64b(src, src_stride, 16);
+                const __m512i dst_reg = load_rows_64b(dst, dst_stride, 16);
+                MERGE_WITH_SRC(src_reg, zero_reg);
+                CALC_SUM_SSE_INSIDE_LOOP;
+                src += src_stride * 4;
+                dst += dst_stride * 4;
+            }
+        } else if (y_offset == 4) {
+            for (int i = 0; i < height; i += 4) {
+                const __m512i s0      = load_rows_64b(src, src_stride, 16);
+                const __m512i s1      = load_rows_64b(src + src_stride, src_stride, 16);
+                const __m512i dst_reg = load_rows_64b(dst, dst_stride, 16);
+                MERGE_WITH_SRC(_mm512_avg_epu8(s0, s1), zero_reg);
+                CALC_SUM_SSE_INSIDE_LOOP;
+                src += src_stride * 4;
+                dst += dst_stride * 4;
+            }
+        } else {
+            const __m512i yfilter = load_bilinear_filter_512(y_offset);
+            for (int i = 0; i < height; i += 4) {
+                const __m512i s0      = load_rows_64b(src, src_stride, 16);
+                const __m512i s1      = load_rows_64b(src + src_stride, src_stride, 16);
+                const __m512i dst_reg = load_rows_64b(dst, dst_stride, 16);
+                MERGE_WITH_SRC(s0, s1);
+                FILTER_SRC(yfilter);
+                CALC_SUM_SSE_INSIDE_LOOP;
+                src += src_stride * 4;
+                dst += dst_stride * 4;
+            }
+        }
+    } else if (x_offset == 4) {
+        if (y_offset == 0) {
+            for (int i = 0; i < height; i += 4) {
+                const __m512i s0      = load_rows_64b(src, src_stride, 16);
+                const __m512i s1      = load_rows_64b(src + 1, src_stride, 16);
+                const __m512i dst_reg = load_rows_64b(dst, dst_stride, 16);
+                MERGE_WITH_SRC(_mm512_avg_epu8(s0, s1), zero_reg);
+                CALC_SUM_SSE_INSIDE_LOOP;
+                src += src_stride * 4;
+                dst += dst_stride * 4;
+            }
+        } else if (y_offset == 4) {
+            for (int i = 0; i < height; i += 4) {
+                const __m512i a0      = _mm512_avg_epu8(load_rows_64b(src, src_stride, 16),
+                                                        load_rows_64b(src + 1, src_stride, 16));
+                const __m512i a1      = _mm512_avg_epu8(load_rows_64b(src + src_stride, src_stride, 16),
+                                                        load_rows_64b(src + src_stride + 1, src_stride, 16));
+                const __m512i dst_reg = load_rows_64b(dst, dst_stride, 16);
+                MERGE_WITH_SRC(_mm512_avg_epu8(a0, a1), zero_reg);
+                CALC_SUM_SSE_INSIDE_LOOP;
+                src += src_stride * 4;
+                dst += dst_stride * 4;
+            }
+        } else {
+            const __m512i yfilter = load_bilinear_filter_512(y_offset);
+            for (int i = 0; i < height; i += 4) {
+                const __m512i a0      = _mm512_avg_epu8(load_rows_64b(src, src_stride, 16),
+                                                        load_rows_64b(src + 1, src_stride, 16));
+                const __m512i a1      = _mm512_avg_epu8(load_rows_64b(src + src_stride, src_stride, 16),
+                                                        load_rows_64b(src + src_stride + 1, src_stride, 16));
+                const __m512i dst_reg = load_rows_64b(dst, dst_stride, 16);
+                MERGE_WITH_SRC(a0, a1);
+                FILTER_SRC(yfilter);
+                CALC_SUM_SSE_INSIDE_LOOP;
+                src += src_stride * 4;
+                dst += dst_stride * 4;
+            }
+        }
+    } else {
+        const __m512i xfilter = load_bilinear_filter_512(x_offset);
+        if (y_offset == 0) {
+            for (int i = 0; i < height; i += 4) {
+                const __m512i s0      = load_rows_64b(src, src_stride, 16);
+                const __m512i s1      = load_rows_64b(src + 1, src_stride, 16);
+                const __m512i dst_reg = load_rows_64b(dst, dst_stride, 16);
+                MERGE_WITH_SRC(s0, s1);
+                FILTER_SRC(xfilter);
+                CALC_SUM_SSE_INSIDE_LOOP;
+                src += src_stride * 4;
+                dst += dst_stride * 4;
+            }
+        } else if (y_offset == 4) {
+            for (int i = 0; i < height; i += 4) {
+                const __m512i h0      = subpix_filter_rows_512(load_rows_64b(src, src_stride, 16),
+                                                               load_rows_64b(src + 1, src_stride, 16),
+                                                               xfilter,
+                                                               pw8);
+                const __m512i h1      = subpix_filter_rows_512(load_rows_64b(src + src_stride, src_stride, 16),
+                                                               load_rows_64b(src + src_stride + 1, src_stride, 16),
+                                                               xfilter,
+                                                               pw8);
+                const __m512i dst_reg = load_rows_64b(dst, dst_stride, 16);
+                MERGE_WITH_SRC(_mm512_avg_epu8(h0, h1), zero_reg);
+                CALC_SUM_SSE_INSIDE_LOOP;
+                src += src_stride * 4;
+                dst += dst_stride * 4;
+            }
+        } else {
+            const __m512i yfilter = load_bilinear_filter_512(y_offset);
+            for (int i = 0; i < height; i += 4) {
+                const __m512i h0      = subpix_filter_rows_512(load_rows_64b(src, src_stride, 16),
+                                                               load_rows_64b(src + 1, src_stride, 16),
+                                                               xfilter,
+                                                               pw8);
+                const __m512i h1      = subpix_filter_rows_512(load_rows_64b(src + src_stride, src_stride, 16),
+                                                               load_rows_64b(src + src_stride + 1, src_stride, 16),
+                                                               xfilter,
+                                                               pw8);
+                const __m512i dst_reg = load_rows_64b(dst, dst_stride, 16);
+                MERGE_WITH_SRC(h0, h1);
+                FILTER_SRC(yfilter);
+                CALC_SUM_SSE_INSIDE_LOOP;
+                src += src_stride * 4;
+                dst += dst_stride * 4;
+            }
+        }
+    }
+
+    CALC_SSE;
+    CALC_SUM;
+    return sum;
+}
+
+AOM_SUB_PIXEL_VAR_AVX512(16, 4, 16, 4, 2);
+AOM_SUB_PIXEL_VAR_AVX512(16, 8, 16, 4, 3);
+AOM_SUB_PIXEL_VAR_AVX512(16, 16, 16, 4, 4);
+AOM_SUB_PIXEL_VAR_AVX512(16, 32, 16, 4, 5);
+AOM_SUB_PIXEL_VAR_AVX512(16, 64, 16, 4, 6);
+
+static INLINE __m256i load_4rows_8b(const uint8_t* p, const int s) {
+    const __m128i r01 = _mm_unpacklo_epi64(_mm_loadl_epi64((const __m128i*)p),
+                                           _mm_loadl_epi64((const __m128i*)(p + s)));
+    const __m128i r23 = _mm_unpacklo_epi64(_mm_loadl_epi64((const __m128i*)(p + 2 * s)),
+                                           _mm_loadl_epi64((const __m128i*)(p + 3 * s)));
+    return _mm256_inserti128_si256(_mm256_castsi128_si256(r01), r23, 1);
+}
+
+static INLINE __m256i subpix_filter_rows_256(const __m256i a, const __m256i b, const __m256i filter, const __m256i pw8) {
+    __m256i lo = _mm256_unpacklo_epi8(a, b);
+    __m256i hi = _mm256_unpackhi_epi8(a, b);
+    lo         = _mm256_srai_epi16(_mm256_add_epi16(_mm256_maddubs_epi16(lo, filter), pw8), 4);
+    hi         = _mm256_srai_epi16(_mm256_add_epi16(_mm256_maddubs_epi16(hi, filter), pw8), 4);
+    return _mm256_packus_epi16(lo, hi);
+}
+
+static INLINE void accum_sum_sse_256(__m256i exp_lo, __m256i exp_hi, __m256i dst_reg, __m256i* sum_reg,
+                                     __m256i* sse_reg) {
+    const __m256i z      = _mm256_setzero_si256();
+    const __m256i dst_lo = _mm256_unpacklo_epi8(dst_reg, z);
+    const __m256i dst_hi = _mm256_unpackhi_epi8(dst_reg, z);
+    exp_lo               = _mm256_sub_epi16(exp_lo, dst_lo);
+    exp_hi               = _mm256_sub_epi16(exp_hi, dst_hi);
+    *sum_reg             = _mm256_add_epi16(*sum_reg, _mm256_add_epi16(exp_lo, exp_hi));
+    *sse_reg             = _mm256_add_epi32(*sse_reg, _mm256_madd_epi16(exp_lo, exp_lo));
+    *sse_reg             = _mm256_add_epi32(*sse_reg, _mm256_madd_epi16(exp_hi, exp_hi));
+}
+
+static INLINE unsigned int reduce_var_256(__m256i sum_reg, __m256i sse_reg, int log2_n, unsigned int* sse_ptr) {
+    const __m256i sum32_v = _mm256_madd_epi16(sum_reg, _mm256_set1_epi16(1));
+    __m128i       s128    = _mm_add_epi32(_mm256_castsi256_si128(sum32_v), _mm256_extracti128_si256(sum32_v, 1));
+    s128                  = _mm_add_epi32(s128, _mm_srli_si128(s128, 8));
+    s128                  = _mm_add_epi32(s128, _mm_srli_si128(s128, 4));
+    const int sum         = _mm_cvtsi128_si32(s128);
+
+    __m128i e128 = _mm_add_epi32(_mm256_castsi256_si128(sse_reg), _mm256_extracti128_si256(sse_reg, 1));
+    e128         = _mm_add_epi32(e128, _mm_srli_si128(e128, 8));
+    e128         = _mm_add_epi32(e128, _mm_srli_si128(e128, 4));
+    const unsigned int sse = (unsigned int)_mm_cvtsi128_si32(e128);
+    *sse_ptr               = sse;
+    return sse - (unsigned int)(((int64_t)sum * sum) >> log2_n);
+}
+
+static INLINE unsigned int svt_aom_sub_pixel_variance8xh_avx512(const uint8_t* src, int src_stride, int x_offset,
+                                                                int y_offset, const uint8_t* dst, int dst_stride,
+                                                                int height, int log2_n, unsigned int* sse_ptr) {
+    __m256i       sum_reg = _mm256_setzero_si256();
+    __m256i       sse_reg = _mm256_setzero_si256();
+    const __m256i z       = _mm256_setzero_si256();
+    const __m256i pw8     = _mm256_set1_epi16(8);
+
+    if (x_offset == 0) {
+        if (y_offset == 0) {
+            for (int i = 0; i < height; i += 4) {
+                const __m256i s0 = load_4rows_8b(src, src_stride);
+                const __m256i d0 = load_4rows_8b(dst, dst_stride);
+                accum_sum_sse_256(_mm256_unpacklo_epi8(s0, z), _mm256_unpackhi_epi8(s0, z), d0, &sum_reg, &sse_reg);
+                src += src_stride * 4;
+                dst += dst_stride * 4;
+            }
+        } else if (y_offset == 4) {
+            for (int i = 0; i < height; i += 4) {
+                const __m256i a  = _mm256_avg_epu8(load_4rows_8b(src, src_stride),
+                                                   load_4rows_8b(src + src_stride, src_stride));
+                const __m256i d0 = load_4rows_8b(dst, dst_stride);
+                accum_sum_sse_256(_mm256_unpacklo_epi8(a, z), _mm256_unpackhi_epi8(a, z), d0, &sum_reg, &sse_reg);
+                src += src_stride * 4;
+                dst += dst_stride * 4;
+            }
+        } else {
+            const __m256i yf = _mm256_load_si256((const __m256i*)(bilinear_filters_avx2 + (y_offset << 5)));
+            for (int i = 0; i < height; i += 4) {
+                const __m256i s0 = load_4rows_8b(src, src_stride);
+                const __m256i s1 = load_4rows_8b(src + src_stride, src_stride);
+                const __m256i d0 = load_4rows_8b(dst, dst_stride);
+                __m256i       lo = _mm256_srai_epi16(_mm256_add_epi16(_mm256_maddubs_epi16(_mm256_unpacklo_epi8(s0, s1), yf), pw8), 4);
+                __m256i       hi = _mm256_srai_epi16(_mm256_add_epi16(_mm256_maddubs_epi16(_mm256_unpackhi_epi8(s0, s1), yf), pw8), 4);
+                accum_sum_sse_256(lo, hi, d0, &sum_reg, &sse_reg);
+                src += src_stride * 4;
+                dst += dst_stride * 4;
+            }
+        }
+    } else if (x_offset == 4) {
+        if (y_offset == 0) {
+            for (int i = 0; i < height; i += 4) {
+                const __m256i a  = _mm256_avg_epu8(load_4rows_8b(src, src_stride),
+                                                   load_4rows_8b(src + 1, src_stride));
+                const __m256i d0 = load_4rows_8b(dst, dst_stride);
+                accum_sum_sse_256(_mm256_unpacklo_epi8(a, z), _mm256_unpackhi_epi8(a, z), d0, &sum_reg, &sse_reg);
+                src += src_stride * 4;
+                dst += dst_stride * 4;
+            }
+        } else if (y_offset == 4) {
+            for (int i = 0; i < height; i += 4) {
+                const __m256i a0 = _mm256_avg_epu8(load_4rows_8b(src, src_stride),
+                                                   load_4rows_8b(src + 1, src_stride));
+                const __m256i a1 = _mm256_avg_epu8(load_4rows_8b(src + src_stride, src_stride),
+                                                   load_4rows_8b(src + src_stride + 1, src_stride));
+                const __m256i a  = _mm256_avg_epu8(a0, a1);
+                const __m256i d0 = load_4rows_8b(dst, dst_stride);
+                accum_sum_sse_256(_mm256_unpacklo_epi8(a, z), _mm256_unpackhi_epi8(a, z), d0, &sum_reg, &sse_reg);
+                src += src_stride * 4;
+                dst += dst_stride * 4;
+            }
+        } else {
+            const __m256i yf = _mm256_load_si256((const __m256i*)(bilinear_filters_avx2 + (y_offset << 5)));
+            for (int i = 0; i < height; i += 4) {
+                const __m256i a0 = _mm256_avg_epu8(load_4rows_8b(src, src_stride),
+                                                   load_4rows_8b(src + 1, src_stride));
+                const __m256i a1 = _mm256_avg_epu8(load_4rows_8b(src + src_stride, src_stride),
+                                                   load_4rows_8b(src + src_stride + 1, src_stride));
+                const __m256i d0 = load_4rows_8b(dst, dst_stride);
+                __m256i       lo = _mm256_srai_epi16(_mm256_add_epi16(_mm256_maddubs_epi16(_mm256_unpacklo_epi8(a0, a1), yf), pw8), 4);
+                __m256i       hi = _mm256_srai_epi16(_mm256_add_epi16(_mm256_maddubs_epi16(_mm256_unpackhi_epi8(a0, a1), yf), pw8), 4);
+                accum_sum_sse_256(lo, hi, d0, &sum_reg, &sse_reg);
+                src += src_stride * 4;
+                dst += dst_stride * 4;
+            }
+        }
+    } else {
+        const __m256i xf = _mm256_load_si256((const __m256i*)(bilinear_filters_avx2 + (x_offset << 5)));
+        if (y_offset == 0) {
+            for (int i = 0; i < height; i += 4) {
+                const __m256i s0 = load_4rows_8b(src, src_stride);
+                const __m256i s1 = load_4rows_8b(src + 1, src_stride);
+                const __m256i d0 = load_4rows_8b(dst, dst_stride);
+                __m256i       lo = _mm256_srai_epi16(_mm256_add_epi16(_mm256_maddubs_epi16(_mm256_unpacklo_epi8(s0, s1), xf), pw8), 4);
+                __m256i       hi = _mm256_srai_epi16(_mm256_add_epi16(_mm256_maddubs_epi16(_mm256_unpackhi_epi8(s0, s1), xf), pw8), 4);
+                accum_sum_sse_256(lo, hi, d0, &sum_reg, &sse_reg);
+                src += src_stride * 4;
+                dst += dst_stride * 4;
+            }
+        } else if (y_offset == 4) {
+            for (int i = 0; i < height; i += 4) {
+                const __m256i h0 = subpix_filter_rows_256(load_4rows_8b(src, src_stride),
+                                                          load_4rows_8b(src + 1, src_stride), xf, pw8);
+                const __m256i h1 = subpix_filter_rows_256(load_4rows_8b(src + src_stride, src_stride),
+                                                          load_4rows_8b(src + src_stride + 1, src_stride), xf, pw8);
+                const __m256i a  = _mm256_avg_epu8(h0, h1);
+                const __m256i d0 = load_4rows_8b(dst, dst_stride);
+                accum_sum_sse_256(_mm256_unpacklo_epi8(a, z), _mm256_unpackhi_epi8(a, z), d0, &sum_reg, &sse_reg);
+                src += src_stride * 4;
+                dst += dst_stride * 4;
+            }
+        } else {
+            const __m256i yf = _mm256_load_si256((const __m256i*)(bilinear_filters_avx2 + (y_offset << 5)));
+            for (int i = 0; i < height; i += 4) {
+                const __m256i h0 = subpix_filter_rows_256(load_4rows_8b(src, src_stride),
+                                                          load_4rows_8b(src + 1, src_stride), xf, pw8);
+                const __m256i h1 = subpix_filter_rows_256(load_4rows_8b(src + src_stride, src_stride),
+                                                          load_4rows_8b(src + src_stride + 1, src_stride), xf, pw8);
+                const __m256i d0 = load_4rows_8b(dst, dst_stride);
+                __m256i       lo = _mm256_srai_epi16(_mm256_add_epi16(_mm256_maddubs_epi16(_mm256_unpacklo_epi8(h0, h1), yf), pw8), 4);
+                __m256i       hi = _mm256_srai_epi16(_mm256_add_epi16(_mm256_maddubs_epi16(_mm256_unpackhi_epi8(h0, h1), yf), pw8), 4);
+                accum_sum_sse_256(lo, hi, d0, &sum_reg, &sse_reg);
+                src += src_stride * 4;
+                dst += dst_stride * 4;
+            }
+        }
+    }
+    return reduce_var_256(sum_reg, sse_reg, log2_n, sse_ptr);
+}
+
+#define AOM_SUB_PIXEL_VAR_8X_AVX512(h, log2_n)                                                            \
+    unsigned int svt_aom_sub_pixel_variance8x##h##_avx512(const uint8_t* src, int src_stride, int x_off,  \
+                                                          int y_off, const uint8_t* dst, int dst_stride,  \
+                                                          unsigned int* sse_ptr) {                        \
+        return svt_aom_sub_pixel_variance8xh_avx512(src, src_stride, x_off, y_off, dst, dst_stride, h,    \
+                                                    log2_n, sse_ptr);                                     \
+    }
+
+AOM_SUB_PIXEL_VAR_8X_AVX512(4, 5);
+AOM_SUB_PIXEL_VAR_8X_AVX512(8, 6);
+AOM_SUB_PIXEL_VAR_8X_AVX512(16, 7);
+AOM_SUB_PIXEL_VAR_8X_AVX512(32, 8);
+
+static INLINE __m128i load_4rows_4b(const uint8_t* p, const int s) {
+    uint32_t r0, r1, r2, r3;
+    memcpy(&r0, p, 4);
+    memcpy(&r1, p + s, 4);
+    memcpy(&r2, p + 2 * s, 4);
+    memcpy(&r3, p + 3 * s, 4);
+    return _mm_setr_epi32((int)r0, (int)r1, (int)r2, (int)r3);
+}
+
+static INLINE __m128i subpix_filter_rows_128(const __m128i a, const __m128i b, const __m128i filter, const __m128i pw8) {
+    __m128i lo = _mm_unpacklo_epi8(a, b);
+    __m128i hi = _mm_unpackhi_epi8(a, b);
+    lo         = _mm_srai_epi16(_mm_add_epi16(_mm_maddubs_epi16(lo, filter), pw8), 4);
+    hi         = _mm_srai_epi16(_mm_add_epi16(_mm_maddubs_epi16(hi, filter), pw8), 4);
+    return _mm_packus_epi16(lo, hi);
+}
+
+static INLINE void accum_sum_sse_128(__m128i exp_lo, __m128i exp_hi, __m128i dst_reg, __m128i* sum_reg,
+                                     __m128i* sse_reg) {
+    const __m128i z      = _mm_setzero_si128();
+    const __m128i dst_lo = _mm_unpacklo_epi8(dst_reg, z);
+    const __m128i dst_hi = _mm_unpackhi_epi8(dst_reg, z);
+    exp_lo               = _mm_sub_epi16(exp_lo, dst_lo);
+    exp_hi               = _mm_sub_epi16(exp_hi, dst_hi);
+    *sum_reg             = _mm_add_epi16(*sum_reg, _mm_add_epi16(exp_lo, exp_hi));
+    *sse_reg             = _mm_add_epi32(*sse_reg, _mm_madd_epi16(exp_lo, exp_lo));
+    *sse_reg             = _mm_add_epi32(*sse_reg, _mm_madd_epi16(exp_hi, exp_hi));
+}
+
+static INLINE unsigned int reduce_var_128(__m128i sum_reg, __m128i sse_reg, int log2_n, unsigned int* sse_ptr) {
+    __m128i s128 = _mm_madd_epi16(sum_reg, _mm_set1_epi16(1));
+    s128         = _mm_add_epi32(s128, _mm_srli_si128(s128, 8));
+    s128         = _mm_add_epi32(s128, _mm_srli_si128(s128, 4));
+    const int sum = _mm_cvtsi128_si32(s128);
+
+    sse_reg                = _mm_add_epi32(sse_reg, _mm_srli_si128(sse_reg, 8));
+    sse_reg                = _mm_add_epi32(sse_reg, _mm_srli_si128(sse_reg, 4));
+    const unsigned int sse = (unsigned int)_mm_cvtsi128_si32(sse_reg);
+    *sse_ptr               = sse;
+    return sse - (unsigned int)(((int64_t)sum * sum) >> log2_n);
+}
+
+static INLINE unsigned int svt_aom_sub_pixel_variance4xh_avx512(const uint8_t* src, int src_stride, int x_offset,
+                                                                int y_offset, const uint8_t* dst, int dst_stride,
+                                                                int height, int log2_n, unsigned int* sse_ptr) {
+    __m128i       sum_reg = _mm_setzero_si128();
+    __m128i       sse_reg = _mm_setzero_si128();
+    const __m128i z       = _mm_setzero_si128();
+    const __m128i pw8     = _mm_set1_epi16(8);
+
+    if (x_offset == 0) {
+        if (y_offset == 0) {
+            for (int i = 0; i < height; i += 4) {
+                const __m128i s0 = load_4rows_4b(src, src_stride);
+                const __m128i d0 = load_4rows_4b(dst, dst_stride);
+                accum_sum_sse_128(_mm_unpacklo_epi8(s0, z), _mm_unpackhi_epi8(s0, z), d0, &sum_reg, &sse_reg);
+                src += src_stride * 4;
+                dst += dst_stride * 4;
+            }
+        } else if (y_offset == 4) {
+            for (int i = 0; i < height; i += 4) {
+                const __m128i a  = _mm_avg_epu8(load_4rows_4b(src, src_stride),
+                                                load_4rows_4b(src + src_stride, src_stride));
+                const __m128i d0 = load_4rows_4b(dst, dst_stride);
+                accum_sum_sse_128(_mm_unpacklo_epi8(a, z), _mm_unpackhi_epi8(a, z), d0, &sum_reg, &sse_reg);
+                src += src_stride * 4;
+                dst += dst_stride * 4;
+            }
+        } else {
+            const __m128i yf = _mm_load_si128((const __m128i*)(bilinear_filters_avx2 + (y_offset << 5)));
+            for (int i = 0; i < height; i += 4) {
+                const __m128i s0 = load_4rows_4b(src, src_stride);
+                const __m128i s1 = load_4rows_4b(src + src_stride, src_stride);
+                const __m128i d0 = load_4rows_4b(dst, dst_stride);
+                __m128i       lo = _mm_srai_epi16(_mm_add_epi16(_mm_maddubs_epi16(_mm_unpacklo_epi8(s0, s1), yf), pw8), 4);
+                __m128i       hi = _mm_srai_epi16(_mm_add_epi16(_mm_maddubs_epi16(_mm_unpackhi_epi8(s0, s1), yf), pw8), 4);
+                accum_sum_sse_128(lo, hi, d0, &sum_reg, &sse_reg);
+                src += src_stride * 4;
+                dst += dst_stride * 4;
+            }
+        }
+    } else if (x_offset == 4) {
+        if (y_offset == 0) {
+            for (int i = 0; i < height; i += 4) {
+                const __m128i a  = _mm_avg_epu8(load_4rows_4b(src, src_stride),
+                                                load_4rows_4b(src + 1, src_stride));
+                const __m128i d0 = load_4rows_4b(dst, dst_stride);
+                accum_sum_sse_128(_mm_unpacklo_epi8(a, z), _mm_unpackhi_epi8(a, z), d0, &sum_reg, &sse_reg);
+                src += src_stride * 4;
+                dst += dst_stride * 4;
+            }
+        } else if (y_offset == 4) {
+            for (int i = 0; i < height; i += 4) {
+                const __m128i a0 = _mm_avg_epu8(load_4rows_4b(src, src_stride),
+                                                load_4rows_4b(src + 1, src_stride));
+                const __m128i a1 = _mm_avg_epu8(load_4rows_4b(src + src_stride, src_stride),
+                                                load_4rows_4b(src + src_stride + 1, src_stride));
+                const __m128i a  = _mm_avg_epu8(a0, a1);
+                const __m128i d0 = load_4rows_4b(dst, dst_stride);
+                accum_sum_sse_128(_mm_unpacklo_epi8(a, z), _mm_unpackhi_epi8(a, z), d0, &sum_reg, &sse_reg);
+                src += src_stride * 4;
+                dst += dst_stride * 4;
+            }
+        } else {
+            const __m128i yf = _mm_load_si128((const __m128i*)(bilinear_filters_avx2 + (y_offset << 5)));
+            for (int i = 0; i < height; i += 4) {
+                const __m128i a0 = _mm_avg_epu8(load_4rows_4b(src, src_stride),
+                                                load_4rows_4b(src + 1, src_stride));
+                const __m128i a1 = _mm_avg_epu8(load_4rows_4b(src + src_stride, src_stride),
+                                                load_4rows_4b(src + src_stride + 1, src_stride));
+                const __m128i d0 = load_4rows_4b(dst, dst_stride);
+                __m128i       lo = _mm_srai_epi16(_mm_add_epi16(_mm_maddubs_epi16(_mm_unpacklo_epi8(a0, a1), yf), pw8), 4);
+                __m128i       hi = _mm_srai_epi16(_mm_add_epi16(_mm_maddubs_epi16(_mm_unpackhi_epi8(a0, a1), yf), pw8), 4);
+                accum_sum_sse_128(lo, hi, d0, &sum_reg, &sse_reg);
+                src += src_stride * 4;
+                dst += dst_stride * 4;
+            }
+        }
+    } else {
+        const __m128i xf = _mm_load_si128((const __m128i*)(bilinear_filters_avx2 + (x_offset << 5)));
+        if (y_offset == 0) {
+            for (int i = 0; i < height; i += 4) {
+                const __m128i s0 = load_4rows_4b(src, src_stride);
+                const __m128i s1 = load_4rows_4b(src + 1, src_stride);
+                const __m128i d0 = load_4rows_4b(dst, dst_stride);
+                __m128i       lo = _mm_srai_epi16(_mm_add_epi16(_mm_maddubs_epi16(_mm_unpacklo_epi8(s0, s1), xf), pw8), 4);
+                __m128i       hi = _mm_srai_epi16(_mm_add_epi16(_mm_maddubs_epi16(_mm_unpackhi_epi8(s0, s1), xf), pw8), 4);
+                accum_sum_sse_128(lo, hi, d0, &sum_reg, &sse_reg);
+                src += src_stride * 4;
+                dst += dst_stride * 4;
+            }
+        } else if (y_offset == 4) {
+            for (int i = 0; i < height; i += 4) {
+                const __m128i h0 = subpix_filter_rows_128(load_4rows_4b(src, src_stride),
+                                                          load_4rows_4b(src + 1, src_stride), xf, pw8);
+                const __m128i h1 = subpix_filter_rows_128(load_4rows_4b(src + src_stride, src_stride),
+                                                          load_4rows_4b(src + src_stride + 1, src_stride), xf, pw8);
+                const __m128i a  = _mm_avg_epu8(h0, h1);
+                const __m128i d0 = load_4rows_4b(dst, dst_stride);
+                accum_sum_sse_128(_mm_unpacklo_epi8(a, z), _mm_unpackhi_epi8(a, z), d0, &sum_reg, &sse_reg);
+                src += src_stride * 4;
+                dst += dst_stride * 4;
+            }
+        } else {
+            const __m128i yf = _mm_load_si128((const __m128i*)(bilinear_filters_avx2 + (y_offset << 5)));
+            for (int i = 0; i < height; i += 4) {
+                const __m128i h0 = subpix_filter_rows_128(load_4rows_4b(src, src_stride),
+                                                          load_4rows_4b(src + 1, src_stride), xf, pw8);
+                const __m128i h1 = subpix_filter_rows_128(load_4rows_4b(src + src_stride, src_stride),
+                                                          load_4rows_4b(src + src_stride + 1, src_stride), xf, pw8);
+                const __m128i d0 = load_4rows_4b(dst, dst_stride);
+                __m128i       lo = _mm_srai_epi16(_mm_add_epi16(_mm_maddubs_epi16(_mm_unpacklo_epi8(h0, h1), yf), pw8), 4);
+                __m128i       hi = _mm_srai_epi16(_mm_add_epi16(_mm_maddubs_epi16(_mm_unpackhi_epi8(h0, h1), yf), pw8), 4);
+                accum_sum_sse_128(lo, hi, d0, &sum_reg, &sse_reg);
+                src += src_stride * 4;
+                dst += dst_stride * 4;
+            }
+        }
+    }
+    return reduce_var_128(sum_reg, sse_reg, log2_n, sse_ptr);
+}
+
+#define AOM_SUB_PIXEL_VAR_4X_AVX512(h, log2_n)                                                            \
+    unsigned int svt_aom_sub_pixel_variance4x##h##_avx512(const uint8_t* src, int src_stride, int x_off,  \
+                                                          int y_off, const uint8_t* dst, int dst_stride,  \
+                                                          unsigned int* sse_ptr) {                        \
+        return svt_aom_sub_pixel_variance4xh_avx512(src, src_stride, x_off, y_off, dst, dst_stride, h,    \
+                                                    log2_n, sse_ptr);                                     \
+    }
+
+AOM_SUB_PIXEL_VAR_4X_AVX512(4, 4);
+AOM_SUB_PIXEL_VAR_4X_AVX512(8, 5);
+AOM_SUB_PIXEL_VAR_4X_AVX512(16, 6);
 
 #endif // !EN_AVX512_SUPPORT
