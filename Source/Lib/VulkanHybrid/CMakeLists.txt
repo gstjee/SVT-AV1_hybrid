@@ -18,6 +18,7 @@ endfunction()
 vk_compile_shader(cdef_dir.comp cdef_dir_spv cdef_dir_spv.h)
 vk_compile_shader(cdef_mse.comp cdef_mse_spv cdef_mse_spv.h)
 vk_compile_shader(mctf_subpel.comp mctf_subpel_spv mctf_subpel_spv.h)
+vk_compile_shader(mctf_subpel16.comp mctf_subpel16_spv mctf_subpel16_spv.h)
 vk_compile_shader(mctf_sharp_err32.comp mctf_sharp_err32_spv mctf_sharp_err32_spv.h)
 vk_compile_shader(mctf_mc_filt.comp mctf_mc_filt_spv mctf_mc_filt_spv.h)
 vk_compile_shader(tpl_src_search.comp tpl_src_search_spv tpl_src_search_spv.h)
@@ -37,6 +38,7 @@ add_library(VULKAN_HYBRID OBJECT
     ${cdef_dir_spv.h_PATH}
     ${cdef_mse_spv.h_PATH}
     ${mctf_subpel_spv.h_PATH}
+    ${mctf_subpel16_spv.h_PATH}
     ${mctf_sharp_err32_spv.h_PATH}
     ${mctf_mc_filt_spv.h_PATH}
     ${tpl_src_search_spv.h_PATH}

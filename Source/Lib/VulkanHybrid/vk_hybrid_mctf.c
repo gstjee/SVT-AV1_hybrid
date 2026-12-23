@@ -7,6 +7,7 @@
  */
 #include "vk_hybrid_internal.h"
 #include "mctf_subpel_spv.h"
+#include "mctf_subpel16_spv.h"
 #include "mctf_sharp_err32_spv.h"
 #include "mctf_mc_filt_spv.h"
 
@@ -298,6 +299,9 @@ bool vk_hybrid_mctf_init(VkHybridContext* ctx) {
                                  mctf_subpel_spv, sizeof(mctf_subpel_spv),
                                  &st->pl_subpel, &st->pipe_subpel) ||
         !create_compute_pipeline(ctx->device, st->dsl_subpel, sizeof(MctfSubpelPC),
+                                 mctf_subpel16_spv, sizeof(mctf_subpel16_spv),
+                                 &st->pl_subpel, &st->pipe_subpel16) ||
+        !create_compute_pipeline(ctx->device, st->dsl_subpel, sizeof(MctfSubpelPC),
                                  mctf_sharp_err32_spv, sizeof(mctf_sharp_err32_spv),
                                  &st->pl_subpel, &st->pipe_sharp_err32) ||
         !create_compute_pipeline(ctx->device, st->dsl_filt, sizeof(MctfFiltPC),
@@ -334,6 +338,7 @@ void vk_hybrid_mctf_destroy(VkHybridContext* ctx) {
         vk_hybrid_destroy_buffer(ctx, &st->buf_out_u);
         vk_hybrid_destroy_buffer(ctx, &st->buf_out_v);
         if (st->pipe_subpel) vkDestroyPipeline(ctx->device, st->pipe_subpel, NULL);
+        if (st->pipe_subpel16) vkDestroyPipeline(ctx->device, st->pipe_subpel16, NULL);
         if (st->pipe_sharp_err32) vkDestroyPipeline(ctx->device, st->pipe_sharp_err32, NULL);
         if (st->pipe_filt) vkDestroyPipeline(ctx->device, st->pipe_filt, NULL);
         if (st->pl_subpel) vkDestroyPipelineLayout(ctx->device, st->pl_subpel, NULL);
@@ -653,6 +658,13 @@ bool vk_hybrid_mctf_submit_async(VkHybridContext* ctx, const VkHybridMctfParams*
                          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                          0, 1, &mb0, 0, NULL, 0, NULL);
+
+    // Pass 1b (16x16 8-tap, 1 WG per task x q32) and Pass 1c (64x64 sharp err32) operate on
+    // strictly disjoint tasks (split_mask&1 == 0 vs != 0), so no barrier is needed between them.
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, st->pipe_subpel16);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, st->pl_subpel, 0, 1, &st->ds_subpel, 0, NULL);
+    vkCmdPushConstants(cmd, st->pl_subpel, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc_sub), &pc_sub);
+    vkCmdDispatch(cmd, (uint32_t)p->num_tasks, 4, 1);
 
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, st->pipe_sharp_err32);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, st->pl_subpel, 0, 1, &st->ds_subpel, 0, NULL);

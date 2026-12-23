@@ -88,6 +88,7 @@ typedef struct VkHybridMctfState {
     VkDescriptorSetLayout dsl_subpel;
     VkPipelineLayout      pl_subpel;
     VkPipeline            pipe_subpel;
+    VkPipeline            pipe_subpel16;
     VkPipeline            pipe_sharp_err32;
     VkDescriptorSet       ds_subpel;
 

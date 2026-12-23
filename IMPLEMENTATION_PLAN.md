@@ -556,3 +556,49 @@ Inspection of `OriginalBin_LTO_PGO_off/libSvtAv1Enc.so.4.3.1` revealed **`585` `
 1. **Adaptive GPU-budget gating for `CDEF`:** auto-skip GPU `CDEF` when `active_fbs` exceeds a threshold (e.g., `> 128` FBs/frame on iGPU), keeping GPU headroom for async `MCTF` so `H_10s.y4m` avoids the `-4.04%` TDP contention penalty.
 2. **Real algorithmic cut in `mctf_subpel.comp`:** add early-skip / skip `16×16` 8-tap full-load when `err64` already guarantees `split_mask == 1` (Wait: `mctf_subpel.comp` already checks `split_mask == 1` before `16×16`!) — or split `search_16` into its own dispatch so the `64×64`/`32×32` pass finishes with dramatically lower register pressure and **higher Iris Xe EU occupancy** (same win as `mctf_sharp_err32.comp`!).
 3. **Evaluate enabling LTO consistently** (`--enable-lto` on both `OriginalBin` and `HybridBin`) and record Preset 5–8 sweep on `H_10s.y4m` to pinpoint which preset crosses over to consistent positive gain on Iris Xe.
+
+---
+
+## 13. `h_v1.0` Implementation Status & Verified Benchmarks
+
+*(Scope: Presets `>= 5` only; explicit Preset `< 5` support remains excluded.)*
+
+### Changes Completed in `h_v1.0`
+1. **Split `16×16` `EIGHTTAP_REGULAR` search into dedicated `mctf_subpel16.comp`:**
+   - Trimmed `mctf_subpel.comp` to `64×64` + `32×32` bilinear only (removed `s_im`, `dp4a`, `k_reg`, and `search_16`).
+   - Added `Source/Lib/VulkanHybrid/shaders/mctf_subpel16.comp`: dispatched **`(num_tasks, 4, 1)`** (1 WG per `(task_id, q32)`), only **`2.62 KiB` total SLM** (vs `10.4 KiB` combined — **`~4×` higher Iris Xe EU occupancy**), instant line-1 early-exit when `(split_mask & 1) != 0` or `err32[q32] < pred_err_32_th`, single-instruction coalesced `16×16` `s_src` load, and deterministic `atomicOr` on `results[rb + 0u]`.
+   - Wired `pipe_subpel16` in `vk_hybrid_mctf.c`, `vk_hybrid_internal.h`, and `Source/Lib/VulkanHybrid/CMakeLists.txt` to run **concurrently with disjoint `pipe_sharp_err32`** (zero barrier needed between them).
+2. **GPU `subpel_gpu` delta (`h_v0.9 → h_v1.0`, Preset 5, CRF 34):**
+   - **`H_10s.y4m` (250f):** `422.08 ms (21.104 ms/f) → 347.23 ms (17.361 ms/f)` (**`-17.7%`, `-74.85 ms` GPU**; `MCTF total 493.65 → 419.62 ms`, `wait 543.74 → 478.28 ms`).
+   - **`testsrc2_1080p_60.y4m` (60f):** `103.45 ms (12.931 ms/f) → 90.46 ms (11.307 ms/f)` (**`-12.6%`**; `MCTF total 130.42 → 118.89 ms`).
+
+### Benchmarks (Preset 5, CRF 34, `WARMUP=2`, 4 clean runs median w/ outlier rerun)
+
+**`testsrc2_1080p_60.y4m` (60f, synthetic 1080p — sha256 `a1cb40ac247974b8...`):**
+
+| Config | Baseline | Hybrid | Wall Delta | FPS Delta |
+|---|---:|---:|---:|---:|
+| `h_v1.0_off` | `2.2042s (28.125 fps)` | `2.1595s (28.726 fps)` | `+2.07%` | `+2.14%` |
+| `h_v1.0_mctf` (async) | `2.1515s (28.831 fps)` | `2.2721s (27.561 fps)` | `-5.31%` | `-4.40%` |
+| `h_v1.0_cm` | `2.1608s (28.674 fps)` | `2.3441s (26.849 fps)` | `-7.82%` | `-6.36%` |
+
+**`H_10s.y4m` (250f, real-world 10s 1080p — sha256 `be178d39abd6ba73...`):**
+
+| Config | Baseline | Hybrid | Wall Delta | FPS Delta |
+|---|---:|---:|---:|---:|
+| `h_v1.0_off` | `7.9111s (32.161 fps)` | `7.7408s (32.808 fps)` | `+2.20%` | `+2.01%` |
+| **`h_v1.0_mctf` (async)** | `7.7339s (32.825 fps)` | **`7.7040s (33.096 fps)`** | **`+0.39%`** | **`+0.82%`** |
+| `h_v1.0_cm` | `7.8395s (32.395 fps)` | `7.9671s (31.999 fps)` | `-1.60%` | `-1.22%` |
+
+- **Real-world `H_10s.y4m` gains vs `h_v0.9`:**
+  - `MCTF` (async) flipped from **`-0.37%` → `+0.39%` wall (`+0.82%` enc fps)**!
+  - `CM` (`CDEF+MCTF`) recovered from **`-4.04%` → `-1.60%` wall** (**`+2.44` pts**)!
+- **Bit-exact SHA-256 verified on all 3 clips:**
+  - `testsrc2_1080p_60.y4m` (60f, P5, CRF 34): `a1cb40ac247974b8381aee2e019d4e9eb17e2517bc96ccc49b8b08e683ef6b4b`
+  - `H_10s.y4m` (250f, P5, CRF 34): `be178d39abd6ba73498c3a24dfc5362c57c0b8a63fb73b833a148030c3440343`
+  - `ref_1080p_60.y4m` (120f, P5, CRF 32): `9bba8ffc867e1689d1e2cadb13e356304186cb518a90e712491936d58e4b0b10`
+
+### Recommended Next Moves (`h_v1.1`, Preset `>= 5`)
+1. **Add adaptive active-FB gating for `CDEF`** (e.g., fall back to CPU when `active_fbs > 128`) so heavy frames like `H_10s.y4m` (`185.2` active FBs/f) avoid TDP contention with async `MCTF`.
+2. **Run a Preset 5–8 sweep on `H_10s.y4m`** to pinpoint where Iris Xe crosses over to sustained larger gains.
+3. **Evaluate enabling LTO consistently** on both `OriginalBin` and `HybridBin` if shipping production builds.

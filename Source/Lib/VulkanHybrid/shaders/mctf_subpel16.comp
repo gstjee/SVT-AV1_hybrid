@@ -1,0 +1,314 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : enable
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_buffer_reference : require
+
+/*
+ * MCTF 16x16 EIGHTTAP_REGULAR Sub-pixel Search (split out of mctf_subpel.comp in h_v1.0)
+ *
+ * - Dispatch: (num_tasks, 4, 1) -> 1 workgroup per (task_id, q32)
+ * - Total SLM: only 2.62 KiB (vs 10.4 KiB combined) -> ~4x higher Iris Xe EU occupancy
+ * - Early-exits on line 1 if split_mask&1 != 0 OR err32[q32] < pred_err_32_th
+ * - 100% bit-exact vs SVT-AV1 CPU reference (dx outer / dy inner tie-break order).
+ */
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PC {
+    uint num_tasks;
+    uint src_slot;
+    int  width;
+    int  height;
+    int  mi_cols_px;
+    int  mi_rows_px;
+    int  slot_y_stride;
+    int  slot_y_height;
+    int  pad_y;
+    int  blk_cols;
+    uint pred_err_32_th;
+    uint early_exit_th;
+    uint half_pel_mode;
+    uint quarter_pel_mode;
+} pc;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32Buf { uint d[]; };
+
+layout(std430, binding = 0) readonly buffer RefAddrs { uint64_t ref_y_bda[]; };
+layout(std430, binding = 1) readonly buffer Tasks    { int  tasks[]; };
+layout(std430, binding = 2) buffer          Results  { uint results[]; };
+layout(std140, binding = 3) uniform Luts {
+    ivec4 k_reg[32];
+    ivec4 k_sharp[32];
+    ivec4 k_reg_pk[8];
+    ivec4 k_sharp_pk[8];
+    uvec4 expf_v[33];
+    uvec4 sqrt_v[4];
+} luts;
+
+shared uint s_src[16 * 4];       // 256 B: 16x16 packed source block
+shared uint s_ref[26 * 8];       // 832 B: 26x32 aligned reference patch
+shared int  s_im[23 * 16];       // 1,472 B: horizontal 8-tap scratch
+shared int  s_red_sum[2][8];     // 64 B: ping-pong subgroup sum
+shared uint s_red_sse[2][8];     // 64 B: ping-pong subgroup sse
+uint g_red_par = 0u;
+
+ivec2 unpack_mv(int packed) {
+    return ivec2(bitfieldExtract(packed, 0, 16), bitfieldExtract(packed, 16, 16));
+}
+
+uint pack_mv(ivec2 mv) {
+    return (uint(mv.x) & 0xFFFFu) | ((uint(mv.y) & 0xFFFFu) << 16u);
+}
+
+uint funnel(uint lo, uint hi, uint sh) {
+    return (sh == 0u) ? lo : ((lo >> sh) | (hi << (32u - sh)));
+}
+
+ivec2 get_pk_reg(int phase) {
+    ivec4 v = luts.k_reg_pk[phase >> 1];
+    return ((phase & 1) == 0) ? v.xy : v.zw;
+}
+
+int dot8_dp4a(uint p0_s, uint p1_s, ivec2 pk, int acc_base) {
+    int s = dotPacked4x8AccSatEXT(int(p0_s), pk.x, acc_base);
+    return dotPacked4x8AccSatEXT(int(p1_s), pk.y, s);
+}
+
+void clamp_mv_16(ivec2 mv8, int pu_x, int pu_y, out ivec2 pos, out ivec2 sp) {
+    int spel_left  = (4 + 16) << 4;
+    int spel_right = spel_left - 16;
+    int qx = clamp(mv8.x * 2, (-pu_x * 8) * 2 - spel_left, ((pc.mi_cols_px - 16 - pu_x) * 8) * 2 + spel_right);
+    int qy = clamp(mv8.y * 2, (-pu_y * 8) * 2 - spel_left, ((pc.mi_rows_px - 16 - pu_y) * 8) * 2 + spel_right);
+    pos = ivec2(pu_x + (qx >> 4), pu_y + (qy >> 4));
+    sp  = ivec2(qx & 15, qy & 15);
+}
+
+uint reduce_var_16(int lsum, uint lsse) {
+    uint sg_id = gl_SubgroupID;
+    uint par   = g_red_par;
+    g_red_par ^= 1u;
+    int  ss = subgroupAdd(lsum);
+    uint sq = subgroupAdd(lsse);
+    if (subgroupElect()) {
+        s_red_sum[par][sg_id] = ss;
+        s_red_sse[par][sg_id] = sq;
+    }
+    barrier();
+    int  tot_sum = 0;
+    uint tot_sse = 0u;
+    for (uint s = 0u; s < gl_NumSubgroups; s++) {
+        tot_sum += s_red_sum[par][s];
+        tot_sse += s_red_sse[par][s];
+    }
+    uint asum = uint(abs(tot_sum));
+    uint hi, lo;
+    umulExtended(asum, asum, hi, lo);
+    return tot_sse - ((hi << 24u) | (lo >> 8u));
+}
+
+uint slm_u32(uint row_u32_off, uint byte_off) {
+    uint wi = row_u32_off + (byte_off >> 2u);
+    uint sh = (byte_off & 3u) * 8u;
+    uint w0 = s_ref[wi];
+    return (sh == 0u) ? w0 : ((w0 >> sh) | (s_ref[wi + 1u] << (32u - sh)));
+}
+
+uint eval_8tap_16_slm(int pu_x, int pu_y, int ref_x0_aligned, int ref_y0, ivec2 mv8) {
+    uint tid = gl_LocalInvocationID.x;
+    uint ly  = tid >> 2u;
+    uint lx4 = tid & 3u;
+    ivec2 pos, sp;
+    clamp_mv_16(mv8, pu_x, pu_y, pos, sp);
+
+    uint src_pk = s_src[tid];
+    int  lsum   = 0;
+    uint lsse   = 0u;
+
+    if (sp.x == 0 && sp.y == 0) {
+        uint bx = uint(pos.x - ref_x0_aligned) + lx4 * 4u;
+        uint rp = slm_u32((uint(pos.y - ref_y0) + ly) * 8u, bx);
+        for (uint b = 0u; b < 4u; b++) {
+            int d = int((rp >> (b * 8u)) & 0xFFu) - int((src_pk >> (b * 8u)) & 0xFFu);
+            lsum += d;
+            lsse += uint(d * d);
+        }
+    } else if (sp.x != 0 && sp.y == 0) {
+        ivec2 pkx = get_pk_reg(sp.x);
+        uint bx = uint(pos.x - ref_x0_aligned - 3) + lx4 * 4u;
+        uint sh = (bx & 3u) * 8u;
+        uint wi = (uint(pos.y - ref_y0) + ly) * 8u + (bx >> 2u);
+        uint w0 = s_ref[wi]; uint w1 = s_ref[wi + 1u]; uint w2 = s_ref[wi + 2u]; uint w3 = s_ref[wi + 3u];
+        uint p0 = funnel(w0, w1, sh) ^ 0x80808080u;
+        uint p1 = funnel(w1, w2, sh) ^ 0x80808080u;
+        uint p2 = funnel(w2, w3, sh) ^ 0x80808080u;
+        for (uint b = 0u; b < 4u; b++) {
+            uint bs = b * 8u;
+            int sum = dot8_dp4a(funnel(p0, p1, bs), funnel(p1, p2, bs), pkx, 16384);
+            int pv  = clamp((((sum + 4) >> 3) + 8) >> 4, 0, 255);
+            int d   = pv - int((src_pk >> bs) & 0xFFu);
+            lsum += d;
+            lsse += uint(d * d);
+        }
+    } else if (sp.x == 0 && sp.y != 0) {
+        ivec4 fy0 = luts.k_reg[sp.y * 2];
+        ivec4 fy1 = luts.k_reg[sp.y * 2 + 1];
+        uint bx = uint(pos.x - ref_x0_aligned) + lx4 * 4u;
+        uint r0 = uint(pos.y - ref_y0 - 3) + ly;
+        uint p0 = slm_u32((r0 + 0u) * 8u, bx);
+        uint p1 = slm_u32((r0 + 1u) * 8u, bx);
+        uint p2 = slm_u32((r0 + 2u) * 8u, bx);
+        uint p3 = slm_u32((r0 + 3u) * 8u, bx);
+        uint p4 = slm_u32((r0 + 4u) * 8u, bx);
+        uint p5 = slm_u32((r0 + 5u) * 8u, bx);
+        uint p6 = slm_u32((r0 + 6u) * 8u, bx);
+        uint p7 = slm_u32((r0 + 7u) * 8u, bx);
+        ivec4 sums =
+            fy0.x * ivec4(p0 & 0xFFu, (p0 >> 8u) & 0xFFu, (p0 >> 16u) & 0xFFu, p0 >> 24u) +
+            fy0.y * ivec4(p1 & 0xFFu, (p1 >> 8u) & 0xFFu, (p1 >> 16u) & 0xFFu, p1 >> 24u) +
+            fy0.z * ivec4(p2 & 0xFFu, (p2 >> 8u) & 0xFFu, (p2 >> 16u) & 0xFFu, p2 >> 24u) +
+            fy0.w * ivec4(p3 & 0xFFu, (p3 >> 8u) & 0xFFu, (p3 >> 16u) & 0xFFu, p3 >> 24u) +
+            fy1.x * ivec4(p4 & 0xFFu, (p4 >> 8u) & 0xFFu, (p4 >> 16u) & 0xFFu, p4 >> 24u) +
+            fy1.y * ivec4(p5 & 0xFFu, (p5 >> 8u) & 0xFFu, (p5 >> 16u) & 0xFFu, p5 >> 24u) +
+            fy1.z * ivec4(p6 & 0xFFu, (p6 >> 8u) & 0xFFu, (p6 >> 16u) & 0xFFu, p6 >> 24u) +
+            fy1.w * ivec4(p7 & 0xFFu, (p7 >> 8u) & 0xFFu, (p7 >> 16u) & 0xFFu, p7 >> 24u);
+        for (uint b = 0u; b < 4u; b++) {
+            int pv = clamp((sums[b] + 64) >> 7, 0, 255);
+            int d  = pv - int((src_pk >> (b * 8u)) & 0xFFu);
+            lsum += d;
+            lsse += uint(d * d);
+        }
+    } else {
+        ivec2 pkx = get_pk_reg(sp.x);
+        ivec4 fy0 = luts.k_reg[sp.y * 2];
+        ivec4 fy1 = luts.k_reg[sp.y * 2 + 1];
+        uint bx = uint(pos.x - ref_x0_aligned - 3) + lx4 * 4u;
+        uint sh = (bx & 3u) * 8u;
+        uint c_wi = bx >> 2u;
+        uint r_base = uint(pos.y - ref_y0 - 3);
+        for (uint iy = ly; iy < 23u; iy += 16u) {
+            uint wi = (r_base + iy) * 8u + c_wi;
+            uint w0 = s_ref[wi]; uint w1 = s_ref[wi + 1u]; uint w2 = s_ref[wi + 2u]; uint w3 = s_ref[wi + 3u];
+            uint p0 = funnel(w0, w1, sh) ^ 0x80808080u;
+            uint p1 = funnel(w1, w2, sh) ^ 0x80808080u;
+            uint p2 = funnel(w2, w3, sh) ^ 0x80808080u;
+            uint dst_i = iy * 16u + lx4 * 4u;
+            for (uint b = 0u; b < 4u; b++) {
+                uint bs = b * 8u;
+                int sum = dot8_dp4a(funnel(p0, p1, bs), funnel(p1, p2, bs), pkx, 32768);
+                s_im[dst_i + b] = (sum + 4) >> 3;
+            }
+        }
+        barrier();
+        uint cb = lx4 * 4u;
+        for (uint b = 0u; b < 4u; b++) {
+            uint c = cb + b;
+            int sum = 524288 +
+                fy0.x * s_im[(ly + 0u) * 16u + c] + fy0.y * s_im[(ly + 1u) * 16u + c] +
+                fy0.z * s_im[(ly + 2u) * 16u + c] + fy0.w * s_im[(ly + 3u) * 16u + c] +
+                fy1.x * s_im[(ly + 4u) * 16u + c] + fy1.y * s_im[(ly + 5u) * 16u + c] +
+                fy1.z * s_im[(ly + 6u) * 16u + c] + fy1.w * s_im[(ly + 7u) * 16u + c];
+            int pv = clamp(((sum + 1024) >> 11) - 384, 0, 255);
+            int d  = pv - int((src_pk >> (b * 8u)) & 0xFFu);
+            lsum += d;
+            lsse += uint(d * d);
+        }
+    }
+
+    return reduce_var_16(lsum, lsse);
+}
+
+bool should_early_exit(uint best_dist) {
+    return (best_dist == 0u) || (pc.early_exit_th != 0u && best_dist < 256u * pc.early_exit_th);
+}
+
+void main() {
+    uint task_id = gl_WorkGroupID.x;
+    if (task_id >= pc.num_tasks) return;
+    uint q32 = gl_WorkGroupID.y;
+    uint rb  = task_id * 44u;
+
+    if ((results[rb + 0u] & 1u) != 0u) return;
+    uint err32_q = results[rb + 21u + q32];
+    if (err32_q < pc.pred_err_32_th) return;
+
+    uint tid = gl_LocalInvocationID.x;
+    uint ly  = tid >> 2u;
+    uint lx4 = tid & 3u;
+    uint tb  = task_id * 24u;
+    int  sb_idx   = tasks[tb + 0u];
+    uint ref_slot = uint(tasks[tb + 1u]);
+    int  sb_row   = sb_idx / pc.blk_cols;
+    int  sb_col   = sb_idx - sb_row * pc.blk_cols;
+    int  sb_x     = sb_col * 64;
+    int  sb_y     = sb_row * 64;
+    int  q32_x    = int(q32 & 1u);
+    int  q32_y    = int(q32 >> 1u);
+
+    uint stride_u32 = uint(pc.slot_y_stride) >> 2u;
+    U32Buf src_buf  = U32Buf(ref_y_bda[pc.src_slot]);
+    U32Buf ref_buf  = U32Buf(ref_y_bda[ref_slot]);
+
+    uint sum_err16 = 0u;
+    for (uint q16 = 0u; q16 < 4u; q16++) {
+        uint idx = q32 * 4u + q16;
+        int  lx  = q32_x * 32 + int(q16 & 1u) * 16;
+        int  ly0 = q32_y * 32 + int(q16 >> 1u) * 16;
+        int  pu_x = sb_x + lx;
+        int  pu_y = sb_y + ly0;
+
+        // 1 coalesced uint per thread loads the entire 16x16 src block
+        s_src[tid] = src_buf.d[uint(pc.pad_y + pu_y + int(ly)) * stride_u32 + (uint(pc.pad_y + pu_x) >> 2u) + lx4];
+
+        ivec2 mv = unpack_mv(tasks[tb + 7u + idx]);
+        ivec2 pos0, sp0;
+        clamp_mv_16(mv, pu_x, pu_y, pos0, sp0);
+        int ref_x0_aligned = (pos0.x - 4) & ~3;
+        int ref_y0         = pos0.y - 4;
+
+        uint rx = tid & 7u;
+        uint y0 = tid >> 3u;
+        uint base_u32 = uint(pc.pad_y + ref_y0) * stride_u32 + (uint(pc.pad_y + ref_x0_aligned) >> 2u);
+        for (uint ry = y0; ry < 26u; ry += 8u) {
+            s_ref[ry * 8u + rx] = ref_buf.d[base_u32 + ry * stride_u32 + rx];
+        }
+        barrier();
+
+        uint best_dist = eval_8tap_16_slm(pu_x, pu_y, ref_x0_aligned, ref_y0, mv);
+        if (pc.half_pel_mode != 0u && !should_early_exit(best_dist)) {
+            ivec2 base = mv;
+            bool stop = false;
+            for (int dx = -4; dx <= 4 && !stop; dx += 4) {
+                for (int dy = -4; dy <= 4; dy += 4) {
+                    if ((dx == 0 && dy == 0) || (pc.half_pel_mode >= 2u && dx != 0 && dy != 0)) continue;
+                    ivec2 cand = base + ivec2(dx, dy);
+                    uint d = eval_8tap_16_slm(pu_x, pu_y, ref_x0_aligned, ref_y0, cand);
+                    if (d < best_dist) { best_dist = d; mv = cand; }
+                    if (should_early_exit(best_dist)) { stop = true; break; }
+                }
+            }
+        }
+        if (pc.quarter_pel_mode != 0u && !should_early_exit(best_dist)) {
+            ivec2 base = mv;
+            bool stop = false;
+            for (int dx = -2; dx <= 2 && !stop; dx += 2) {
+                for (int dy = -2; dy <= 2; dy += 2) {
+                    if ((dx == 0 && dy == 0) || (pc.quarter_pel_mode >= 2u && dx != 0 && dy != 0)) continue;
+                    ivec2 cand = base + ivec2(dx, dy);
+                    uint d = eval_8tap_16_slm(pu_x, pu_y, ref_x0_aligned, ref_y0, cand);
+                    if (d < best_dist) { best_dist = d; mv = cand; }
+                    if (should_early_exit(best_dist)) { stop = true; break; }
+                }
+            }
+        }
+
+        sum_err16 += best_dist;
+        if (tid == 0u) {
+            results[rb + 5u + idx]  = pack_mv(mv);
+            results[rb + 25u + idx] = best_dist;
+        }
+    }
+
+    if (tid == 0u && int(err32_q) * 14 >= int(sum_err16) * 16) {
+        atomicOr(results[rb + 0u], 1u << (q32 + 1u));
+    }
+}
