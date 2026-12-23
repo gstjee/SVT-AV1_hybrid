@@ -1817,6 +1817,18 @@ int64_t svt_av1_block_error_avx512(const TranLow *coeff, const TranLow *dqcoeff,
 void svt_av1_fwd_txfm2d_8x8_avx512(int16_t *input, int32_t *coeff, uint32_t stride, TxType tx_type, uint8_t bd);
 void svt_av1_fwd_txfm2d_8x16_avx512(int16_t *input, int32_t *output, uint32_t stride, TxType tx_type, uint8_t bd);
 void svt_av1_fwd_txfm2d_16x8_avx512(int16_t *input, int32_t *output, uint32_t stride, TxType tx_type, uint8_t bd);
+void svt_av1_fwd_txfm2d_8x16_all_avx512(int16_t *input, int32_t *output, uint32_t stride, TxType tx_type, uint8_t bd);
+void svt_av1_fwd_txfm2d_16x8_all_avx512(int16_t *input, int32_t *output, uint32_t stride, TxType tx_type, uint8_t bd);
+unsigned int svt_aom_sub_pixel_variance32x8_avx512(const uint8_t *src, int src_stride, int x_offset, int y_offset, const uint8_t *dst, int dst_stride, unsigned int *sse_ptr);
+unsigned int svt_aom_sub_pixel_variance64x16_avx512(const uint8_t *src, int src_stride, int x_offset, int y_offset, const uint8_t *dst, int dst_stride, unsigned int *sse_ptr);
+uint32_t svt_aom_sad32x8_avx512(const uint8_t *src_ptr, int src_stride, const uint8_t *ref_ptr, int ref_stride);
+uint32_t svt_aom_sad32x16_avx512(const uint8_t *src_ptr, int src_stride, const uint8_t *ref_ptr, int ref_stride);
+uint32_t svt_aom_sad32x32_avx512(const uint8_t *src_ptr, int src_stride, const uint8_t *ref_ptr, int ref_stride);
+uint32_t svt_aom_sad32x64_avx512(const uint8_t *src_ptr, int src_stride, const uint8_t *ref_ptr, int ref_stride);
+uint32_t svt_aom_sad16x8_avx512(const uint8_t *src_ptr, int src_stride, const uint8_t *ref_ptr, int ref_stride);
+uint32_t svt_aom_sad16x16_avx512(const uint8_t *src_ptr, int src_stride, const uint8_t *ref_ptr, int ref_stride);
+uint32_t svt_aom_sad16x32_avx512(const uint8_t *src_ptr, int src_stride, const uint8_t *ref_ptr, int ref_stride);
+uint32_t svt_aom_sad16x64_avx512(const uint8_t *src_ptr, int src_stride, const uint8_t *ref_ptr, int ref_stride);
 void svt_av1_fwd_txfm2d_4x4_avx512(int16_t *input, int32_t *coeff, uint32_t stride, TxType tx_type, uint8_t bd);
 void svt_av1_fwd_txfm2d_4x8_avx512(int16_t *input, int32_t *output, uint32_t stride, TxType tx_type, uint8_t bd);
 void svt_av1_fwd_txfm2d_8x4_avx512(int16_t *input, int32_t *output, uint32_t stride, TxType tx_type, uint8_t bd);

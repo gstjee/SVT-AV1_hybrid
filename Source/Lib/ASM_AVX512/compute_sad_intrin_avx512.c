@@ -112,6 +112,73 @@ uint32_t svt_aom_sad128x128_avx512(const uint8_t* src_ptr, int src_stride, const
     return compute128x_m_sad_avx512_intrin(src_ptr, src_stride, ref_ptr, ref_stride, 128);
 }
 
+static INLINE uint32_t compute32x_m_sad_avx512_intrin(const uint8_t* src, int src_stride, const uint8_t* ref,
+                                                    int ref_stride, uint32_t height) {
+    __m512i zmm = _mm512_setzero_si512();
+    for (uint32_t y = 0; y < height; y += 2) {
+        const __m256i s0 = _mm256_loadu_si256((const __m256i*)(src));
+        const __m256i s1 = _mm256_loadu_si256((const __m256i*)(src + src_stride));
+        const __m256i r0 = _mm256_loadu_si256((const __m256i*)(ref));
+        const __m256i r1 = _mm256_loadu_si256((const __m256i*)(ref + ref_stride));
+        const __m512i s  = _mm512_inserti64x4(_mm512_castsi256_si512(s0), s1, 1);
+        const __m512i r  = _mm512_inserti64x4(_mm512_castsi256_si512(r0), r1, 1);
+        zmm              = _mm512_add_epi32(zmm, _mm512_sad_epu8(s, r));
+        src += 2 * src_stride;
+        ref += 2 * ref_stride;
+    }
+    return sad_final_avx512(zmm);
+}
+
+static INLINE uint32_t compute16x_m_sad_avx512_intrin(const uint8_t* src, int src_stride, const uint8_t* ref,
+                                                    int ref_stride, uint32_t height) {
+    __m512i zmm = _mm512_setzero_si512();
+    for (uint32_t y = 0; y < height; y += 4) {
+        const __m256i s01 = _mm256_inserti128_si256(
+            _mm256_castsi128_si256(_mm_loadu_si128((const __m128i*)(src))),
+            _mm_loadu_si128((const __m128i*)(src + src_stride)), 1);
+        const __m256i s23 = _mm256_inserti128_si256(
+            _mm256_castsi128_si256(_mm_loadu_si128((const __m128i*)(src + 2 * src_stride))),
+            _mm_loadu_si128((const __m128i*)(src + 3 * src_stride)), 1);
+        const __m256i r01 = _mm256_inserti128_si256(
+            _mm256_castsi128_si256(_mm_loadu_si128((const __m128i*)(ref))),
+            _mm_loadu_si128((const __m128i*)(ref + ref_stride)), 1);
+        const __m256i r23 = _mm256_inserti128_si256(
+            _mm256_castsi128_si256(_mm_loadu_si128((const __m128i*)(ref + 2 * ref_stride))),
+            _mm_loadu_si128((const __m128i*)(ref + 3 * ref_stride)), 1);
+        const __m512i s = _mm512_inserti64x4(_mm512_castsi256_si512(s01), s23, 1);
+        const __m512i r = _mm512_inserti64x4(_mm512_castsi256_si512(r01), r23, 1);
+        zmm             = _mm512_add_epi32(zmm, _mm512_sad_epu8(s, r));
+        src += 4 * src_stride;
+        ref += 4 * ref_stride;
+    }
+    return sad_final_avx512(zmm);
+}
+
+uint32_t svt_aom_sad32x8_avx512(const uint8_t* src_ptr, int src_stride, const uint8_t* ref_ptr, int ref_stride) {
+    return compute32x_m_sad_avx512_intrin(src_ptr, src_stride, ref_ptr, ref_stride, 8);
+}
+uint32_t svt_aom_sad32x16_avx512(const uint8_t* src_ptr, int src_stride, const uint8_t* ref_ptr, int ref_stride) {
+    return compute32x_m_sad_avx512_intrin(src_ptr, src_stride, ref_ptr, ref_stride, 16);
+}
+uint32_t svt_aom_sad32x32_avx512(const uint8_t* src_ptr, int src_stride, const uint8_t* ref_ptr, int ref_stride) {
+    return compute32x_m_sad_avx512_intrin(src_ptr, src_stride, ref_ptr, ref_stride, 32);
+}
+uint32_t svt_aom_sad32x64_avx512(const uint8_t* src_ptr, int src_stride, const uint8_t* ref_ptr, int ref_stride) {
+    return compute32x_m_sad_avx512_intrin(src_ptr, src_stride, ref_ptr, ref_stride, 64);
+}
+uint32_t svt_aom_sad16x8_avx512(const uint8_t* src_ptr, int src_stride, const uint8_t* ref_ptr, int ref_stride) {
+    return compute16x_m_sad_avx512_intrin(src_ptr, src_stride, ref_ptr, ref_stride, 8);
+}
+uint32_t svt_aom_sad16x16_avx512(const uint8_t* src_ptr, int src_stride, const uint8_t* ref_ptr, int ref_stride) {
+    return compute16x_m_sad_avx512_intrin(src_ptr, src_stride, ref_ptr, ref_stride, 16);
+}
+uint32_t svt_aom_sad16x32_avx512(const uint8_t* src_ptr, int src_stride, const uint8_t* ref_ptr, int ref_stride) {
+    return compute16x_m_sad_avx512_intrin(src_ptr, src_stride, ref_ptr, ref_stride, 32);
+}
+uint32_t svt_aom_sad16x64_avx512(const uint8_t* src_ptr, int src_stride, const uint8_t* ref_ptr, int ref_stride) {
+    return compute16x_m_sad_avx512_intrin(src_ptr, src_stride, ref_ptr, ref_stride, 64);
+}
+
 static INLINE void sad64_4d_avx512(const uint8_t* const src, const uint8_t* const ref_array[4], const uint32_t offset,
                                    __m512i sum[4]) {
     const __m512i s = _mm512_loadu_si512((__m512i*)(src + offset));

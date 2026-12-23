@@ -729,3 +729,41 @@ All 6/6 tested clip/CRF combinations matched SHA-256 on the first try:
 1. **Lowbd `int16` `8x16`/`16x8` non-DCT (`ADST`/`FLIPADST`/`IDTX`) + `4x8`/`8x4` non-DCT** (`TX_RECT` non-DCT still falls back to `int32` AVX2).
 2. **Audit `sub_pixel_variance{16x*,8x*}` & `sad{4x4..32x32}`** (still SSE2/SSSE3/AVX2) inside `MD_PD1` (`MD_PREP`/`MD_MDS0`), plus check `svt_av1_fwd_txfm2d_16x16_N4_sub_dct` and `svt_av1_fwd_txfm2d_16x16_N2`.
 3. **Evaluate enabling LTO on both `OriginalBin` and `HybridBin`** *(only when user brings LTO back into scope)* — remember LTO lets the compiler inline across `ASM_AVX512` / `Codec` boundaries.
+
+---
+
+## 17. `h_v1.4` Non-DCT `8x16`/`16x8` `int16` + AVX-512 `sad16/32` & `var32x8/64x16`
+
+*(Scope: Preset 5 @ 1080p, LTO=OFF, PGO=OFF, `SVT_AV1_STAGE_PROF=OFF`, 100% bit-exact.)*
+
+### Changes Completed in `h_v1.4` (30 total AVX-512/`int16` RTCD bindings under `--enable-avx512-tx-opt`)
+1. **Non-DCT `8x16` & `16x8` in `int16`** (`Source/Lib/ASM_AVX512/lowbd_fwd_txfm_small_avx512.c`):
+   - Added `fadst16_x8` (exact `cospi13_q13` 16-point forward ADST in `int16`), `fidtx16_x8` (`round_shift(x * 2 * 5793, 12)`), and `decode_tx_type_modes()`.
+   - Added `svt_av1_fwd_txfm2d_8x16_all_avx512` and `svt_av1_fwd_txfm2d_16x8_all_avx512` covering all 16 `tx_type`s on 8-bit (`DCT_DCT` dispatches directly to the `fdct8_x16` fast path).
+2. **Upgraded SSSE3-only `sub_pixel_variance` to AVX-512** (`Source/Lib/ASM_AVX512/variance_avx512.c`):
+   - Instantiated `svt_aom_sub_pixel_variance32x8_avx512` and `svt_aom_sub_pixel_variance64x16_avx512` via existing `AOM_SUB_PIXEL_VAR_AVX512`.
+3. **Upgraded AVX2-only `sad16/32` to AVX-512** (`Source/Lib/ASM_AVX512/compute_sad_intrin_avx512.c`):
+   - Added `svt_aom_sad{32x8,32x16,32x32,32x64}_avx512` (2 rows/ZMM) and `svt_aom_sad{16x8,16x16,16x32,16x64}_avx512` (4 rows/ZMM).
+4. **Bumped `SVT_AV1_HYBRID_VERSION` to `"h_v1.4"`**; verified `0` `lto_priv`, `0` `vk_stage_prof`, and all `30` `*_avx512` symbols in `HybridBin/libSvtAv1Enc.so`.
+
+### Bit-Exact Verification (vs `OriginalBin_LTO_PGO_off`, Preset 5)
+All 6/6 tested clip/CRF combinations matched SHA-256 on the first try:
+- `H_10s.y4m` (251f, CRF 34, default keyint): `be178d39abd6ba73498c3a24dfc5362c57c0b8a63fb73b833a148030c3440343` (`2,561,893 B`)
+- `testsrc2_1080p_60.y4m` (60f, CRF 34, default keyint): `a1cb40ac247974b8381aee2e019d4e9eb17e2517bc96ccc49b8b08e683ef6b4b` (`1,305,311 B`)
+- `testsrc2_1080p_60.y4m` (CRF 18 / 50, `--keyint 30`) and `H_10s.y4m` (CRF 12 / 55, `-n 60`): PASS
+
+### Interleaved Benchmarks (Preset 5, CRF 34, default keyint, `WARMUP=2`, `RUNS=4`)
+
+| Clip | Flags | Wall (Base -> Hyb) | Wall Delta | FPS Delta | User CPU (Base -> Hyb) | User Delta | CPU% | MHz |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| `H_10s.y4m` | `--enable-avx512-tx-opt 0` | `7.370->7.280s` | `+1.24%` | `+1.27%` | `48.42->48.51s` | `+0.19%` | `668->677%` | `2685->2718` |
+| `H_10s.y4m` | **`--enable-avx512-tx-opt 1`** | **`7.310->7.160s`** | **`+2.09%`** | **`+2.13%`** | **`48.72->47.63s`** | **`-2.22%` (`-1.09s`)** | `677->674%` | `2696->2744` |
+| `testsrc2_1080p_60.y4m` | `--enable-avx512-tx-opt 0` | `2.075->2.095s` | `-0.95%` | `-0.61%` | `10.65->10.61s` | `-0.28%` | `526->521%` | `2771->2767` |
+| `testsrc2_1080p_60.y4m` | **`--enable-avx512-tx-opt 1`** | `2.055->2.055s` | `+0.00%` | **`+0.89%`** | **`10.54->10.46s`** | **`-0.76%`** | `528->524%` | `2805->2742` |
+
+- **Takeaway (diminishing returns on remaining leaf kernels):** Zero outliers across all 16 rounds. `H_10s.y4m` reached its highest absolute throughput yet (**`35.533 fps`**, `+2.09%` wall, `-2.22%` user, 4/4 rounds faster), matching `h_v1.3` (`+2.08%` wall, `-2.44%` user). The incremental delta from `h_v1.3 -> h_v1.4` is now at saturation on Preset 5 leaf kernels.
+
+### Recommended Next Moves
+1. **Keep `h_v1.4` as the clean bit-exact baseline for `--enable-avx512-tx-opt`** — `30` verified AVX-512/`int16` kernels, `6/6` SHA-256 bit-exact, **`+2.1%` wall / `-2.2% to -2.4%` user** on `H_10s.y4m` with zero sync/bus overhead.
+2. **Next real lever is compiler/profile optimization (when ready to revisit scope):** test **LTO + PGO** consistently on both `OriginalBin` and `HybridBin` (lets GCC inline across `ASM_AVX512` / `Codec` boundaries and optimize hot `MD_PD1` branches).
+3. **For future dGPU hardware:** revisit Vulkan compute offload (`CDEF`, `MCTF`, `ME`) where PCIe/UMA memory contention and shared 22W TDP ceiling do not apply.

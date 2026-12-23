@@ -672,6 +672,8 @@ AOM_SUB_PIXEL_VAR_AVX512(64, 32, 64, 6, 5);
 AOM_SUB_PIXEL_VAR_AVX512(32, 64, 32, 5, 6);
 AOM_SUB_PIXEL_VAR_AVX512(32, 32, 32, 5, 5);
 AOM_SUB_PIXEL_VAR_AVX512(32, 16, 32, 5, 4);
+AOM_SUB_PIXEL_VAR_AVX512(32, 8, 32, 5, 3);
+AOM_SUB_PIXEL_VAR_AVX512(64, 16, 64, 6, 4);
 
 static INLINE __m128i mm512_add_hi_lo_epi16(const __m512i val) {
     const __m256i val_lo = _mm512_castsi512_si256(val);

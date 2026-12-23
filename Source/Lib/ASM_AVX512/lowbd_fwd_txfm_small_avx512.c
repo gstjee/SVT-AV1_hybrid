@@ -1086,4 +1086,219 @@ void svt_av1_fwd_txfm2d_32x32_N4_avx512(int16_t* input, int32_t* output, uint32_
     svt_lbd_fwd_txfm2d_32x32_N4_dct_avx512(input, output, stride);
 }
 
+// ---------- h_v1.4: non-DCT 8x16 / 16x8 / 4x8 / 8x4 in int16 ----------
+
+static INLINE void fidtx16_x8(const __m128i* in, __m128i* out) {
+    // Matches fidtx16x8_avx2: round_shift(x * (2 * NEW_SQRT2), 12).
+    const __m128i zero = _mm_setzero_si128();
+    const __m128i w    = _mm_set1_epi32(2 * NEW_SQRT2);
+    const __m128i rnd  = _mm_set1_epi32(1 << (NEW_SQRT2_BITS - 1));
+    for (int i = 0; i < 16; i++) {
+        const __m128i lo = _mm_madd_epi16(_mm_unpacklo_epi16(in[i], zero), w);
+        const __m128i hi = _mm_madd_epi16(_mm_unpackhi_epi16(in[i], zero), w);
+        out[i]           = _mm_packs_epi32(_mm_srai_epi32(_mm_add_epi32(lo, rnd), NEW_SQRT2_BITS),
+                                           _mm_srai_epi32(_mm_add_epi32(hi, rnd), NEW_SQRT2_BITS));
+    }
+}
+
+static INLINE void fadst16_x8(const __m128i* in, __m128i* out, const int16_t* cospi) {
+    const __m128i  zero = _mm_setzero_si128();
+    const int16_t *c32 = cospi + 4 * 0, *c16 = cospi + 4 * 1;
+    const int16_t *c8 = cospi + 4 * 2, *c24 = cospi + 4 * 3;
+    const int16_t *c2 = cospi + 4 * 8, *c6 = cospi + 4 * 9;
+    const int16_t *c10 = cospi + 4 * 10, *c14 = cospi + 4 * 11;
+    const int16_t *c18 = cospi + 4 * 12, *c22 = cospi + 4 * 13;
+    const int16_t *c26 = cospi + 4 * 14, *c30 = cospi + 4 * 15;
+    __m128i        u[16], v[16];
+
+    u[0]  = in[0];
+    u[1]  = _mm_sub_epi16(zero, in[15]);
+    u[2]  = _mm_sub_epi16(zero, in[7]);
+    u[3]  = in[8];
+    u[4]  = _mm_sub_epi16(zero, in[3]);
+    u[5]  = in[12];
+    u[6]  = in[4];
+    u[7]  = _mm_sub_epi16(zero, in[11]);
+    u[8]  = _mm_sub_epi16(zero, in[1]);
+    u[9]  = in[14];
+    u[10] = in[6];
+    u[11] = _mm_sub_epi16(zero, in[9]);
+    u[12] = in[2];
+    u[13] = _mm_sub_epi16(zero, in[13]);
+    u[14] = _mm_sub_epi16(zero, in[5]);
+    u[15] = in[10];
+
+    v[0] = u[0]; v[1] = u[1];
+    btf_x8(u[2], u[3], wp128(c32, 0, 1), wp128(c32, 1, 2), &v[2], &v[3]);
+    v[4] = u[4]; v[5] = u[5];
+    btf_x8(u[6], u[7], wp128(c32, 0, 1), wp128(c32, 1, 2), &v[6], &v[7]);
+    v[8] = u[8]; v[9] = u[9];
+    btf_x8(u[10], u[11], wp128(c32, 0, 1), wp128(c32, 1, 2), &v[10], &v[11]);
+    v[12] = u[12]; v[13] = u[13];
+    btf_x8(u[14], u[15], wp128(c32, 0, 1), wp128(c32, 1, 2), &v[14], &v[15]);
+
+    for (int g = 0; g < 16; g += 4) {
+        u[g + 0] = _mm_adds_epi16(v[g + 0], v[g + 2]);
+        u[g + 1] = _mm_adds_epi16(v[g + 1], v[g + 3]);
+        u[g + 2] = _mm_subs_epi16(v[g + 0], v[g + 2]);
+        u[g + 3] = _mm_subs_epi16(v[g + 1], v[g + 3]);
+    }
+
+    for (int g = 0; g < 16; g += 8) {
+        v[g + 0] = u[g + 0]; v[g + 1] = u[g + 1]; v[g + 2] = u[g + 2]; v[g + 3] = u[g + 3];
+        btf_x8(u[g + 4], u[g + 5], wp128(c16, 0, 1), wp128(c16, 1, 2), &v[g + 4], &v[g + 5]);
+        btf_x8(u[g + 6], u[g + 7], wp128(c16, 3, 0), wp128(c16, 0, 1), &v[g + 6], &v[g + 7]);
+    }
+
+    for (int g = 0; g < 16; g += 8) {
+        for (int i = 0; i < 4; i++) {
+            u[g + i]     = _mm_adds_epi16(v[g + i], v[g + 4 + i]);
+            u[g + 4 + i] = _mm_subs_epi16(v[g + i], v[g + 4 + i]);
+        }
+    }
+
+    for (int i = 0; i < 8; i++) v[i] = u[i];
+    btf_x8(u[8], u[9], wp128(c8, 0, 1), wp128(c8, 1, 2), &v[8], &v[9]);
+    btf_x8(u[10], u[11], wp128(c24, 1, 0), wp128(c24, 0, 3), &v[10], &v[11]);
+    btf_x8(u[12], u[13], wp128(c8, 3, 0), wp128(c8, 0, 1), &v[12], &v[13]);
+    btf_x8(u[14], u[15], wp128(c24, 2, 1), wp128(c24, 1, 0), &v[14], &v[15]);
+
+    for (int i = 0; i < 8; i++) {
+        u[i]     = _mm_adds_epi16(v[i], v[8 + i]);
+        u[8 + i] = _mm_subs_epi16(v[i], v[8 + i]);
+    }
+
+    btf_x8(u[0], u[1], wp128(c2, 0, 1), wp128(c2, 1, 2), &v[0], &v[1]);
+    btf_x8(u[2], u[3], wp128(c10, 0, 1), wp128(c10, 1, 2), &v[2], &v[3]);
+    btf_x8(u[4], u[5], wp128(c18, 0, 1), wp128(c18, 1, 2), &v[4], &v[5]);
+    btf_x8(u[6], u[7], wp128(c26, 0, 1), wp128(c26, 1, 2), &v[6], &v[7]);
+    btf_x8(u[8], u[9], wp128(c30, 1, 0), wp128(c30, 0, 3), &v[8], &v[9]);
+    btf_x8(u[10], u[11], wp128(c22, 1, 0), wp128(c22, 0, 3), &v[10], &v[11]);
+    btf_x8(u[12], u[13], wp128(c14, 1, 0), wp128(c14, 0, 3), &v[12], &v[13]);
+    btf_x8(u[14], u[15], wp128(c6, 1, 0), wp128(c6, 0, 3), &v[14], &v[15]);
+
+    out[0] = v[1];  out[1] = v[14]; out[2] = v[3];  out[3] = v[12];
+    out[4] = v[5];  out[5] = v[10]; out[6] = v[7];  out[7] = v[8];
+    out[8] = v[9];  out[9] = v[6];  out[10] = v[11]; out[11] = v[4];
+    out[12] = v[13]; out[13] = v[2]; out[14] = v[15]; out[15] = v[0];
+}
+
+static INLINE void decode_tx_type_modes(TxType tx_type, int* col_mode, int* row_mode, int* ud_flip, int* lr_flip) {
+    *col_mode = 0; *row_mode = 0; *ud_flip = 0; *lr_flip = 0;
+    switch (tx_type) {
+    case DCT_DCT:           break;
+    case ADST_DCT:          *col_mode = 1; *row_mode = 0; break;
+    case DCT_ADST:          *col_mode = 0; *row_mode = 1; break;
+    case ADST_ADST:         *col_mode = 1; *row_mode = 1; break;
+    case FLIPADST_DCT:      *col_mode = 1; *row_mode = 0; *ud_flip = 1; break;
+    case DCT_FLIPADST:      *col_mode = 0; *row_mode = 1; *lr_flip = 1; break;
+    case FLIPADST_FLIPADST: *col_mode = 1; *row_mode = 1; *ud_flip = 1; *lr_flip = 1; break;
+    case ADST_FLIPADST:     *col_mode = 1; *row_mode = 1; *lr_flip = 1; break;
+    case FLIPADST_ADST:     *col_mode = 1; *row_mode = 1; *ud_flip = 1; break;
+    case IDTX:              *col_mode = 2; *row_mode = 2; break;
+    case V_DCT:             *col_mode = 0; *row_mode = 2; break;
+    case H_DCT:             *col_mode = 2; *row_mode = 0; break;
+    case V_ADST:            *col_mode = 1; *row_mode = 2; break;
+    case H_ADST:            *col_mode = 2; *row_mode = 1; break;
+    case V_FLIPADST:        *col_mode = 1; *row_mode = 2; *ud_flip = 1; break;
+    case H_FLIPADST:        *col_mode = 2; *row_mode = 1; *lr_flip = 1; break;
+    default:                *col_mode = -1; break;
+    }
+}
+
+void svt_av1_fwd_txfm2d_8x16_all_avx512(int16_t* input, int32_t* output, uint32_t stride, TxType tx_type, uint8_t bd) {
+    if (bd != EB_EIGHT_BIT) {
+        svt_av1_fwd_txfm2d_8x16_avx2(input, output, stride, tx_type, bd);
+        return;
+    }
+    if (EB_LIKELY(tx_type == DCT_DCT)) {
+        svt_av1_fwd_txfm2d_8x16_avx512(input, output, stride, tx_type, bd);
+        return;
+    }
+    int col_mode, row_mode, ud_flip, lr_flip;
+    decode_tx_type_modes(tx_type, &col_mode, &row_mode, &ud_flip, &lr_flip);
+    if (col_mode < 0) {
+        svt_av1_fwd_txfm2d_8x16_avx2(input, output, stride, tx_type, bd);
+        return;
+    }
+    const __m128i rev = _mm_setr_epi8(14, 15, 12, 13, 10, 11, 8, 9, 6, 7, 4, 5, 2, 3, 0, 1);
+    const __m128i r2  = _mm_set1_epi16(2);
+    __m128i       in[16], cb[16], t0[8], t1[8];
+    for (int r = 0; r < 16; r++) {
+        __m128i v = _mm_slli_epi16(_mm_loadu_si128((const __m128i*)(input + r * stride)), 2);
+        if (lr_flip) v = _mm_shuffle_epi8(v, rev);
+        in[ud_flip ? (15 - r) : r] = v;
+    }
+    if (col_mode == 0)      fdct16_x8(in, cb);
+    else if (col_mode == 1) fadst16_x8(in, cb, cospi13_q13);
+    else                    fidtx16_x8(in, cb);
+    for (int r = 0; r < 16; r++) {
+        cb[r] = _mm_srai_epi16(_mm_adds_epi16(cb[r], r2), 2);
+    }
+    transpose_8x8_epi16(cb, t0);
+    transpose_8x8_epi16(cb + 8, t1);
+    __m128i o0[8], o1[8];
+    if (row_mode == 0)      { fdct8_x8(t0, o0);  fdct8_x8(t1, o1); }
+    else if (row_mode == 1) { fadst8_x8(t0, o0); fadst8_x8(t1, o1); }
+    else                    { fidtx8_x8(t0, o0); fidtx8_x8(t1, o1); }
+    transpose_8x8_epi16(o0, t0);
+    transpose_8x8_epi16(o1, t1);
+    for (int i = 0; i < 8; i++) {
+        t0[i] = round_shift_sqrt2_x8(t0[i]);
+        t1[i] = round_shift_sqrt2_x8(t1[i]);
+    }
+    store_8x8_s32(t0, output, 8);
+    store_8x8_s32(t1, output + 64, 8);
+}
+
+void svt_av1_fwd_txfm2d_16x8_all_avx512(int16_t* input, int32_t* output, uint32_t stride, TxType tx_type, uint8_t bd) {
+    if (bd != EB_EIGHT_BIT) {
+        svt_av1_fwd_txfm2d_16x8_avx2(input, output, stride, tx_type, bd);
+        return;
+    }
+    if (EB_LIKELY(tx_type == DCT_DCT)) {
+        svt_av1_fwd_txfm2d_16x8_avx512(input, output, stride, tx_type, bd);
+        return;
+    }
+    int col_mode, row_mode, ud_flip, lr_flip;
+    decode_tx_type_modes(tx_type, &col_mode, &row_mode, &ud_flip, &lr_flip);
+    if (col_mode < 0) {
+        svt_av1_fwd_txfm2d_16x8_avx2(input, output, stride, tx_type, bd);
+        return;
+    }
+    const __m128i r2 = _mm_set1_epi16(2);
+    __m128i       in0[8], in1[8], c0[8], c1[8], rin[16], rout[16];
+    for (int r = 0; r < 8; r++) {
+        const int dst = ud_flip ? (7 - r) : r;
+        in0[dst]      = _mm_slli_epi16(_mm_loadu_si128((const __m128i*)(input + r * stride + 0)), 2);
+        in1[dst]      = _mm_slli_epi16(_mm_loadu_si128((const __m128i*)(input + r * stride + 8)), 2);
+    }
+    if (col_mode == 0)      { fdct8_x8(in0, c0);  fdct8_x8(in1, c1); }
+    else if (col_mode == 1) { fadst8_x8(in0, c0); fadst8_x8(in1, c1); }
+    else                    { fidtx8_x8(in0, c0); fidtx8_x8(in1, c1); }
+    for (int r = 0; r < 8; r++) {
+        c0[r] = _mm_srai_epi16(_mm_adds_epi16(c0[r], r2), 2);
+        c1[r] = _mm_srai_epi16(_mm_adds_epi16(c1[r], r2), 2);
+    }
+    if (lr_flip) {
+        __m128i rev[16];
+        transpose_8x8_epi16(c0, rev);
+        transpose_8x8_epi16(c1, rev + 8);
+        for (int i = 0; i < 16; i++) rin[15 - i] = rev[i];
+    } else {
+        transpose_8x8_epi16(c0, rin);
+        transpose_8x8_epi16(c1, rin + 8);
+    }
+    if (row_mode == 0)      fdct16_x8(rin, rout);
+    else if (row_mode == 1) fadst16_x8(rin, rout, cospi13_q13);
+    else                    fidtx16_x8(rin, rout);
+    for (int i = 0; i < 16; i++) {
+        rout[i] = round_shift_sqrt2_x8(rout[i]);
+    }
+    transpose_8x8_epi16(rout, c0);
+    transpose_8x8_epi16(rout + 8, c1);
+    store_8x8_s32(c0, output, 16);
+    store_8x8_s32(c1, output + 8, 16);
+}
+
 #endif // EN_AVX512_SUPPORT
