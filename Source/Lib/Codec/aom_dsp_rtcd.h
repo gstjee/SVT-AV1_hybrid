@@ -1817,7 +1817,17 @@ int64_t svt_av1_block_error_avx512(const TranLow *coeff, const TranLow *dqcoeff,
 void svt_av1_fwd_txfm2d_8x8_avx512(int16_t *input, int32_t *coeff, uint32_t stride, TxType tx_type, uint8_t bd);
 void svt_av1_fwd_txfm2d_8x16_avx512(int16_t *input, int32_t *output, uint32_t stride, TxType tx_type, uint8_t bd);
 void svt_av1_fwd_txfm2d_16x8_avx512(int16_t *input, int32_t *output, uint32_t stride, TxType tx_type, uint8_t bd);
+void svt_av1_fwd_txfm2d_4x4_avx512(int16_t *input, int32_t *coeff, uint32_t stride, TxType tx_type, uint8_t bd);
+void svt_av1_fwd_txfm2d_4x8_avx512(int16_t *input, int32_t *output, uint32_t stride, TxType tx_type, uint8_t bd);
+void svt_av1_fwd_txfm2d_8x4_avx512(int16_t *input, int32_t *output, uint32_t stride, TxType tx_type, uint8_t bd);
+void svt_av1_fwd_txfm2d_4x16_avx512(int16_t *input, int32_t *output, uint32_t stride, TxType tx_type, uint8_t bd);
+void svt_av1_fwd_txfm2d_16x4_avx512(int16_t *input, int32_t *output, uint32_t stride, TxType tx_type, uint8_t bd);
+void svt_av1_fwd_txfm2d_8x32_avx512(int16_t *input, int32_t *output, uint32_t stride, TxType tx_type, uint8_t bd);
+void svt_av1_fwd_txfm2d_32x8_avx512(int16_t *input, int32_t *output, uint32_t stride, TxType tx_type, uint8_t bd);
+void svt_av1_fwd_txfm2d_16x16_N4_avx512(int16_t *input, int32_t *coeff, uint32_t stride, TxType tx_type, uint8_t bd);
+void svt_av1_fwd_txfm2d_32x32_N4_avx512(int16_t *input, int32_t *output, uint32_t stride, TxType tx_type, uint8_t bd);
 void svt_av1_get_nz_map_contexts_2d_rows_avx512(const uint8_t *const levels, const TxSize tx_size, const int32_t rows, int8_t *const coeff_contexts);
+void svt_av1_get_nz_map_contexts_avx512(const uint8_t *const levels, const int16_t *const scan, const uint16_t eob, TxSize tx_size, const TxClass tx_class, int8_t *const coeff_contexts);
 #endif
 
 void svt_av1_quantize_fp_qm_avx2(const TranLow *coeff_ptr, intptr_t n_coeffs, const int16_t *zbin_ptr, const int16_t *round_ptr, const int16_t *quant_ptr, const int16_t *quant_shift_ptr, TranLow *qcoeff_ptr, TranLow *dqcoeff_ptr, const int16_t *dequant_ptr, uint16_t *eob_ptr, const int16_t *scan, const int16_t *iscan, const QmVal *qm_ptr, const QmVal *iqm_ptr, int16_t log_scale);

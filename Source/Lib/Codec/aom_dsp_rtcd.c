@@ -242,7 +242,17 @@ void svt_aom_enable_avx512_tx_opt(EbCpuFlags flags) {
         svt_av1_fwd_txfm2d_8x8              = svt_av1_fwd_txfm2d_8x8_avx512;
         svt_av1_fwd_txfm2d_8x16             = svt_av1_fwd_txfm2d_8x16_avx512;
         svt_av1_fwd_txfm2d_16x8             = svt_av1_fwd_txfm2d_16x8_avx512;
+        svt_av1_fwd_txfm2d_4x4              = svt_av1_fwd_txfm2d_4x4_avx512;
+        svt_av1_fwd_txfm2d_4x8              = svt_av1_fwd_txfm2d_4x8_avx512;
+        svt_av1_fwd_txfm2d_8x4              = svt_av1_fwd_txfm2d_8x4_avx512;
+        svt_av1_fwd_txfm2d_4x16             = svt_av1_fwd_txfm2d_4x16_avx512;
+        svt_av1_fwd_txfm2d_16x4             = svt_av1_fwd_txfm2d_16x4_avx512;
+        svt_av1_fwd_txfm2d_8x32             = svt_av1_fwd_txfm2d_8x32_avx512;
+        svt_av1_fwd_txfm2d_32x8             = svt_av1_fwd_txfm2d_32x8_avx512;
+        svt_av1_fwd_txfm2d_16x16_N4         = svt_av1_fwd_txfm2d_16x16_N4_avx512;
+        svt_av1_fwd_txfm2d_32x32_N4         = svt_av1_fwd_txfm2d_32x32_N4_avx512;
         svt_av1_get_nz_map_contexts_2d_rows = svt_av1_get_nz_map_contexts_2d_rows_avx512;
+        svt_av1_get_nz_map_contexts         = svt_av1_get_nz_map_contexts_avx512;
     }
     svt_release_mutex(rtcd_init_mutex);
 #else

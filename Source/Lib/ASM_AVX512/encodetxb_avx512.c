@@ -18,6 +18,7 @@
 #include "synonyms_avx2.h"
 #include "cabac_context_model.h"
 #include "full_loop.h"
+#include "aom_dsp_rtcd.h"
 
 static INLINE __m256i txb_init_levels_32_avx512(const TranLow* const coeff) {
     const __m512i idx   = _mm512_setr_epi32(0, 4, 8, 12, 1, 5, 9, 13, 0, 0, 0, 0, 0, 0, 0, 0);
@@ -466,6 +467,43 @@ void svt_av1_get_nz_map_contexts_2d_rows_avx512(const uint8_t* const levels, con
         get_16_coeff_contexts_2d_avx512(levels, real_width, real_height, width, rows, offsets, coeff_contexts);
     } else {
         get_32n_coeff_contexts_2d_avx512(levels, real_width, real_height, width, rows, offsets, coeff_contexts);
+    }
+}
+
+void svt_av1_get_nz_map_contexts_avx512(const uint8_t* const levels, const int16_t* const scan, const uint16_t eob,
+                                        TxSize tx_size, const TxClass tx_class, int8_t* const coeff_contexts) {
+    if (tx_class != TX_CLASS_2D) {
+        svt_av1_get_nz_map_contexts_avx2(levels, scan, eob, tx_size, tx_class, coeff_contexts);
+        return;
+    }
+    const int32_t last_idx = eob - 1;
+    if (!last_idx) {
+        coeff_contexts[0] = 0;
+        return;
+    }
+    const int32_t   real_width  = tx_size_wide[tx_size];
+    const int32_t   real_height = tx_size_high[tx_size];
+    const int32_t   width       = get_txb_wide(tx_size);
+    const int32_t   height      = get_txb_high(tx_size);
+    const int32_t   stride      = width + TX_PAD_HOR;
+    const ptrdiff_t offsets[3]  = {0 * stride + 2, 1 * stride + 1, 2 * stride + 0};
+    if (width == 4) {
+        get_4_nz_map_contexts_2d_512(levels, height, offsets, coeff_contexts);
+    } else if (width == 8) {
+        get_8_coeff_contexts_2d_avx512(levels, height, offsets, coeff_contexts);
+    } else if (width == 16) {
+        get_16_coeff_contexts_2d_avx512(levels, real_width, real_height, width, height, offsets, coeff_contexts);
+    } else {
+        get_32n_coeff_contexts_2d_avx512(levels, real_width, real_height, width, height, offsets, coeff_contexts);
+    }
+    const int32_t bwl = get_txb_bwl(tx_size);
+    const int32_t pos = scan[last_idx];
+    if (last_idx <= (height << bwl) / 8) {
+        coeff_contexts[pos] = 1;
+    } else if (last_idx <= (height << bwl) / 4) {
+        coeff_contexts[pos] = 2;
+    } else {
+        coeff_contexts[pos] = 3;
     }
 }
 #endif // EN_AVX512_SUPPORT

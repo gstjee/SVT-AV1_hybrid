@@ -642,3 +642,40 @@ void svt_lbd_fwd_col32_64w_avx512(const int16_t* input, uint32_t stride, __m512i
         }
     }
 }
+
+// 32x32 N4 DCT_DCT (8-bit, int16): reuses fdct32_x32_avx512 for both column and
+// row passes (row pass uses only the top 8 rounded rows packed into 4x 8x8 blocks).
+// Writes the top-left 8x8 coefficients and zeros the remaining 32x32 output.
+void svt_lbd_fwd_txfm2d_32x32_N4_dct_avx512(int16_t* input, int32_t* output, uint32_t stride) {
+    __m512i buf[32], cb[32];
+    for (int r = 0; r < 32; r++) {
+        buf[r] = _mm512_slli_epi16(_mm512_loadu_si512((const void*)(input + r * stride)), 2);
+    }
+    fdct32_x32_avx512(buf, cb, 12);
+    const __m512i rnd = _mm512_set1_epi16(8);
+    // Only top 8 column frequencies feed the top-left 8x8 output.
+    for (int k = 0; k < 8; k++) {
+        cb[k] = _mm512_srai_epi16(_mm512_add_epi16(cb[k], rnd), 4);
+    }
+    for (int k = 8; k < 32; k++) {
+        cb[k] = _mm512_setzero_si512();
+    }
+    transpose_32x32_epi16_avx512(cb, buf);
+    fdct32_x32_avx512(buf, cb, 12);
+    for (int k = 8; k < 32; k++) {
+        cb[k] = _mm512_setzero_si512();
+    }
+    transpose_32x32_epi16_avx512(cb, buf);
+
+    const __m512i z = _mm512_setzero_si512();
+    for (int r = 0; r < 8; r++) {
+        const __m256i lo = _mm512_castsi512_si256(buf[r]);
+        _mm256_storeu_si256((__m256i*)(output + r * 32 + 0), _mm256_cvtepi16_epi32(_mm256_castsi256_si128(lo)));
+        _mm256_storeu_si256((__m256i*)(output + r * 32 + 8), _mm256_setzero_si256());
+        _mm512_storeu_si512((__m512i*)(output + r * 32 + 16), z);
+    }
+    for (int r = 8; r < 32; r++) {
+        _mm512_storeu_si512((__m512i*)(output + r * 32 + 0), z);
+        _mm512_storeu_si512((__m512i*)(output + r * 32 + 16), z);
+    }
+}
