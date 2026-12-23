@@ -210,7 +210,7 @@ uint eval_bilinear_slm(int pu_x, int pu_y, int lx_off, int ly_off, int bsize,
             uint a_prev = p0 & 0xFFu;
             for (uint b = 0u; b < 4u; b++) {
                 uint a_cur = (b < 3u) ? ((p0 >> ((b + 1u) * 8u)) & 0xFFu) : b4;
-                int pv = clamp((((xw0 * int(a_prev) + xw1 * int(a_cur) + 4) >> 3) + 8) >> 4, 0, 255);
+                int pv = (((xw0 * int(a_prev) + xw1 * int(a_cur) + 4) >> 3) + 8) >> 4;
                 int d = pv - int((spk >> (b * 8u)) & 0xFFu);
                 lsum += d;
                 lsse += uint(d * d);
@@ -227,7 +227,7 @@ uint eval_bilinear_slm(int pu_x, int pu_y, int lx_off, int ly_off, int bsize,
             for (uint b = 0u; b < 4u; b++) {
                 int s0 = int((r0w >> (b * 8u)) & 0xFFu);
                 int s1 = int((r1w >> (b * 8u)) & 0xFFu);
-                int pv = clamp((yw0 * s0 + yw1 * s1 + 64) >> 7, 0, 255);
+                int pv = (yw0 * s0 + yw1 * s1 + 64) >> 7;
                 int d = pv - int((spk >> (b * 8u)) & 0xFFu);
                 lsum += d;
                 lsse += uint(d * d);
@@ -251,7 +251,7 @@ uint eval_bilinear_slm(int pu_x, int pu_y, int lx_off, int ly_off, int bsize,
                 uint b_cur = (b < 3u) ? ((p1 >> ((b + 1u) * 8u)) & 0xFFu) : b41;
                 int im0 = (16384 + xw0 * int(a_prev) + xw1 * int(a_cur) + 4) >> 3;
                 int im1 = (16384 + xw0 * int(b_prev) + xw1 * int(b_cur) + 4) >> 3;
-                int pv  = clamp(((524288 + yw0 * im0 + yw1 * im1 + 1024) >> 11) - 384, 0, 255);
+                int pv  = ((524288 + yw0 * im0 + yw1 * im1 + 1024) >> 11) - 384;
                 int d   = pv - int((spk >> (b * 8u)) & 0xFFu);
                 lsum += d;
                 lsse += uint(d * d);
@@ -305,18 +305,25 @@ uint eval_8tap_16_slm(int pu_x, int pu_y, int lx_off, int ly_off,
     } else if (sp.x == 0 && sp.y != 0) {
         ivec4 fy0 = luts.k_reg[sp.y * 2];
         ivec4 fy1 = luts.k_reg[sp.y * 2 + 1];
-        int fy[8] = int[8](fy0.x, fy0.y, fy0.z, fy0.w, fy1.x, fy1.y, fy1.z, fy1.w);
-        ivec4 sums = ivec4(0);
         uint bx = uint(pos.x - ref_x0_aligned) + lx4 * 4u;
         uint r0 = uint(pos.y - ref_y0 - 3) + ly;
-        for (int k = 0; k < 8; k++) {
-            uint rp = slm_u32((r0 + uint(k)) * w_u32, bx);
-            int fk = fy[k];
-            sums.x += fk * int(rp & 0xFFu);
-            sums.y += fk * int((rp >> 8u) & 0xFFu);
-            sums.z += fk * int((rp >> 16u) & 0xFFu);
-            sums.w += fk * int((rp >> 24u) & 0xFFu);
-        }
+        uint p0 = slm_u32((r0 + 0u) * w_u32, bx);
+        uint p1 = slm_u32((r0 + 1u) * w_u32, bx);
+        uint p2 = slm_u32((r0 + 2u) * w_u32, bx);
+        uint p3 = slm_u32((r0 + 3u) * w_u32, bx);
+        uint p4 = slm_u32((r0 + 4u) * w_u32, bx);
+        uint p5 = slm_u32((r0 + 5u) * w_u32, bx);
+        uint p6 = slm_u32((r0 + 6u) * w_u32, bx);
+        uint p7 = slm_u32((r0 + 7u) * w_u32, bx);
+        ivec4 sums =
+            fy0.x * ivec4(p0 & 0xFFu, (p0 >> 8u) & 0xFFu, (p0 >> 16u) & 0xFFu, p0 >> 24u) +
+            fy0.y * ivec4(p1 & 0xFFu, (p1 >> 8u) & 0xFFu, (p1 >> 16u) & 0xFFu, p1 >> 24u) +
+            fy0.z * ivec4(p2 & 0xFFu, (p2 >> 8u) & 0xFFu, (p2 >> 16u) & 0xFFu, p2 >> 24u) +
+            fy0.w * ivec4(p3 & 0xFFu, (p3 >> 8u) & 0xFFu, (p3 >> 16u) & 0xFFu, p3 >> 24u) +
+            fy1.x * ivec4(p4 & 0xFFu, (p4 >> 8u) & 0xFFu, (p4 >> 16u) & 0xFFu, p4 >> 24u) +
+            fy1.y * ivec4(p5 & 0xFFu, (p5 >> 8u) & 0xFFu, (p5 >> 16u) & 0xFFu, p5 >> 24u) +
+            fy1.z * ivec4(p6 & 0xFFu, (p6 >> 8u) & 0xFFu, (p6 >> 16u) & 0xFFu, p6 >> 24u) +
+            fy1.w * ivec4(p7 & 0xFFu, (p7 >> 8u) & 0xFFu, (p7 >> 16u) & 0xFFu, p7 >> 24u);
         for (uint b = 0u; b < 4u; b++) {
             int pv = clamp((sums[b] + 64) >> 7, 0, 255);
             int d = pv - int((src_pk >> (b * 8u)) & 0xFFu);

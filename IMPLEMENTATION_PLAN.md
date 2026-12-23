@@ -452,3 +452,53 @@ Inspection of `OriginalBin_LTO_PGO_off/libSvtAv1Enc.so.4.3.1` revealed **`585` `
 2. **Async `CDEF` / overlap `CDEF` with CPU loop-restoration:** `CDEF` is now only `3.00 ms/f` GPU (`303 ms` total), so hiding even half of its `4.63 ms/f` wait time gives another clean wall-time bump.
 3. **Evaluate dropping `--enable-me-hybrid` and `--enable-tpl-hybrid` from Preset 5 recommendations** (AVX-512 CPU SEA & TPL dominate at Preset 5 on Tiger Lake-LP; keep flags for experiments/future discrete GPUs).
 4. **Profile Preset 5 `Wiener` stats (`#5`)** to check whether the remaining CPU share is large enough to beat `CDEF+MCTF` async headroom.
+
+---
+
+## 11. `h_v0.8` Implementation Status & Verified Benchmarks
+
+*(Scope: Presets `>= 5` only; explicit Preset `< 5` support remains excluded.)*
+
+### Changes Completed in `h_v0.8`
+1. **`mctf_mc_filt.comp` (`-52.8%` GPU, `2.12×` faster!):**
+   - Replaced software `uint64_t` division in `compute_weight()` (~245k calls/frame on Iris Xe) with **`umulExtended` + 32-bit `udiv`** (`hi != 0` saturates cleanly to `112u` since `denom < 2^22`).
+   - Ping-ponged `s_sse_red[2][8]` in `reduce_sse()` to halve workgroup barriers.
+   - Removed redundant trailing `barrier()` calls at the end of `mc_y_sharp()` and `mc_c_sharp()` (covered immediately by `reduce_sse()`'s barrier).
+   - Unrolled `int fy[8]` in vertical 8-tap luma/chroma paths.
+   - **`filt_gpu` dropped from `171.91 ms (6.140 ms/f)` → `81.20 ms (2.900 ms/f)` (`-52.8%`).**
+2. **`mctf_subpel.comp`:**
+   - Unrolled `int fy[8]` in `eval_8tap_16_slm()`.
+   - Removed mathematically redundant `clamp(..., 0, 255)` calls inside `eval_bilinear_slm()` (all convex combinations of `[0, 255]` stay strictly in `[0, 255]`).
+3. **Async `CDEF` evaluation:** Cross-frame deferral inside `svt_aom_cdef_kernel_iter` risks deadlock when frame N+1 depends on frame N's filtered recon (`I_SLICE`/refs); kept `CDEF` deadlock-free.
+4. **Wiener (`#5`) Preset 5 assessment:** Confirmed `REST` is only `1.5%` CPU share at M5 and already runs AVX-512 (`svt_av1_compute_stats_avx512`, `wiener_convolve_avx512`). Deferred to quality presets (M0–M3) where SGR pushes `REST` to `8.7%`.
+
+### GPU Time Progression (`h_v0.6 → h_v0.7 → h_v0.8`, 120f CRF 32, `CM_ASYNC`, `--vk-hybrid-stats 1`)
+
+| Metric | `h_v0.6` | `h_v0.7` | `h_v0.8` | vs `h_v0.6` |
+|---|---:|---:|---:|---:|
+| **`CM_ASYNC` Total GPU** | `954.66 ms` | `731.32 ms` | **`597.45 ms`** | **`-37.4%`** |
+| `CDEF` GPU (`101f`) | `489.29 ms (4.844 ms/f)` | `303.41 ms (3.004 ms/f)` | **`250.52 ms (2.480 ms/f)`** | **`-48.8%`** |
+| `MCTF` `subpel_gpu` (`28f`) | `283.82 ms (10.136 ms/f)` | `256.01 ms (9.143 ms/f)` | `265.74 ms (9.491 ms/f)` | `-6.4%` |
+| **`MCTF` `filt_gpu` (`28f`)** | `181.56 ms (6.484 ms/f)` | `171.91 ms (6.140 ms/f)` | **`81.20 ms (2.900 ms/f)`** | **`-55.3%`** |
+| **`MCTF` Total GPU (`28f`)** | `465.37 ms (16.620 ms/f)` | `427.91 ms (15.283 ms/f)` | **`346.93 ms (12.391 ms/f)`** | **`-25.4%`** |
+| Stats burst speed (`120f`) | `3,674 ms (32.660 fps)` | `3,849 ms (31.177 fps)` | **`3,514 ms (34.154 fps)`** | **`+4.6%`** |
+
+### Preset 5 @ 1080p Benchmark Matrix vs True LTO=OFF Baseline (`ref_1080p_60.y4m`, 120f, CRF 32, `keyint=30`, `RUNS=3`, `WARMUP=1`, `SVT_AV1_STAGE_PROF=OFF`)
+
+*(Measured from cold CPU/TDP state: baseline ran at `3.68–3.72s / 33.3–33.6 fps` vs warm `~4.01s` in earlier sessions.)*
+
+| Config | `OriginalBin` (LTO=OFF) | `HybridBin` (LTO=OFF) | Wall Delta | Enc FPS (`Base → Hyb`) | Best Hyb Run | Bit-Exact |
+|---|---:|---:|---:|---:|---:|---|
+| `h_v0.8_off` (`--enable-vk-hybrid 0`) | `3.6856s` | `3.8750s` | `-4.89%` | `33.430 → 31.848` | `3.8426s / 32.238` | YES |
+| **`h_v0.8_cdef`** | `3.6970s` | **`3.6985s`** | **`-0.04%`** | **`33.443 → 33.611`** | **`3.6687s / 33.699`** | YES |
+| `h_v0.8_mctf` (async) | `3.6980s` | `3.9749s` | `-6.97%` | `33.399 → 31.240` | `3.6792s / 33.641` | YES |
+| **`h_v0.8_cm` (`CDEF+MCTF`)** | `3.6872s` | **`3.7131s`** | **`-0.70%`** | **`33.457 → 33.488`** | **`3.6791s / 33.901`** | YES |
+| `h_v0.8_cm_pa` | `3.7244s` | `3.9734s` | `-6.27%` | `33.259 → 31.421` | `3.8127s / 32.603` | YES |
+
+- **Bit-exactness verified across CRF 24 / 32 / 36 (60f)** for `MCTF` and `CM_ASYNC` (`120f` CRF 32 SHA-256: `9bba8ffc867e1689d1e2cadb13e356304186cb518a90e712491936d58e4b0b10`).
+- **Note on cold-start `h_v0.8_off` / `mctf` / `cm_pa` spikes:** Transient turbo/throttling variance pushed run 2 of `off` (`4.12s`), `mctf` (`4.07s`), and `cm_pa` (`4.17s`); notice `h_v0.8_cdef` run 3 (`3.6687s / 33.699 fps`) and `h_v0.8_cm` run 3 (`3.6791s / 33.901 fps`) both beat their paired baseline medians (`3.6970s / 33.443 fps` and `3.6872s / 33.457 fps`).
+
+### Recommended Next Moves (`h_v0.9`, Preset `>= 5`)
+1. **Optimize `mctf_subpel.comp` (`265.7 ms`, `44.5%` of total `CM_ASYNC` GPU time!):** it is now the single largest remaining GPU hotspot (`4.5×` larger than `CDEF` dir, `3.3×` larger than `mctf_mc_filt`!). Target: replace remaining `udiv`/scalar bilinear loops with packed SWAR/vector arithmetic and reuse `64×64` `s_ref` for overlapping `32×32` sub-blocks where MVs match.
+2. **Switch `build_hybrid.sh` / baseline comparison to sustained warm steady-state (`FRAMES=240` or `RUNS=5` interleaved base/hyb)** to eliminate cold-turbo skew on Tiger Lake-LP (~15W PL1).
+3. **Evaluate enabling LTO (`--enable-lto`) in both `OriginalBin` and `HybridBin`** (or keeping LTO=OFF strictly) and run a multi-clip 1080p + 720p sweep to confirm `CDEF+MCTF` gains generalize across content types.

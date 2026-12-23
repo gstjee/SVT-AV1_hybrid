@@ -54,7 +54,8 @@ layout(std140, binding = 9) uniform Luts {
 
 shared int  s_im_y[23 * 16];
 shared int  s_im_c[15 * 8];
-shared uint s_sse_red[8];
+shared uint s_sse_red[2][8];
+uint g_sse_par = 0u;
 
 ivec2 unpack_mv_u(uint packed) {
     return ivec2(bitfieldExtract(int(packed), 0, 16), bitfieldExtract(int(packed), 16, 16));
@@ -71,21 +72,26 @@ uint sqrt_fast(uint x) {
 
 uint compute_weight(uint win_err_fp8, uint blk_err_fp8, uint d_factor_fp8, uint decay_eff) {
     uint combined_fp8 = (win_err_fp8 * 5u + blk_err_fp8) / 6u;
-    uint64_t avg_err_fp10 = uint64_t(combined_fp8 >> 3u) * uint64_t(d_factor_fp8 >> 3u);
+    uint a     = combined_fp8 >> 3u;
+    uint b     = d_factor_fp8 >> 3u;
     uint denom = max(decay_eff >> 10u, 1u);
-    uint scaled_diff16 = uint(min(avg_err_fp10 / uint64_t(denom), uint64_t(112u)));
+    uint hi, lo;
+    umulExtended(a, b, hi, lo);
+    // Avoid software udiv64 on Iris Xe: if hi != 0, product >= 2^32 > 112 * denom (since denom < 2^22).
+    uint scaled_diff16 = (hi != 0u) ? 112u : min(lo / denom, 112u);
     uint ev = luts.expf_v[scaled_diff16 >> 2u][scaled_diff16 & 3u];
     return (ev * 1000u) >> 16u;
 }
 
 uint reduce_sse(uint lsse) {
     uint sg_id = gl_SubgroupID;
+    uint par   = g_sse_par;
+    g_sse_par ^= 1u;
     uint sq = subgroupAdd(lsse);
-    if (subgroupElect()) s_sse_red[sg_id] = sq;
+    if (subgroupElect()) s_sse_red[par][sg_id] = sq;
     barrier();
     uint tot = 0u;
-    for (uint s = 0u; s < gl_NumSubgroups; s++) tot += s_sse_red[s];
-    barrier();
+    for (uint s = 0u; s < gl_NumSubgroups; s++) tot += s_sse_red[par][s];
     return tot;
 }
 
@@ -154,17 +160,24 @@ uvec4 mc_y_sharp(uint64_t ref_bda, ivec2 pos, ivec2 sp, uint ly, uint lx4) {
     } else if (sp.x == 0 && sp.y != 0) {
         ivec4 fy0 = luts.k_sharp[sp.y * 2];
         ivec4 fy1 = luts.k_sharp[sp.y * 2 + 1];
-        int fy[8] = int[8](fy0.x, fy0.y, fy0.z, fy0.w, fy1.x, fy1.y, fy1.z, fy1.w);
-        ivec4 sums = ivec4(0);
         uint base = uint(pc.pad_y + pos.y + int(ly) - 3) * stride + uint(pc.pad_y + pos.x + int(lx4 * 4u));
-        for (int k = 0; k < 8; k++) {
-            uint rp = load_u32_buf(ref_y, base + uint(k) * stride);
-            int fk = fy[k];
-            sums.x += fk * int(rp & 0xFFu);
-            sums.y += fk * int((rp >> 8u) & 0xFFu);
-            sums.z += fk * int((rp >> 16u) & 0xFFu);
-            sums.w += fk * int((rp >> 24u) & 0xFFu);
-        }
+        uint r0 = load_u32_buf(ref_y, base + 0u * stride);
+        uint r1 = load_u32_buf(ref_y, base + 1u * stride);
+        uint r2 = load_u32_buf(ref_y, base + 2u * stride);
+        uint r3 = load_u32_buf(ref_y, base + 3u * stride);
+        uint r4 = load_u32_buf(ref_y, base + 4u * stride);
+        uint r5 = load_u32_buf(ref_y, base + 5u * stride);
+        uint r6 = load_u32_buf(ref_y, base + 6u * stride);
+        uint r7 = load_u32_buf(ref_y, base + 7u * stride);
+        ivec4 sums =
+            fy0.x * ivec4(r0 & 0xFFu, (r0 >> 8u) & 0xFFu, (r0 >> 16u) & 0xFFu, r0 >> 24u) +
+            fy0.y * ivec4(r1 & 0xFFu, (r1 >> 8u) & 0xFFu, (r1 >> 16u) & 0xFFu, r1 >> 24u) +
+            fy0.z * ivec4(r2 & 0xFFu, (r2 >> 8u) & 0xFFu, (r2 >> 16u) & 0xFFu, r2 >> 24u) +
+            fy0.w * ivec4(r3 & 0xFFu, (r3 >> 8u) & 0xFFu, (r3 >> 16u) & 0xFFu, r3 >> 24u) +
+            fy1.x * ivec4(r4 & 0xFFu, (r4 >> 8u) & 0xFFu, (r4 >> 16u) & 0xFFu, r4 >> 24u) +
+            fy1.y * ivec4(r5 & 0xFFu, (r5 >> 8u) & 0xFFu, (r5 >> 16u) & 0xFFu, r5 >> 24u) +
+            fy1.z * ivec4(r6 & 0xFFu, (r6 >> 8u) & 0xFFu, (r6 >> 16u) & 0xFFu, r6 >> 24u) +
+            fy1.w * ivec4(r7 & 0xFFu, (r7 >> 8u) & 0xFFu, (r7 >> 16u) & 0xFFu, r7 >> 24u);
         return uvec4(clamp((sums + 64) >> 7, 0, 255));
     } else {
         ivec2 pkx = get_pk_sharp(sp.x);
@@ -197,7 +210,7 @@ uvec4 mc_y_sharp(uint64_t ref_bda, ivec2 pos, ivec2 sp, uint ly, uint lx4) {
                 fy1.z * s_im_y[(ly + 6u) * 16u + c] + fy1.w * s_im_y[(ly + 7u) * 16u + c];
             outp[b] = uint(clamp(((sum + 1024) >> 11) - 384, 0, 255));
         }
-        barrier();
+        // No trailing barrier needed: caller immediately enters reduce_sse() barrier before next ref iteration.
         return outp;
     }
 }
@@ -220,13 +233,20 @@ uint mc_c_sharp(uint64_t ref_bda, ivec2 pos, ivec2 sp, uint cy, uint cx) {
     } else if (sp.x == 0 && sp.y != 0) {
         ivec4 fy0 = luts.k_sharp[sp.y * 2];
         ivec4 fy1 = luts.k_sharp[sp.y * 2 + 1];
-        int fy[8] = int[8](fy0.x, fy0.y, fy0.z, fy0.w, fy1.x, fy1.y, fy1.z, fy1.w);
         uint base = uint(pc.pad_c + pos.y + int(cy) - 3) * stride + uint(pc.pad_c + pos.x + int(cx));
-        int sum = 0;
-        for (int k = 0; k < 8; k++) {
-            uint off = base + uint(k) * stride;
-            sum += fy[k] * int((ref_c.d[off >> 2u] >> ((off & 3u) * 8u)) & 0xFFu);
-        }
+        uint o0 = base;               uint o1 = base + stride;
+        uint o2 = base + stride * 2u; uint o3 = base + stride * 3u;
+        uint o4 = base + stride * 4u; uint o5 = base + stride * 5u;
+        uint o6 = base + stride * 6u; uint o7 = base + stride * 7u;
+        int sum =
+            fy0.x * int((ref_c.d[o0 >> 2u] >> ((o0 & 3u) * 8u)) & 0xFFu) +
+            fy0.y * int((ref_c.d[o1 >> 2u] >> ((o1 & 3u) * 8u)) & 0xFFu) +
+            fy0.z * int((ref_c.d[o2 >> 2u] >> ((o2 & 3u) * 8u)) & 0xFFu) +
+            fy0.w * int((ref_c.d[o3 >> 2u] >> ((o3 & 3u) * 8u)) & 0xFFu) +
+            fy1.x * int((ref_c.d[o4 >> 2u] >> ((o4 & 3u) * 8u)) & 0xFFu) +
+            fy1.y * int((ref_c.d[o5 >> 2u] >> ((o5 & 3u) * 8u)) & 0xFFu) +
+            fy1.z * int((ref_c.d[o6 >> 2u] >> ((o6 & 3u) * 8u)) & 0xFFu) +
+            fy1.w * int((ref_c.d[o7 >> 2u] >> ((o7 & 3u) * 8u)) & 0xFFu);
         return uint(clamp((sum + 64) >> 7, 0, 255));
     } else {
         ivec2 pkx = get_pk_sharp(sp.x);
@@ -247,7 +267,7 @@ uint mc_c_sharp(uint64_t ref_bda, ivec2 pos, ivec2 sp, uint cy, uint cx) {
             fy0.z * s_im_c[(cy + 2u) * 8u + cx] + fy0.w * s_im_c[(cy + 3u) * 8u + cx] +
             fy1.x * s_im_c[(cy + 4u) * 8u + cx] + fy1.y * s_im_c[(cy + 5u) * 8u + cx] +
             fy1.z * s_im_c[(cy + 6u) * 8u + cx] + fy1.w * s_im_c[(cy + 7u) * 8u + cx];
-        barrier();
+        // No trailing barrier needed: caller immediately enters reduce_sse() barrier before next call.
         return uint(clamp(((sum + 1024) >> 11) - 384, 0, 255));
     }
 }
