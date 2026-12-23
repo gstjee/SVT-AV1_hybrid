@@ -53,6 +53,7 @@ set(all_files
     encodetxb_avx512.c
     highbd_fwd_txfm_AVX512.c
     lowbd_fwd_txfm2d_avx512.c
+    lowbd_fwd_txfm_small_avx512.c
     highbd_intra_pred_avx512.c
     intra_pred_avx512.c
     highbd_inv_txfm_avx512.c

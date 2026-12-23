@@ -233,10 +233,16 @@ void svt_aom_enable_avx512_tx_opt(EbCpuFlags flags) {
     flags &= svt_aom_get_cpu_flags_to_use();
     if ((flags & (EB_CPU_FLAGS_AVX512BW | EB_CPU_FLAGS_AVX512VL)) ==
         (EB_CPU_FLAGS_AVX512BW | EB_CPU_FLAGS_AVX512VL)) {
-        svt_aom_quantize_b        = svt_aom_quantize_b_avx512;
-        svt_av1_quantize_fp       = svt_av1_quantize_fp_avx512;
-        svt_av1_quantize_fp_32x32 = svt_av1_quantize_fp_32x32_avx512;
-        svt_av1_quantize_fp_64x64 = svt_av1_quantize_fp_64x64_avx512;
+        svt_aom_quantize_b                  = svt_aom_quantize_b_avx512;
+        svt_av1_quantize_fp                 = svt_av1_quantize_fp_avx512;
+        svt_av1_quantize_fp_32x32           = svt_av1_quantize_fp_32x32_avx512;
+        svt_av1_quantize_fp_64x64           = svt_av1_quantize_fp_64x64_avx512;
+        svt_aom_satd                        = svt_aom_satd_avx512;
+        svt_av1_block_error                 = svt_av1_block_error_avx512;
+        svt_av1_fwd_txfm2d_8x8              = svt_av1_fwd_txfm2d_8x8_avx512;
+        svt_av1_fwd_txfm2d_8x16             = svt_av1_fwd_txfm2d_8x16_avx512;
+        svt_av1_fwd_txfm2d_16x8             = svt_av1_fwd_txfm2d_16x8_avx512;
+        svt_av1_get_nz_map_contexts_2d_rows = svt_av1_get_nz_map_contexts_2d_rows_avx512;
     }
     svt_release_mutex(rtcd_init_mutex);
 #else

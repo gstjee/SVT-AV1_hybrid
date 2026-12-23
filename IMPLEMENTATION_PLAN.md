@@ -643,3 +643,47 @@ All 6/6 tested clip/CRF combinations matched SHA-256 identically:
 1. **Native AVX-512 `fwd_txfm2d_8x8` (and `8x16`/`16x8`):** `TX_8X8` is `48.5%` of `testsrc2` and `25.5%` of `H_10s` `TX_DEF` calls and currently has NO AVX-512 kernel.
 2. **Optimize `svt_av1_optimize_b` (`Q_OPTB`):** `3.35M`/`1.13M` calls (`5.7%`/`10.2%` of total CPU) — audit `encodetxb_avx512.c` / `encodetxb_avx2.c` for missing AVX-512 paths or hot inner loops.
 3. **Investigate `MD_MDS3` (`19.2%`/`24.8%`) and `MD_MDS0` (`12.8%`/`11.4%`)** inside `MD_PD1` for native AVX-512 or algorithmic zero-change fast paths.
+
+---
+
+## 15. `h_v1.2` Native Lowbd `int16` Transforms + AVX-512 `nz_ctx` / `satd` / `block_error`
+
+*(Scope: Preset 5 @ 1080p, LTO=OFF, PGO=OFF, `SVT_AV1_STAGE_PROF=OFF`, 100% bit-exact.)*
+
+### Audit Findings
+- `svt_av1_fwd_txfm2d_{8x8,8x16,16x8}_avx2` live in `highbd_fwd_txfm_avx2.c` and ran **32-bit `int32` `mullo_epi32`** even on 8-bit content (all 16 `tx_type`s for `8x8`). Mathematically bounded `int16` peak across all 16 `tx_type`s of `8x8` for `[-255, 255]` is `<= 22,378` (`DCT_DCT`: `16,321` < `32,767`).
+- `svt_av1_get_nz_map_contexts_2d_rows` (`svt_av1_optimize_b`), `svt_aom_satd` (called inside `MD_MDS0` TX-type search & TPL), and `svt_av1_block_error` were all **AVX2-only** (`aom_dsp_rtcd.c`).
+
+### Changes Completed in `h_v1.2`
+1. **Added [lowbd_fwd_txfm_small_avx512.c](Source/Lib/ASM_AVX512/lowbd_fwd_txfm_small_avx512.c)** (compiled in `ASM_AVX512` for zero AVX2↔AVX-512 transition penalty; `bd > 8` falls back to `*_avx2`):
+   - `svt_av1_fwd_txfm2d_8x8_avx512`: all 16 `tx_type`s in `int16` (`madd_epi16` + `rs13`, `shift={2,-1,0}`, `cos_bit=13`).
+   - `svt_av1_fwd_txfm2d_8x16_avx512` & `svt_av1_fwd_txfm2d_16x8_avx512`: `DCT_DCT` in `int16` (`shift={2,-2,0}`, `NEW_SQRT2=5793`, `NEW_SQRT2_BITS=12`); `fdct8_x16` transforms all 16 rows/cols in parallel.
+2. **Added `svt_av1_get_nz_map_contexts_2d_rows_avx512`** in `Source/Lib/ASM_AVX512/encodetxb_avx512.c`:
+   - Single-ZMM 8-row path for `width == 8` (`height >= 8`), 4 rows/iter for `width == 16`, 2 rows/iter for `width == 32`, and full 64-wide row for `width == 64`.
+3. **Added `svt_aom_satd_avx512` (16 int32/iter) and `svt_av1_block_error_avx512` (32 coeffs/iter, zero-permute `packs_epi32` order)** in `Source/Lib/ASM_AVX512/av1_quantize_avx512.c`.
+4. **Wired all 10 `*_avx512` bindings into `svt_aom_enable_avx512_tx_opt()`** (still gated by `--enable-avx512-tx-opt 0|1`, default `0`, bumped `SVT_AV1_HYBRID_VERSION` to `"h_v1.2"`). Verified `0` `lto_priv` and `0` `vk_stage_prof` symbols.
+
+### Bit-Exact Verification (vs `OriginalBin_LTO_PGO_off`, Preset 5)
+All 6/6 tested clip/CRF combinations matched SHA-256 identically:
+- `H_10s.y4m` (251f, CRF 34, default keyint): `be178d39abd6ba73498c3a24dfc5362c57c0b8a63fb73b833a148030c3440343` (`2,561,893 B`)
+- `testsrc2_1080p_60.y4m` (60f, CRF 34, default keyint): `a1cb40ac247974b8381aee2e019d4e9eb17e2517bc96ccc49b8b08e683ef6b4b` (`1,305,311 B`)
+- `testsrc2_1080p_60.y4m` (CRF 18 / 50, `--keyint 30`) and `H_10s.y4m` (CRF 12 / 55, `-n 60`): PASS
+
+### Interleaved Benchmarks (Preset 5, CRF 34, default keyint, `WARMUP=2`, `RUNS=4`)
+
+| Clip | Flags | Wall (Base -> Hyb) | Wall Delta | FPS Delta | User CPU (Base -> Hyb) | User Delta | CPU% | MHz |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| `H_10s.y4m` | `--enable-avx512-tx-opt 0` | `7.870->7.880s` | `-0.13%` | `-0.10%` | `49.35->49.31s` | `-0.06%` | `637->634%` | `2736->2690` |
+| `H_10s.y4m` | **`--enable-avx512-tx-opt 1`** | **`7.885->7.800s`** | **`+1.09%`** | **`+1.27%`** | **`49.51->48.70s`** | **`-1.64%` (`-0.81s`)** | `636->635%` | `2734->2714` |
+| `testsrc2_1080p_60.y4m` | `--enable-avx512-tx-opt 0` | `2.260->2.220s` | `+1.80%` | `+2.25%` | `10.99->10.95s` | `-0.41%` | `505->509%` | `2780->2772` |
+| `testsrc2_1080p_60.y4m` | **`--enable-avx512-tx-opt 1`** | **`2.250->2.195s`** | **`+2.51%`** | **`+3.15%`** | **`11.00->10.74s`** | **`-2.32%` (`-0.26s`)** | `504->504%` | `2839->2749` |
+
+- **Progression (`h_v1.0` → `h_v1.2`):**
+  - `H_10s.y4m`: `user -0.83% (-0.40s)` → **`-1.64% (-0.81s)`** (`2×` CPU saved, 4/4 rounds faster, 0 outliers); wall flipped to **`+1.09%` / `+1.27%` fps**.
+  - `testsrc2_1080p_60.y4m`: `user -1.42% (-0.14s)` → **`-2.32% (-0.26s)`** (4/4 rounds faster, 0 outliers); wall **`+2.51%` / `+3.15%` fps**.
+  - Note: baseline raw run speed was ~`7.88s` (vs `7.26s` in `h_v1.1` session) due to ambient CPU load/thermal state, which is why our interleaved `B->H`/`H->B` protocol and `OFF` controls (`-0.06%` / `-0.41%` user) keep the comparison trustworthy.
+
+### Recommended Next Moves (`h_v1.3`, Preset 5 @ 1080p)
+1. **Expand lowbd `int16` transforms to `4x8`, `8x4`, `4x16`, `16x4`, `8x32`, `32x8` + `16x8`/`8x16` non-DCT (`ADST`/`FLIPADST`/`IDTX`):** `TX_RECT` is `26.2%` of all `H_10s.y4m` transform calls and all 6 sizes still run `int32` AVX2.
+2. **Lowbd `int16` AVX2/AVX-512 for `fwd_txfm2d_16x16_N4` and `32x32_N4` (`TX_N4`: `672k` calls on `H_10s`)** — currently still `int32` AVX2 (`aom_dsp_rtcd.c:582,588`).
+3. **Add `svt_av1_get_nz_map_contexts_avx512`** (full non-2D/entropy-coding path) and check **`sub_pixel_variance` / `sad` (`4x4..32x32`)** for missing AVX-512 / AVX-512VNNI wins inside `MD_PD1`.

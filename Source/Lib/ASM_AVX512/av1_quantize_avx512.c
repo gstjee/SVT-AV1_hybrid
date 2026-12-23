@@ -666,4 +666,71 @@ void svt_aom_quantize_b_avx512(const TranLow* coeff_ptr, intptr_t n_coeffs, cons
     *eob_ptr                 = eob32_max > eob_out ? eob32_max : eob_out;
 }
 
+int svt_aom_satd_avx512(const TranLow* coeff, int length) {
+    __m512i accum = _mm512_setzero_si512();
+    int     i     = 0;
+    for (; i + 16 <= length; i += 16) {
+        accum = _mm512_add_epi32(accum, _mm512_abs_epi32(_mm512_loadu_si512((const __m512i*)(coeff + i))));
+    }
+    int sum = _mm512_reduce_add_epi32(accum);
+    if (i + 8 <= length) {
+        __m256i a = _mm256_abs_epi32(_mm256_loadu_si256((const __m256i*)(coeff + i)));
+        __m128i s = _mm_add_epi32(_mm256_castsi256_si128(a), _mm256_extracti128_si256(a, 1));
+        s         = _mm_add_epi32(s, _mm_srli_si128(s, 8));
+        s         = _mm_add_epi32(s, _mm_srli_si128(s, 4));
+        sum += _mm_cvtsi128_si32(s);
+        i += 8;
+    }
+    for (; i < length; i++) {
+        sum += coeff[i] < 0 ? -coeff[i] : coeff[i];
+    }
+    return sum;
+}
+
+int64_t svt_av1_block_error_avx512(const TranLow* coeff, const TranLow* dqcoeff, intptr_t block_size, int64_t* ssz) {
+    __m512i       sse_acc = _mm512_setzero_si512();
+    __m512i       ssz_acc = _mm512_setzero_si512();
+    const __m512i zero    = _mm512_setzero_si512();
+    intptr_t      i       = 0;
+
+    // Zero-permute packs_epi32 order is valid because sum-of-squares is symmetric.
+    for (; i + 32 <= block_size; i += 32) {
+        const __m512i c   = read_coeff_32_packed(coeff + i);
+        const __m512i dqc = read_coeff_32_packed(dqcoeff + i);
+        const __m512i dif = _mm512_sub_epi16(dqc, c);
+        const __m512i ds2 = _mm512_madd_epi16(dif, dif);
+        const __m512i cs2 = _mm512_madd_epi16(c, c);
+        sse_acc           = _mm512_add_epi64(sse_acc, _mm512_unpacklo_epi32(ds2, zero));
+        sse_acc           = _mm512_add_epi64(sse_acc, _mm512_unpackhi_epi32(ds2, zero));
+        ssz_acc           = _mm512_add_epi64(ssz_acc, _mm512_unpacklo_epi32(cs2, zero));
+        ssz_acc           = _mm512_add_epi64(ssz_acc, _mm512_unpackhi_epi32(cs2, zero));
+    }
+    int64_t sse = _mm512_reduce_add_epi64(sse_acc);
+    int64_t s_z = _mm512_reduce_add_epi64(ssz_acc);
+    if (i + 16 <= block_size) {
+        const __m256i z256 = _mm256_setzero_si256();
+        const __m256i c = _mm256_packs_epi32(_mm256_loadu_si256((const __m256i*)(coeff + i)),
+                                             _mm256_loadu_si256((const __m256i*)(coeff + i + 8)));
+        const __m256i d = _mm256_packs_epi32(_mm256_loadu_si256((const __m256i*)(dqcoeff + i)),
+                                             _mm256_loadu_si256((const __m256i*)(dqcoeff + i + 8)));
+        const __m256i dif = _mm256_sub_epi16(d, c);
+        const __m256i ds2 = _mm256_madd_epi16(dif, dif);
+        const __m256i cs2 = _mm256_madd_epi16(c, c);
+        __m256i       sa = _mm256_add_epi64(_mm256_unpacklo_epi32(ds2, z256), _mm256_unpackhi_epi32(ds2, z256));
+        __m256i       ca = _mm256_add_epi64(_mm256_unpacklo_epi32(cs2, z256), _mm256_unpackhi_epi32(cs2, z256));
+        sa               = _mm256_add_epi64(sa, _mm256_srli_si256(sa, 8));
+        ca               = _mm256_add_epi64(ca, _mm256_srli_si256(ca, 8));
+        sse += _mm_cvtsi128_si64(_mm_add_epi64(_mm256_castsi256_si128(sa), _mm256_extracti128_si256(sa, 1)));
+        s_z += _mm_cvtsi128_si64(_mm_add_epi64(_mm256_castsi256_si128(ca), _mm256_extracti128_si256(ca, 1)));
+        i += 16;
+    }
+    for (; i < block_size; i++) {
+        const int64_t diff = dqcoeff[i] - coeff[i];
+        sse += diff * diff;
+        s_z += (int64_t)coeff[i] * coeff[i];
+    }
+    *ssz = s_z;
+    return sse;
+}
+
 #endif // EN_AVX512_SUPPORT

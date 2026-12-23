@@ -771,7 +771,7 @@ ConfigDescription config_entry_hybrid[] = {
     {ENABLE_WARP_HYBRID_TOKEN, "Offload warped motion affine batch eval to Vulkan iGPU [stub], default is 0 [0-1]"},
     {ENABLE_POST_HYBRID_TOKEN, "Offload format convert/super-res/metrics to Vulkan iGPU [stub], default is 0 [0-1]"},
     {VK_HYBRID_STATS_TOKEN, "Print per-stage Vulkan GPU timings & dispatch stats, default is 0 [0-1]"},
-    {ENABLE_AVX512_TX_OPT_TOKEN, "Enable native AVX-512BW/VL quantize kernels (bit-exact 8-bit), default is 0 [0-1]"},
+    {ENABLE_AVX512_TX_OPT_TOKEN, "Enable native AVX-512BW/VL quantize, 8x8/8x16/16x8 txfm, nz_ctx, block_error & satd (bit-exact 8-bit), default is 0 [0-1]"},
     {NULL, NULL}};
 
 ConfigDescription config_entry_options[] = {
