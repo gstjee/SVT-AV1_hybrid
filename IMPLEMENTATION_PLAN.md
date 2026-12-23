@@ -804,4 +804,26 @@ All 6/6 SHA-256 matched on the first try:
 | **`h_v1.5_spv_only` (kept: 12 spv)** | **`testsrc2`** | **`2.260->2.200s`** | **`+2.73%`** | **`+2.98%`** | **`11.17->10.94s`** | **`-2.06%`** | `508->514%` |
 
 - **Takeaway:** Upgrading `sub_pixel_variance{16x*, 8x*, 4x*}` delivered our **best `testsrc2` result yet** (`+2.73%` wall, `+2.98%` FPS, `-2.06%` user CPU) and preserved `-2.18%` (`-1.08s`) user CPU on `H_10s.y4m` across 4/4 rounds.
-- **Next recommended batch:** **Batch B (`Q_OPTB` / `svt_av1_optimize_b` scalar inner loops in `full_loop.c`, `5.7%–10.2%` of total Preset 5 CPU)** or **Batch C (pure-CPU AVX-512 `MCTF`, `7.0%` CPU)** — both attack much larger remaining slices than leaf RTCD kernels.
+- **Next recommended batch:** **Batch B (`Q_OPTB` / `svt_av1_optimize_b` in `full_loop.c`, `5.7%–10.2%` of total Preset 5 CPU)** or **Batch C (pure-CPU AVX-512 `MCTF`, `7.0%` CPU)** — both attack much larger remaining slices than leaf RTCD kernels.
+
+---
+
+## 19. Batch B Experiment (`h_v1.6` Attempt — Reverted)
+
+*(Scope: Preset 5 @ 1080p, LTO=OFF, PGO=OFF, `SVT_AV1_STAGE_PROF=OFF`, 100% bit-exact.)*
+
+### What Was Tested
+- Implemented `svt_av1_optimize_b_simple_2d_avx512` in `Source/Lib/ASM_AVX512/encodetxb_avx512.c`: 16-wide `_mm512_i32gather_epi32` zero-skip + branchy `qc == 0` / `abs_qc == 1` / `abs_qc >= 2` processing inside `UPDATE_COEFF_SIMPLE_LOOP(TX_CLASS_2D, nz_ctx)`.
+- **Bit-exactness:** 6/6 SHA-256 PASS on first compile (`H_10s` CRF 12/34/55, `testsrc2` CRF 18/34/50).
+
+### Why It Was Reverted (Interleaved Benchmarks, Preset 5, CRF 34, `WARMUP=2`, `RUNS=4`)
+
+| Variant | Clip | Wall (Base -> Hyb) | Wall Delta | FPS Delta | User CPU (Base -> Hyb) | User Delta |
+|---|---|---:|---:|---:|---:|---:|
+| **`h_v1.5` (kept)** | `H_10s.y4m` | `7.455->7.455s` | `+0.00%` | `+0.07%` | **`49.48->48.40s`** | **`-2.18%`** |
+| `h_v1.6_optb` (reverted) | `H_10s.y4m` | `7.860->7.815s` | `+0.58%` | `+0.63%` | `49.74->49.28s` | `-0.92%` |
+| **`h_v1.5` (kept)** | `testsrc2` | **`2.260->2.200s`** | **`+2.73%`** | **`+2.98%`** | **`11.17->10.94s`** | **`-2.06%`** |
+| `h_v1.6_optb` (reverted) | `testsrc2` | `2.210->2.215s` | `-0.23%` | `-0.66%` | `10.98->11.09s` | `+0.96%` |
+
+- **Root cause:** On Tiger Lake-LP, `_mm512_i32gather_epi32` (re-gathering overlapping 16-element windows around sparse non-zeros) plus replacing SVT-AV1's already-branchless `abs(qc) <= 1` path with a branchy `qc == 0` check caused **gather latency + branch misprediction overhead** exceeding the skipped `RDCOST` multiplies.
+- **Action:** Reverted source & `HybridBin/` cleanly back to `h_v1.5` (`2e1da6c`); kept benchmark log in `tools/hybrid_bench/results.tsv`.
