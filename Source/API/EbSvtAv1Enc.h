@@ -1131,6 +1131,7 @@ typedef struct EbSvtAv1EncConfiguration {
     bool enable_post_hybrid;
     bool enable_tpl_hybrid;
     bool vk_hybrid_stats;
+    bool enable_avx512_tx_opt;
 
     // clang-format off
     /* Add 128 Byte Padding to Struct to avoid changing the size of the public configuration struct */
@@ -1146,12 +1147,12 @@ typedef struct EbSvtAv1EncConfiguration {
         - sizeof(uint8_t) // fast_decode_user_opts
         - sizeof(uint8_t) // roi_map_block_size
         - sizeof(bool) // sb_rate_control
-        - sizeof(bool) * 13 // Vulkan hybrid offload flags
+        - sizeof(bool) * 14 // Vulkan hybrid offload + AVX-512 opt flags
     ];
     // clang-format on
 } EbSvtAv1EncConfiguration;
 
-#define SVT_AV1_HYBRID_VERSION "h_v1.0"
+#define SVT_AV1_HYBRID_VERSION "h_v1.1"
 
 /**
  * Returns a string containing "v$tag-$commit_count-g$hash${dirty:+-dirty}"

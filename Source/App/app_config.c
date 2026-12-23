@@ -231,6 +231,7 @@
 #define ENABLE_WARP_HYBRID_TOKEN "--enable-warp-hybrid"
 #define ENABLE_POST_HYBRID_TOKEN "--enable-post-hybrid"
 #define VK_HYBRID_STATS_TOKEN "--vk-hybrid-stats"
+#define ENABLE_AVX512_TX_OPT_TOKEN "--enable-avx512-tx-opt"
 
 static EbErrorType validate_error(EbErrorType err, const char* token, const char* value) {
     switch (err) {
@@ -770,6 +771,7 @@ ConfigDescription config_entry_hybrid[] = {
     {ENABLE_WARP_HYBRID_TOKEN, "Offload warped motion affine batch eval to Vulkan iGPU [stub], default is 0 [0-1]"},
     {ENABLE_POST_HYBRID_TOKEN, "Offload format convert/super-res/metrics to Vulkan iGPU [stub], default is 0 [0-1]"},
     {VK_HYBRID_STATS_TOKEN, "Print per-stage Vulkan GPU timings & dispatch stats, default is 0 [0-1]"},
+    {ENABLE_AVX512_TX_OPT_TOKEN, "Enable native AVX-512BW/VL quantize kernels (bit-exact 8-bit), default is 0 [0-1]"},
     {NULL, NULL}};
 
 ConfigDescription config_entry_options[] = {
@@ -1148,6 +1150,7 @@ ConfigEntry config_entry[] = {
     {ENABLE_WARP_HYBRID_TOKEN, "EnableWarpHybrid", set_cfg_generic_token},
     {ENABLE_POST_HYBRID_TOKEN, "EnablePostHybrid", set_cfg_generic_token},
     {VK_HYBRID_STATS_TOKEN, "VkHybridStats", set_cfg_generic_token},
+    {ENABLE_AVX512_TX_OPT_TOKEN, "EnableAvx512TxOpt", set_cfg_generic_token},
 
     // Options
     {INPUT_FILE_TOKEN, "InputFile", set_cfg_input_file},

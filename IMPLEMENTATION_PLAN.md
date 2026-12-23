@@ -602,3 +602,44 @@ Inspection of `OriginalBin_LTO_PGO_off/libSvtAv1Enc.so.4.3.1` revealed **`585` `
 1. **Add adaptive active-FB gating for `CDEF`** (e.g., fall back to CPU when `active_fbs > 128`) so heavy frames like `H_10s.y4m` (`185.2` active FBs/f) avoid TDP contention with async `MCTF`.
 2. **Run a Preset 5–8 sweep on `H_10s.y4m`** to pinpoint where Iris Xe crosses over to sustained larger gains.
 3. **Evaluate enabling LTO consistently** on both `OriginalBin` and `HybridBin` if shipping production builds.
+
+---
+
+## 14. `h_v1.1` Pivot — Native AVX-512BW/VL Quantize Kernels (Preset 5 @ 1080p)
+
+*(Scope: Preset 5 @ 1080p, LTO=OFF, PGO=OFF, `SVT_AV1_STAGE_PROF=OFF`. Interleaved `B->H`/`H->B` benchmarks proved Vulkan iGPU offload on Iris Xe hits hard Amdahl/bus/thermal limits at Preset 5: `MD_ENCDEC` = `76.5%` / `81.9%`, max removable `CDEF+MCTF` = `5.67%` / `4.30%`, `MCTF`↔`ME_PAME` LLC/LPDDR4x collision, and `PL1=22W` / `91°C` thermal ceiling.)*
+
+### Changes Completed in `h_v1.1`
+1. **Added native AVX-512BW/VL low-bitdepth quantizer kernels (`Source/Lib/ASM_AVX512/av1_quantize_avx512.c`):**
+   - `svt_av1_quantize_fp_avx512`, `svt_av1_quantize_fp_32x32_avx512`, `svt_av1_quantize_fp_64x64_avx512`: **32 int16 coeffs/iter** (`2×` AVX2 width) using a zero-permute `packs_epi32` order (`unpacklo`/`unpackhi` widen on store; `iscan` permuted by `{0,4,1,5,2,6,3,7}` only inside the nonzero-`dq` branch), plus a 256-bit EVEX path for `TX_4X4` (`n_coeffs == 16`) and odd-16 tails.
+   - `svt_aom_quantize_b_avx512`: first 16 coeffs on **16-wide int32 AVX-512** (completes `TX_4X4` in 1 iteration), bulk `log_scale == 0` on **32-wide int16 AVX-512**, and `log_scale > 0` on **16-wide int32 AVX-512** (`2×` AVX2 width).
+   - Exact `_mm512_sign_epi16` opmask replacement handles `c == 0 && thr == -1` verbatim.
+2. **CLI toggle & versioning (`SVT_AV1_HYBRID_VERSION = "h_v1.1"`):**
+   - Added `--enable-avx512-tx-opt 0|1` (default `0`, top of `--help`) in `EbSvtAv1Enc.h` (ABI padding updated `13 -> 14`), `enc_settings.c`, `app_config.c`, `enc_handle.c`.
+   - Added thread-safe `svt_aom_enable_avx512_tx_opt(EbCpuFlags flags)` in `aom_dsp_rtcd.{h,c}` gated on `EB_CPU_FLAGS_AVX512BW | EB_CPU_FLAGS_AVX512VL`.
+3. **Removed temporary `FL_TX` leaf profiling timers** (`vk_stage_prof.{h,c}`, `full_loop.c`, `transforms.c` restored to `6b5fca5`); verified `0` `lto_priv` and `0` `vk_stage_prof` symbols in `HybridBin/libSvtAv1Enc.so`.
+
+### Bit-Exact Verification (vs `OriginalBin_LTO_PGO_off`, Preset 5)
+All 6/6 tested clip/CRF combinations matched SHA-256 identically:
+- `H_10s.y4m` (251f, CRF 34, default keyint): `be178d39abd6ba73498c3a24dfc5362c57c0b8a63fb73b833a148030c3440343` (`2,561,893 B`)
+- `testsrc2_1080p_60.y4m` (60f, CRF 34, default keyint): `a1cb40ac247974b8381aee2e019d4e9eb17e2517bc96ccc49b8b08e683ef6b4b` (`1,305,311 B`)
+- `testsrc2_1080p_60.y4m` (CRF 18 `--keyint 30`): `558dfcb58c899fc68ccadb724276a003e448b41c077a634d6422426b91c1d893`
+- `testsrc2_1080p_60.y4m` (CRF 50 `--keyint 30`): `2cda8241db48dfe9b0c1a8644041e72615520ed4faf9b8d4364ad466ba5dfcd4`
+- `H_10s.y4m` (CRF 12 `-n 60`): `4b9ffe86c20270e24f27d8947b6a509cef3d72d331316bd609d94f829bffdd9a`
+- `H_10s.y4m` (CRF 55 `-n 60`): `3b1a45f458a7e9751f3b2cb45e03c842737fd4a0bf14957daa9fa15c0e2704e8`
+
+### Interleaved Benchmarks (Preset 5, CRF 34, default keyint, `WARMUP=2`, `RUNS=4`)
+
+| Clip | Flags | Wall Delta | FPS Delta | User CPU (Base -> Hyb) | User Delta | CPU% | MHz (Base -> Hyb) | MaxC |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| `H_10s.y4m` | `--enable-avx512-tx-opt 0` | `+0.48%` | `+0.41%` | `48.37s -> 48.33s` | `-0.08%` | `678->678%` | `2741->2731` | `91.2->91.3C` |
+| `H_10s.y4m` | **`--enable-avx512-tx-opt 1`** | **`+0.35%`** | **`+0.55%`** | **`48.60s -> 48.20s`** | **`-0.83%` (`-0.40s`)** | `680->676%` | `2740->2692` | `91.2->91.4C` |
+| `testsrc2_1080p_60.y4m` | `--enable-avx512-tx-opt 0` | `+0.72%` | `+0.54%` | `10.55s -> 10.52s` | `-0.24%` | `524->525%` | `2736->2750` | `91.3->91.1C` |
+| `testsrc2_1080p_60.y4m` | **`--enable-avx512-tx-opt 1`** | `-0.48%` | `-0.07%` | **`10.57s -> 10.43s`** | **`-1.42%` (`-0.14s`)** | `528->522%` | `2792->2816` | `91.1->91.4C` |
+
+- **Takeaway:** Real, clean **user CPU** win on both clips (`-0.83%` on `H_10s`, 4/4 rounds lower; `-1.42%` on `testsrc2`) with zero bus/sync contention. Wall time stayed within noise (`+0.35%` / `-0.48%`) because `H_10s` runs at the `22W / 91°C` ceiling (slightly lower `-48 MHz` under denser AVX-512) and `testsrc2` is only 2.07s with thread-tail dip (`528% -> 522%`). Note also `quantize` itself is only a sub-slice of `FL_TX` (`16.7%`/`18.1%`); `TX_DEF` (`7.91M`/`2.24M` calls) and `Q_OPTB` (`svt_av1_optimize_b`, `5.7%`/`10.2%`) are the larger remaining targets.
+
+### Recommended Next Moves (`h_v1.2`, Preset 5 @ 1080p)
+1. **Native AVX-512 `fwd_txfm2d_8x8` (and `8x16`/`16x8`):** `TX_8X8` is `48.5%` of `testsrc2` and `25.5%` of `H_10s` `TX_DEF` calls and currently has NO AVX-512 kernel.
+2. **Optimize `svt_av1_optimize_b` (`Q_OPTB`):** `3.35M`/`1.13M` calls (`5.7%`/`10.2%` of total CPU) — audit `encodetxb_avx512.c` / `encodetxb_avx2.c` for missing AVX-512 paths or hot inner loops.
+3. **Investigate `MD_MDS3` (`19.2%`/`24.8%`) and `MD_MDS0` (`12.8%`/`11.4%`)** inside `MD_PD1` for native AVX-512 or algorithmic zero-change fast paths.

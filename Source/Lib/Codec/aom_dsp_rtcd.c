@@ -226,6 +226,24 @@
 // Thread-safe RTCD initialization using lazily-initialized mutex
 DEFINE_ONCE_MUTEX(rtcd_init_mutex);
 
+void svt_aom_enable_avx512_tx_opt(EbCpuFlags flags) {
+#if defined(ARCH_X86_64) && EN_AVX512_SUPPORT
+    RUN_ONCE_MUTEX(rtcd_init_mutex);
+    svt_block_on_mutex(rtcd_init_mutex);
+    flags &= svt_aom_get_cpu_flags_to_use();
+    if ((flags & (EB_CPU_FLAGS_AVX512BW | EB_CPU_FLAGS_AVX512VL)) ==
+        (EB_CPU_FLAGS_AVX512BW | EB_CPU_FLAGS_AVX512VL)) {
+        svt_aom_quantize_b        = svt_aom_quantize_b_avx512;
+        svt_av1_quantize_fp       = svt_av1_quantize_fp_avx512;
+        svt_av1_quantize_fp_32x32 = svt_av1_quantize_fp_32x32_avx512;
+        svt_av1_quantize_fp_64x64 = svt_av1_quantize_fp_64x64_avx512;
+    }
+    svt_release_mutex(rtcd_init_mutex);
+#else
+    (void)flags;
+#endif
+}
+
 void svt_aom_setup_rtcd_internal(EbCpuFlags flags) {
     RUN_ONCE_MUTEX(rtcd_init_mutex);
     svt_block_on_mutex(rtcd_init_mutex);
