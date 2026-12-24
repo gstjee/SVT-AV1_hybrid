@@ -1055,3 +1055,34 @@ All **6/6 SHA-256 PASS** on first compile (`--enable-avx512-tx-opt 1 --enable-cf
 | **`h_v2.0_n4_opt` (clean 4/4)** | **`testsrc2`** | **`2.970→2.910s` (97.98%, 2.06% faster)** | **`20.764→21.316` (102.66%, 2.66% faster)** | **`15.44→14.97s` (96.96%, 3.10% faster)** | `2048→2014 MHz`, `69.3→69.1°C` |
 
 - **Takeaway:** Strictly new **all-time 12W absolute records** on both clips — `H_10s.y4m` median wall **`10.890s`** / **`23.267 fps`** / user **`69.43–69.53s`**, and `testsrc2` median wall **`2.910s`** / **`21.316 fps`** / user **`14.97s`** (4/4 rounds faster on both clips in wall, FPS, and user CPU).
+
+---
+
+## 26. `h_v2.1` — Single-TU Inlined `32x32_N4` Row Pass + Even/Odd `fdct32` Register-Pressure Split
+
+*(Scope: Preset 5 @ 1080p, `LTO=OFF`, `PGO=OFF`, `SVT_AV1_STAGE_PROF=OFF`, `-mno-avx` untouched on `CODEC`, **TDP locked at 12W** via `intel-rapl-mmio:0` PL1/PL2=`12000000` µW, 100% bit-exact.)*
+
+### Changes Completed in `h_v2.1`
+1. **Even/odd sequential split in `fdct32_x32_avx512`** (`Source/Lib/ASM_AVX512/lowbd_fwd_txfm2d_avx512.c`):
+   - Computes the entire even half (outputs `0,2,4,...,30`) before starting the odd half (outputs `1,3,5,...,31`), cutting peak live ZMM registers during `TX_32X32` transforms.
+2. **Inlined single-TU `svt_lbd_fwd_txfm2d_32x32_N4_dct_avx512`** (`lowbd_fwd_txfm2d_avx512.c`; removed cross-TU `svt_lbd_fdct32_N4_row_pass_x8_avx512` from `lowbd_fwd_txfm_small_avx512.c`):
+   - Column pass computes only top 8 outputs (`0..7`) with even/odd split directly from L1 input loads (no `buf[32]` live array).
+   - Row pass runs `4× transpose_8x8_epi16_local + fdct32_x8_top8_local + 1× transpose_8x8_epi16_local` inline (no cross-TU call, no `top8[8]` stack round-trip, no unused `output[8..31]` butterflies).
+   - **`objdump` stack frame:** `32x32_N4` dropped from **`4,672 B` (`0x1240`)** to **`1,608 B` (`0x648`)** (**34.4%** of previous frame size, **2.9× smaller**); `32x32_full` stayed `0x10c0` / `182` `rsp` refs (dominated by `buf[32]`+`cb[32]` = `4,096 B`).
+3. **Bumped `SVT_AV1_HYBRID_VERSION` to `"h_v2.1"`**; verified `lto_priv=0`, `vk_stage_prof=0`.
+
+### Bit-Exact Verification (vs `OriginalBin_LTO_PGO_off`, Preset 5, explicit `LD_LIBRARY_PATH`)
+All **6/6 SHA-256 PASS** on first compile (`--enable-avx512-tx-opt 1 --enable-cfl-opt 1 --enable-optb-opt 1`):
+- `H_10s.y4m` CRF 12 / 34 / 55: PASS
+- `testsrc2_1080p_60.y4m` CRF 18 / 34 / 50: PASS
+
+### Verified 12W Interleaved Benchmarks (Preset 5, CRF 34, default keyint, `WARMUP=2`, `RUNS=4`)
+*(Format: new value as % of baseline, with explicit faster/slower wording.)*
+
+| Clip | Wall Time (Base → Hyb) | FPS (Base → Hyb) | User CPU (Base → Hyb) | Clocks / Temp |
+|---|---:|---:|---:|---|
+| **`H_10s.y4m`** | **`11.210→10.895s` (97.19%, 2.89% faster)** | **`22.589→23.239` (102.88%, 2.88% faster)** | **`72.14→69.40s` (96.20%, 3.95% faster)** | `1902→1856 MHz`, `69.2→68.9°C` |
+| **`testsrc2`** | **`3.010→2.915s` (96.84%, 3.26% faster)** | **`20.442→21.187` (103.64%, 3.64% faster)** | **`15.54→15.02s` (96.65%, 3.46% faster)** | `2106→1976 MHz`, `70.4→70.1°C` |
+
+- **Takeaway:** New **all-time 12W user CPU records on both clips** (`H_10s` **96.20%** of baseline / **3.95% faster**, `testsrc2` **96.65%** / **3.46% faster**), with wall **2.89% faster** (`H_10s`, 4/4 rounds faster) and **3.26% faster** (`testsrc2`).
+- **Cumulative pure-CPU, `LTO=OFF`, `PGO=OFF`, 100% bit-exact status:** Leaf RTCD AVX-512 + CfL + RDOQ `optimize_b` + `N4` transforms are now firmly at **`~96.2%–96.7%` user CPU (`3.5%–4.0%` faster)** and **`~96.8%–97.2%` wall (`2.9%–3.3%` faster)** at 12W. The next major pure-CPU lever is **`LTO=ON` + `PGO=ON`** parity testing when ready to widen scope.

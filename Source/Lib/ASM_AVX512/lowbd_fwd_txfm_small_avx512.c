@@ -1091,35 +1091,6 @@ static INLINE void fdct16_x8_bit(const __m128i* input, __m128i* output, const in
     btf_x8(x5[12], x5[11], wp128(c12, 1, 0), wp128(c12, 0, 3), &output[13], &output[3]);
 }
 
-void svt_lbd_fdct32_N4_row_pass_x8_avx512(const __m512i cb[8], int32_t* output) {
-    // Only top 8 column frequencies feed the top-left 8x8 output.
-    // Replaces two full 32x32 transposes + full 32-col fdct32 with 4x 8x8 transpose + fdct32_x8 + 1x 8x8 transpose.
-    __m128i t[4][8], rin[32], rout[32], out8[8];
-    for (int r = 0; r < 8; r++) {
-        const __m256i lo = _mm512_castsi512_si256(cb[r]);
-        const __m256i hi = _mm512_extracti64x4_epi64(cb[r], 1);
-        t[0][r]          = _mm256_castsi256_si128(lo);
-        t[1][r]          = _mm256_extracti128_si256(lo, 1);
-        t[2][r]          = _mm256_castsi256_si128(hi);
-        t[3][r]          = _mm256_extracti128_si256(hi, 1);
-    }
-    for (int b = 0; b < 4; b++) {
-        transpose_8x8_epi16(t[b], rin + b * 8);
-    }
-    fdct32_x8_bit(rin, rout, cospi12_q13);
-    transpose_8x8_epi16(rout, out8);
-    const __m512i z = _mm512_setzero_si512();
-    for (int r = 0; r < 8; r++) {
-        _mm256_storeu_si256((__m256i*)(output + r * 32 + 0), _mm256_cvtepi16_epi32(out8[r]));
-        _mm256_storeu_si256((__m256i*)(output + r * 32 + 8), _mm256_setzero_si256());
-        _mm512_storeu_si512((__m512i*)(output + r * 32 + 16), z);
-    }
-    for (int r = 8; r < 32; r++) {
-        _mm512_storeu_si512((__m512i*)(output + r * 32 + 0), z);
-        _mm512_storeu_si512((__m512i*)(output + r * 32 + 16), z);
-    }
-}
-
 void svt_av1_fwd_txfm2d_8x8_N4_avx512(int16_t* input, int32_t* coeff, uint32_t stride, TxType tx_type, uint8_t bd) {
     if (bd != EB_EIGHT_BIT || tx_type != DCT_DCT) {
         svt_av1_fwd_txfm2d_8x8_N4_avx2(input, coeff, stride, tx_type, bd);

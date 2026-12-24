@@ -125,7 +125,9 @@ static INLINE void butterfly_dct_post_x32(const __m512i* in0, const __m512i* in1
     }
 }
 
-// 32-point forward DCT, int16, 32 columns per zmm. Mirrors fdct32_x16_avx2.
+// 32-point forward DCT, int16, 32 columns per zmm.
+// Computes the entire even half (outputs 0,2,4,...,30) before starting the odd half
+// (outputs 1,3,5,...,31) so peak live ZMM count drops sharply on x86-64.
 static INLINE void fdct32_x32_avx512(const __m512i* input, __m512i* output, int cos_bit) {
     const int16_t* cospi = fwd_cospi_q13_avx512(cos_bit);
     const __m512i  w32   = _mm512_set1_epi16((short)(cospi[0] * 4));
@@ -138,67 +140,78 @@ static INLINE void fdct32_x32_avx512(const __m512i* input, __m512i* output, int 
     const int16_t *c18 = cospi + 4 * 12, *c22 = cospi + 4 * 13;
     const int16_t *c26 = cospi + 4 * 14, *c30 = cospi + 4 * 15;
 
-    __m512i x1[32];
-    butterfly_dct_pre_x32(input, x1, 32);
-    __m512i x2[32];
-    butterfly_dct_pre_x32(x1, x2, 16);
-    btf_cospi32_0112_x32(w32, x1[27], x1[20], &x2[27], &x2[20]);
-    btf_cospi32_0112_x32(w32, x1[26], x1[21], &x2[26], &x2[21]);
-    btf_cospi32_0112_x32(w32, x1[25], x1[22], &x2[25], &x2[22]);
-    btf_cospi32_0112_x32(w32, x1[24], x1[23], &x2[24], &x2[23]);
+    // --- EVEN HALF: outputs 0,2,4,...,30 ---
+    {
+        __m512i e1[16], e2[16], e3[16], e4[16], e5[16], e6[16];
+        for (int i = 0; i < 16; ++i) {
+            e1[i] = _mm512_adds_epi16(input[i], input[31 - i]);
+        }
+        butterfly_dct_pre_x32(e1, e2, 16);
+        butterfly_dct_pre_x32(e2, e3, 8);
+        btf_cospi32_0112_x32(w32, e2[13], e2[10], &e3[13], &e3[10]);
+        btf_cospi32_0112_x32(w32, e2[12], e2[11], &e3[12], &e3[11]);
 
-    __m512i x3[32];
-    butterfly_dct_pre_x32(x2, x3, 8);
-    btf_cospi32_0112_x32(w32, x2[13], x2[10], &x3[13], &x3[10]);
-    btf_cospi32_0112_x32(w32, x2[12], x2[11], &x3[12], &x3[11]);
-    butterfly_dct_post_x32(x1 + 16, x2 + 16, x3 + 16, 16);
+        butterfly_dct_pre_x32(e3, e4, 4);
+        btf_cospi32_0112_x32(w32, e3[6], e3[5], &e4[6], &e4[5]);
+        butterfly_dct_post_x32(e2 + 8, e3 + 8, e4 + 8, 8);
 
-    __m512i x4[32];
-    butterfly_dct_pre_x32(x3, x4, 4);
-    btf_cospi32_0112_x32(w32, x3[6], x3[5], &x4[6], &x4[5]);
-    butterfly_dct_post_x32(x2 + 8, x3 + 8, x4 + 8, 8);
-    butterfly_x32(x3[29], x3[18], wpair_512(c16, 0, 1), wpair_512(c16, 1, 2), &x4[29], &x4[18]);
-    butterfly_x32(x3[28], x3[19], wpair_512(c16, 0, 1), wpair_512(c16, 1, 2), &x4[28], &x4[19]);
-    butterfly_x32(x3[27], x3[20], wpair_512(c16, 1, 2), wpair_512(c16, 2, 3), &x4[27], &x4[20]);
-    butterfly_x32(x3[26], x3[21], wpair_512(c16, 1, 2), wpair_512(c16, 2, 3), &x4[26], &x4[21]);
+        butterfly_x32(e4[0], e4[1], wpair_512(c32, 0, 1), wpair_512(c32, 1, 2), &output[0], &output[16]);
+        butterfly_x32(e4[3], e4[2], wpair_512(c16, 0, 1), wpair_512(c16, 1, 2), &output[8], &output[24]);
+        butterfly_dct_post_x32(e3 + 4, e4 + 4, e5 + 4, 4);
+        butterfly_x32(e4[14], e4[9], wpair_512(c16, 0, 1), wpair_512(c16, 1, 2), &e5[14], &e5[9]);
+        butterfly_x32(e4[13], e4[10], wpair_512(c16, 1, 2), wpair_512(c16, 2, 3), &e5[13], &e5[10]);
 
-    __m512i x5[32];
-    butterfly_x32(x4[0], x4[1], wpair_512(c32, 0, 1), wpair_512(c32, 1, 2), &output[0], &output[16]);
-    butterfly_x32(x4[3], x4[2], wpair_512(c16, 0, 1), wpair_512(c16, 1, 2), &output[8], &output[24]);
-    butterfly_dct_post_x32(x3 + 4, x4 + 4, x5 + 4, 4);
-    butterfly_x32(x4[14], x4[9], wpair_512(c16, 0, 1), wpair_512(c16, 1, 2), &x5[14], &x5[9]);
-    butterfly_x32(x4[13], x4[10], wpair_512(c16, 1, 2), wpair_512(c16, 2, 3), &x5[13], &x5[10]);
-    butterfly_dct_post_x32(x3 + 16, x4 + 16, x5 + 16, 8);
-    butterfly_dct_post_x32(x3 + 24, x4 + 24, x5 + 24, 8);
+        butterfly_x32(e5[7], e5[4], wpair_512(c8, 0, 1), wpair_512(c8, 1, 2), &output[4], &output[28]);
+        butterfly_x32(e5[6], e5[5], wpair_512(c24, 1, 0), wpair_512(c24, 0, 3), &output[20], &output[12]);
+        butterfly_dct_post_x32(e4 + 8, e5 + 8, e6 + 8, 4);
+        butterfly_dct_post_x32(e4 + 12, e5 + 12, e6 + 12, 4);
 
-    __m512i x6[32];
-    butterfly_x32(x5[7], x5[4], wpair_512(c8, 0, 1), wpair_512(c8, 1, 2), &output[4], &output[28]);
-    butterfly_x32(x5[6], x5[5], wpair_512(c24, 1, 0), wpair_512(c24, 0, 3), &output[20], &output[12]);
-    butterfly_dct_post_x32(x4 + 8, x5 + 8, x6 + 8, 4);
-    butterfly_dct_post_x32(x4 + 12, x5 + 12, x6 + 12, 4);
-    butterfly_x32(x5[30], x5[17], wpair_512(c8, 0, 1), wpair_512(c8, 1, 2), &x6[30], &x6[17]);
-    butterfly_x32(x5[29], x5[18], wpair_512(c8, 1, 2), wpair_512(c8, 2, 3), &x6[29], &x6[18]);
-    butterfly_x32(x5[26], x5[21], wpair_512(c24, 1, 0), wpair_512(c24, 0, 3), &x6[26], &x6[21]);
-    butterfly_x32(x5[25], x5[22], wpair_512(c24, 0, 3), wpair_512(c24, 3, 2), &x6[25], &x6[22]);
+        butterfly_x32(e6[15], e6[8], wpair_512(c4, 0, 1), wpair_512(c4, 1, 2), &output[2], &output[30]);
+        butterfly_x32(e6[14], e6[9], wpair_512(c28, 1, 0), wpair_512(c28, 0, 3), &output[18], &output[14]);
+        butterfly_x32(e6[13], e6[10], wpair_512(c20, 0, 1), wpair_512(c20, 1, 2), &output[10], &output[22]);
+        butterfly_x32(e6[12], e6[11], wpair_512(c12, 1, 0), wpair_512(c12, 0, 3), &output[26], &output[6]);
+    }
 
-    __m512i x7[32];
-    butterfly_x32(x6[15], x6[8], wpair_512(c4, 0, 1), wpair_512(c4, 1, 2), &output[2], &output[30]);
-    butterfly_x32(x6[14], x6[9], wpair_512(c28, 1, 0), wpair_512(c28, 0, 3), &output[18], &output[14]);
-    butterfly_x32(x6[13], x6[10], wpair_512(c20, 0, 1), wpair_512(c20, 1, 2), &output[10], &output[22]);
-    butterfly_x32(x6[12], x6[11], wpair_512(c12, 1, 0), wpair_512(c12, 0, 3), &output[26], &output[6]);
-    butterfly_dct_post_x32(x5 + 16, x6 + 16, x7 + 16, 4);
-    butterfly_dct_post_x32(x5 + 20, x6 + 20, x7 + 20, 4);
-    butterfly_dct_post_x32(x5 + 24, x6 + 24, x7 + 24, 4);
-    butterfly_dct_post_x32(x5 + 28, x6 + 28, x7 + 28, 4);
+    // --- ODD HALF: outputs 1,3,5,...,31 ---
+    {
+        __m512i o1[16], o2[16], o3[16], o4[16], o5[16], o6[16], o7[16];
+        for (int i = 0; i < 16; ++i) {
+            o1[i] = _mm512_subs_epi16(input[15 - i], input[16 + i]);
+        }
+        btf_cospi32_0112_x32(w32, o1[11], o1[4], &o2[11], &o2[4]);
+        btf_cospi32_0112_x32(w32, o1[10], o1[5], &o2[10], &o2[5]);
+        btf_cospi32_0112_x32(w32, o1[9], o1[6], &o2[9], &o2[6]);
+        btf_cospi32_0112_x32(w32, o1[8], o1[7], &o2[8], &o2[7]);
 
-    butterfly_x32(x7[31], x7[16], wpair_512(c2, 0, 1), wpair_512(c2, 1, 2), &output[1], &output[31]);
-    butterfly_x32(x7[30], x7[17], wpair_512(c30, 1, 0), wpair_512(c30, 0, 3), &output[17], &output[15]);
-    butterfly_x32(x7[29], x7[18], wpair_512(c18, 0, 1), wpair_512(c18, 1, 2), &output[9], &output[23]);
-    butterfly_x32(x7[28], x7[19], wpair_512(c14, 1, 0), wpair_512(c14, 0, 3), &output[25], &output[7]);
-    butterfly_x32(x7[27], x7[20], wpair_512(c10, 0, 1), wpair_512(c10, 1, 2), &output[5], &output[27]);
-    butterfly_x32(x7[26], x7[21], wpair_512(c22, 1, 0), wpair_512(c22, 0, 3), &output[21], &output[11]);
-    butterfly_x32(x7[25], x7[22], wpair_512(c26, 0, 1), wpair_512(c26, 1, 2), &output[13], &output[19]);
-    butterfly_x32(x7[24], x7[23], wpair_512(c6, 1, 0), wpair_512(c6, 0, 3), &output[29], &output[3]);
+        butterfly_dct_post_x32(o1, o2, o3, 16);
+
+        butterfly_x32(o3[13], o3[2], wpair_512(c16, 0, 1), wpair_512(c16, 1, 2), &o4[13], &o4[2]);
+        butterfly_x32(o3[12], o3[3], wpair_512(c16, 0, 1), wpair_512(c16, 1, 2), &o4[12], &o4[3]);
+        butterfly_x32(o3[11], o3[4], wpair_512(c16, 1, 2), wpair_512(c16, 2, 3), &o4[11], &o4[4]);
+        butterfly_x32(o3[10], o3[5], wpair_512(c16, 1, 2), wpair_512(c16, 2, 3), &o4[10], &o4[5]);
+
+        butterfly_dct_post_x32(o3, o4, o5, 8);
+        butterfly_dct_post_x32(o3 + 8, o4 + 8, o5 + 8, 8);
+
+        butterfly_x32(o5[14], o5[1], wpair_512(c8, 0, 1), wpair_512(c8, 1, 2), &o6[14], &o6[1]);
+        butterfly_x32(o5[13], o5[2], wpair_512(c8, 1, 2), wpair_512(c8, 2, 3), &o6[13], &o6[2]);
+        butterfly_x32(o5[10], o5[5], wpair_512(c24, 1, 0), wpair_512(c24, 0, 3), &o6[10], &o6[5]);
+        butterfly_x32(o5[9], o5[6], wpair_512(c24, 0, 3), wpair_512(c24, 3, 2), &o6[9], &o6[6]);
+
+        butterfly_dct_post_x32(o5, o6, o7, 4);
+        butterfly_dct_post_x32(o5 + 4, o6 + 4, o7 + 4, 4);
+        butterfly_dct_post_x32(o5 + 8, o6 + 8, o7 + 8, 4);
+        butterfly_dct_post_x32(o5 + 12, o6 + 12, o7 + 12, 4);
+
+        butterfly_x32(o7[15], o7[0], wpair_512(c2, 0, 1), wpair_512(c2, 1, 2), &output[1], &output[31]);
+        butterfly_x32(o7[14], o7[1], wpair_512(c30, 1, 0), wpair_512(c30, 0, 3), &output[17], &output[15]);
+        butterfly_x32(o7[13], o7[2], wpair_512(c18, 0, 1), wpair_512(c18, 1, 2), &output[9], &output[23]);
+        butterfly_x32(o7[12], o7[3], wpair_512(c14, 1, 0), wpair_512(c14, 0, 3), &output[25], &output[7]);
+        butterfly_x32(o7[11], o7[4], wpair_512(c10, 0, 1), wpair_512(c10, 1, 2), &output[5], &output[27]);
+        butterfly_x32(o7[10], o7[5], wpair_512(c22, 1, 0), wpair_512(c22, 0, 3), &output[21], &output[11]);
+        butterfly_x32(o7[9], o7[6], wpair_512(c26, 0, 1), wpair_512(c26, 1, 2), &output[13], &output[19]);
+        butterfly_x32(o7[8], o7[7], wpair_512(c6, 1, 0), wpair_512(c6, 0, 3), &output[29], &output[3]);
+    }
 }
 
 // 32x32 int16 transpose, register-resident. Stages 1-3 (unpack epi16/32/64)
@@ -643,20 +656,247 @@ void svt_lbd_fwd_col32_64w_avx512(const int16_t* input, uint32_t stride, __m512i
     }
 }
 
-// 32x32 N4 DCT_DCT (8-bit, int16): column pass uses fdct32_x32_avx512 (only top 8
-// rounded rows kept); row pass uses 4x 8x8 transpose + fdct32_x8_bit + 1x 8x8 transpose
-// (eliminates two full 32x32 transposes and 4x narrower row DCT).
-void svt_lbd_fdct32_N4_row_pass_x8_avx512(const __m512i cb[8], int32_t* output);
+static INLINE void transpose_8x8_epi16_local(const __m128i* in, __m128i* out) {
+    const __m128i a0 = _mm_unpacklo_epi16(in[0], in[1]), a1 = _mm_unpackhi_epi16(in[0], in[1]);
+    const __m128i a2 = _mm_unpacklo_epi16(in[2], in[3]), a3 = _mm_unpackhi_epi16(in[2], in[3]);
+    const __m128i a4 = _mm_unpacklo_epi16(in[4], in[5]), a5 = _mm_unpackhi_epi16(in[4], in[5]);
+    const __m128i a6 = _mm_unpacklo_epi16(in[6], in[7]), a7 = _mm_unpackhi_epi16(in[6], in[7]);
+    const __m128i b0 = _mm_unpacklo_epi32(a0, a2), b1 = _mm_unpackhi_epi32(a0, a2);
+    const __m128i b2 = _mm_unpacklo_epi32(a1, a3), b3 = _mm_unpackhi_epi32(a1, a3);
+    const __m128i b4 = _mm_unpacklo_epi32(a4, a6), b5 = _mm_unpackhi_epi32(a4, a6);
+    const __m128i b6 = _mm_unpacklo_epi32(a5, a7), b7 = _mm_unpackhi_epi32(a5, a7);
+    out[0] = _mm_unpacklo_epi64(b0, b4); out[1] = _mm_unpackhi_epi64(b0, b4);
+    out[2] = _mm_unpacklo_epi64(b1, b5); out[3] = _mm_unpackhi_epi64(b1, b5);
+    out[4] = _mm_unpacklo_epi64(b2, b6); out[5] = _mm_unpackhi_epi64(b2, b6);
+    out[6] = _mm_unpacklo_epi64(b3, b7); out[7] = _mm_unpackhi_epi64(b3, b7);
+}
+
+static INLINE void btf_x8_local(__m128i in0, __m128i in1, __m128i w0, __m128i w1, __m128i* out0, __m128i* out1) {
+    const __m128i rnd = _mm_set1_epi32(1 << 12);
+    const __m128i lo  = _mm_unpacklo_epi16(in0, in1);
+    const __m128i hi  = _mm_unpackhi_epi16(in0, in1);
+    const __m128i u0  = _mm_srai_epi32(_mm_add_epi32(_mm_madd_epi16(lo, w0), rnd), 13);
+    const __m128i u1  = _mm_srai_epi32(_mm_add_epi32(_mm_madd_epi16(hi, w0), rnd), 13);
+    const __m128i v0  = _mm_srai_epi32(_mm_add_epi32(_mm_madd_epi16(lo, w1), rnd), 13);
+    const __m128i v1  = _mm_srai_epi32(_mm_add_epi32(_mm_madd_epi16(hi, w1), rnd), 13);
+    *out0             = _mm_packs_epi32(u0, u1);
+    *out1             = _mm_packs_epi32(v0, v1);
+}
+
+static INLINE __m128i wp128_local(const int16_t* w, int a, int b) {
+    return _mm_set1_epi32((int32_t)(((uint32_t)(uint16_t)w[b] << 16) | (uint16_t)w[a]));
+}
+
+static INLINE void btf_c32_x8_local(__m128i w32, __m128i a, __m128i b, __m128i* o0, __m128i* o1) {
+    *o0 = _mm_mulhrs_epi16(_mm_adds_epi16(a, b), w32);
+    *o1 = _mm_mulhrs_epi16(_mm_subs_epi16(a, b), w32);
+}
+
+// Computes only top 8 outputs (0..7) of 32-point DCT across 8 rows, splitting even/odd halves
+// to minimize register pressure and eliminate the cross-TU row-pass boundary.
+static INLINE void fdct32_x8_top8_local(const __m128i* input, __m128i* output, int cos_bit) {
+    const int16_t* cospi = fwd_cospi_q13_avx512(cos_bit);
+    const __m128i  w32   = _mm_set1_epi16((int16_t)(cospi[0] * 4));
+    const int16_t *c32 = cospi + 4 * 0, *c16 = cospi + 4 * 1;
+    const int16_t *c8 = cospi + 4 * 2, *c24 = cospi + 4 * 3;
+    const int16_t *c4 = cospi + 4 * 4, *c12 = cospi + 4 * 5;
+    const int16_t *c2 = cospi + 4 * 8, *c6 = cospi + 4 * 9;
+    const int16_t *c10 = cospi + 4 * 10, *c14 = cospi + 4 * 11;
+    __m128i        dummy;
+
+    // Even half -> output[0, 2, 4, 6]
+    {
+        __m128i e1[16], e2[16], e3[16], e4[16], e5[16], e6[16];
+        for (int i = 0; i < 16; ++i) e1[i] = _mm_adds_epi16(input[i], input[31 - i]);
+        for (int i = 0; i < 8; ++i) {
+            e2[i]     = _mm_adds_epi16(e1[i], e1[15 - i]);
+            e2[8 + i] = _mm_subs_epi16(e1[7 - i], e1[8 + i]);
+        }
+        for (int i = 0; i < 4; ++i) {
+            e3[i]     = _mm_adds_epi16(e2[i], e2[7 - i]);
+            e3[4 + i] = _mm_subs_epi16(e2[3 - i], e2[4 + i]);
+        }
+        btf_c32_x8_local(w32, e2[13], e2[10], &e3[13], &e3[10]);
+        btf_c32_x8_local(w32, e2[12], e2[11], &e3[12], &e3[11]);
+        e4[0] = _mm_adds_epi16(e3[0], e3[3]);
+        e4[1] = _mm_adds_epi16(e3[1], e3[2]);
+        btf_c32_x8_local(w32, e3[6], e3[5], &e4[6], &e4[5]);
+        for (int i = 0; i < 2; ++i) {
+            e4[8 + i]  = _mm_adds_epi16(e2[8 + i], e3[11 - i]);
+            e4[10 + i] = _mm_subs_epi16(e2[9 - i], e3[10 + i]);
+            e4[12 + i] = _mm_subs_epi16(e2[15 - i], e3[12 + i]);
+            e4[14 + i] = _mm_adds_epi16(e2[14 + i], e3[13 - i]);
+        }
+        btf_x8_local(e4[0], e4[1], wp128_local(c32, 0, 1), wp128_local(c32, 1, 2), &output[0], &dummy);
+        e5[4] = _mm_adds_epi16(e3[4], e4[5]);
+        e5[7] = _mm_adds_epi16(e3[7], e4[6]);
+        btf_x8_local(e4[14], e4[9], wp128_local(c16, 0, 1), wp128_local(c16, 1, 2), &e5[14], &e5[9]);
+        btf_x8_local(e4[13], e4[10], wp128_local(c16, 1, 2), wp128_local(c16, 2, 3), &e5[13], &e5[10]);
+        btf_x8_local(e5[7], e5[4], wp128_local(c8, 0, 1), wp128_local(c8, 1, 2), &output[4], &dummy);
+        (void)c24;
+        e6[8]  = _mm_adds_epi16(e4[8], e5[9]);
+        e6[11] = _mm_adds_epi16(e4[11], e5[10]);
+        e6[12] = _mm_adds_epi16(e4[12], e5[13]);
+        e6[15] = _mm_adds_epi16(e4[15], e5[14]);
+        btf_x8_local(e6[15], e6[8], wp128_local(c4, 0, 1), wp128_local(c4, 1, 2), &output[2], &dummy);
+        btf_x8_local(e6[12], e6[11], wp128_local(c12, 1, 0), wp128_local(c12, 0, 3), &dummy, &output[6]);
+    }
+
+    // Odd half -> output[1, 3, 5, 7]
+    {
+        __m128i o1[16], o2[16], o3[16], o4[16], o5[16], o6[16], o7[16];
+        for (int i = 0; i < 16; ++i) o1[i] = _mm_subs_epi16(input[15 - i], input[16 + i]);
+        for (int i = 0; i < 4; ++i) {
+            btf_c32_x8_local(w32, o1[11 - i], o1[4 + i], &o2[11 - i], &o2[4 + i]);
+        }
+        for (int i = 0; i < 4; ++i) {
+            o3[0 + i]  = _mm_adds_epi16(o1[0 + i], o2[7 - i]);
+            o3[4 + i]  = _mm_subs_epi16(o1[3 - i], o2[4 + i]);
+            o3[8 + i]  = _mm_subs_epi16(o1[15 - i], o2[8 + i]);
+            o3[12 + i] = _mm_adds_epi16(o1[12 + i], o2[11 - i]);
+        }
+        btf_x8_local(o3[13], o3[2], wp128_local(c16, 0, 1), wp128_local(c16, 1, 2), &o4[13], &o4[2]);
+        btf_x8_local(o3[12], o3[3], wp128_local(c16, 0, 1), wp128_local(c16, 1, 2), &o4[12], &o4[3]);
+        btf_x8_local(o3[11], o3[4], wp128_local(c16, 1, 2), wp128_local(c16, 2, 3), &o4[11], &o4[4]);
+        btf_x8_local(o3[10], o3[5], wp128_local(c16, 1, 2), wp128_local(c16, 2, 3), &o4[10], &o4[5]);
+        for (int g = 0; g <= 8; g += 8) {
+            for (int i = 0; i < 2; ++i) {
+                o5[g + 0 + i] = _mm_adds_epi16(o3[g + 0 + i], o4[g + 3 - i]);
+                o5[g + 2 + i] = _mm_subs_epi16(o3[g + 1 - i], o4[g + 2 + i]);
+                o5[g + 4 + i] = _mm_subs_epi16(o3[g + 7 - i], o4[g + 4 + i]);
+                o5[g + 6 + i] = _mm_adds_epi16(o3[g + 6 + i], o4[g + 5 - i]);
+            }
+        }
+        btf_x8_local(o5[14], o5[1], wp128_local(c8, 0, 1), wp128_local(c8, 1, 2), &o6[14], &o6[1]);
+        btf_x8_local(o5[13], o5[2], wp128_local(c8, 1, 2), wp128_local(c8, 2, 3), &o6[13], &o6[2]);
+        btf_x8_local(o5[10], o5[5], wp128_local(c24, 1, 0), wp128_local(c24, 0, 3), &o6[10], &o6[5]);
+        btf_x8_local(o5[9], o5[6], wp128_local(c24, 0, 3), wp128_local(c24, 3, 2), &o6[9], &o6[6]);
+        for (int g = 0; g <= 12; g += 4) {
+            o7[g + 0] = _mm_adds_epi16(o5[g + 0], o6[g + 1]);
+            o7[g + 3] = _mm_adds_epi16(o5[g + 3], o6[g + 2]);
+        }
+        o7[4] = _mm_adds_epi16(o5[4], o6[5]);
+        o7[11] = _mm_adds_epi16(o5[11], o6[10]);
+        btf_x8_local(o7[15], o7[0], wp128_local(c2, 0, 1), wp128_local(c2, 1, 2), &output[1], &dummy);
+        btf_x8_local(o7[12], o7[3], wp128_local(c14, 1, 0), wp128_local(c14, 0, 3), &dummy, &output[7]);
+        btf_x8_local(o7[11], o7[4], wp128_local(c10, 0, 1), wp128_local(c10, 1, 2), &output[5], &dummy);
+        btf_x8_local(o7[8], o7[7], wp128_local(c6, 1, 0), wp128_local(c6, 0, 3), &dummy, &output[3]);
+    }
+}
+
+// 32x32 N4 DCT_DCT (8-bit, int16): single-TU column pass (top 8 freqs only, split even/odd
+// from L1 loads) + 4x 8x8 transpose + fdct32_x8_top8_local + 1x 8x8 transpose.
 void svt_lbd_fwd_txfm2d_32x32_N4_dct_avx512(int16_t* input, int32_t* output, uint32_t stride) {
-    __m512i buf[32], cb[32];
-    for (int r = 0; r < 32; r++) {
-        buf[r] = _mm512_slli_epi16(_mm512_loadu_si512((const void*)(input + r * stride)), 2);
+    const int16_t* cospi = fwd_cospi_q13_avx512(12);
+    const __m512i  w32   = _mm512_set1_epi16((short)(cospi[0] * 4));
+    const int16_t *c32 = cospi + 4 * 0, *c16 = cospi + 4 * 1;
+    const int16_t *c8 = cospi + 4 * 2, *c24 = cospi + 4 * 3;
+    const int16_t *c4 = cospi + 4 * 4, *c12 = cospi + 4 * 5;
+    const int16_t *c2 = cospi + 4 * 8, *c6 = cospi + 4 * 9;
+    const int16_t *c10 = cospi + 4 * 10, *c14 = cospi + 4 * 11;
+    const __m512i  rnd = _mm512_set1_epi16(8);
+    __m512i        dummy;
+    __m512i        top8[8];
+
+    // Column pass EVEN half (top8[0, 2, 4, 6]) directly from L1 input loads.
+    {
+        __m512i e1[16], e2[16], e3[16], e4[16], e5[16], e6[16];
+        for (int i = 0; i < 16; ++i) {
+            const __m512i a = _mm512_slli_epi16(_mm512_loadu_si512((const void*)(input + i * stride)), 2);
+            const __m512i b = _mm512_slli_epi16(_mm512_loadu_si512((const void*)(input + (31 - i) * stride)), 2);
+            e1[i]           = _mm512_adds_epi16(a, b);
+        }
+        butterfly_dct_pre_x32(e1, e2, 16);
+        butterfly_dct_pre_x32(e2, e3, 8);
+        btf_cospi32_0112_x32(w32, e2[13], e2[10], &e3[13], &e3[10]);
+        btf_cospi32_0112_x32(w32, e2[12], e2[11], &e3[12], &e3[11]);
+        e4[0] = _mm512_adds_epi16(e3[0], e3[3]);
+        e4[1] = _mm512_adds_epi16(e3[1], e3[2]);
+        btf_cospi32_0112_x32(w32, e3[6], e3[5], &e4[6], &e4[5]);
+        butterfly_dct_post_x32(e2 + 8, e3 + 8, e4 + 8, 8);
+        butterfly_x32(e4[0], e4[1], wpair_512(c32, 0, 1), wpair_512(c32, 1, 2), &top8[0], &dummy);
+        e5[4] = _mm512_adds_epi16(e3[4], e4[5]);
+        e5[7] = _mm512_adds_epi16(e3[7], e4[6]);
+        butterfly_x32(e4[14], e4[9], wpair_512(c16, 0, 1), wpair_512(c16, 1, 2), &e5[14], &e5[9]);
+        butterfly_x32(e4[13], e4[10], wpair_512(c16, 1, 2), wpair_512(c16, 2, 3), &e5[13], &e5[10]);
+        butterfly_x32(e5[7], e5[4], wpair_512(c8, 0, 1), wpair_512(c8, 1, 2), &top8[4], &dummy);
+        e6[8]  = _mm512_adds_epi16(e4[8], e5[9]);
+        e6[11] = _mm512_adds_epi16(e4[11], e5[10]);
+        e6[12] = _mm512_adds_epi16(e4[12], e5[13]);
+        e6[15] = _mm512_adds_epi16(e4[15], e5[14]);
+        butterfly_x32(e6[15], e6[8], wpair_512(c4, 0, 1), wpair_512(c4, 1, 2), &top8[2], &dummy);
+        butterfly_x32(e6[12], e6[11], wpair_512(c12, 1, 0), wpair_512(c12, 0, 3), &dummy, &top8[6]);
+        top8[0] = _mm512_srai_epi16(_mm512_add_epi16(top8[0], rnd), 4);
+        top8[2] = _mm512_srai_epi16(_mm512_add_epi16(top8[2], rnd), 4);
+        top8[4] = _mm512_srai_epi16(_mm512_add_epi16(top8[4], rnd), 4);
+        top8[6] = _mm512_srai_epi16(_mm512_add_epi16(top8[6], rnd), 4);
     }
-    fdct32_x32_avx512(buf, cb, 12);
-    const __m512i rnd = _mm512_set1_epi16(8);
-    __m512i       top8[8];
-    for (int k = 0; k < 8; k++) {
-        top8[k] = _mm512_srai_epi16(_mm512_add_epi16(cb[k], rnd), 4);
+
+    // Column pass ODD half (top8[1, 3, 5, 7]) directly from L1 input loads.
+    {
+        __m512i o1[16], o2[16], o3[16], o4[16], o5[16], o6[16], o7[16];
+        for (int i = 0; i < 16; ++i) {
+            const __m512i a = _mm512_slli_epi16(_mm512_loadu_si512((const void*)(input + (15 - i) * stride)), 2);
+            const __m512i b = _mm512_slli_epi16(_mm512_loadu_si512((const void*)(input + (16 + i) * stride)), 2);
+            o1[i]           = _mm512_subs_epi16(a, b);
+        }
+        btf_cospi32_0112_x32(w32, o1[11], o1[4], &o2[11], &o2[4]);
+        btf_cospi32_0112_x32(w32, o1[10], o1[5], &o2[10], &o2[5]);
+        btf_cospi32_0112_x32(w32, o1[9], o1[6], &o2[9], &o2[6]);
+        btf_cospi32_0112_x32(w32, o1[8], o1[7], &o2[8], &o2[7]);
+        butterfly_dct_post_x32(o1, o2, o3, 16);
+        butterfly_x32(o3[13], o3[2], wpair_512(c16, 0, 1), wpair_512(c16, 1, 2), &o4[13], &o4[2]);
+        butterfly_x32(o3[12], o3[3], wpair_512(c16, 0, 1), wpair_512(c16, 1, 2), &o4[12], &o4[3]);
+        butterfly_x32(o3[11], o3[4], wpair_512(c16, 1, 2), wpair_512(c16, 2, 3), &o4[11], &o4[4]);
+        butterfly_x32(o3[10], o3[5], wpair_512(c16, 1, 2), wpair_512(c16, 2, 3), &o4[10], &o4[5]);
+        butterfly_dct_post_x32(o3, o4, o5, 8);
+        butterfly_dct_post_x32(o3 + 8, o4 + 8, o5 + 8, 8);
+        butterfly_x32(o5[14], o5[1], wpair_512(c8, 0, 1), wpair_512(c8, 1, 2), &o6[14], &o6[1]);
+        butterfly_x32(o5[13], o5[2], wpair_512(c8, 1, 2), wpair_512(c8, 2, 3), &o6[13], &o6[2]);
+        butterfly_x32(o5[10], o5[5], wpair_512(c24, 1, 0), wpair_512(c24, 0, 3), &o6[10], &o6[5]);
+        butterfly_x32(o5[9], o5[6], wpair_512(c24, 0, 3), wpair_512(c24, 3, 2), &o6[9], &o6[6]);
+        o7[0]  = _mm512_adds_epi16(o5[0], o6[1]);
+        o7[3]  = _mm512_adds_epi16(o5[3], o6[2]);
+        o7[4]  = _mm512_adds_epi16(o5[4], o6[5]);
+        o7[7]  = _mm512_adds_epi16(o5[7], o6[6]);
+        o7[8]  = _mm512_adds_epi16(o5[8], o6[9]);
+        o7[11] = _mm512_adds_epi16(o5[11], o6[10]);
+        o7[12] = _mm512_adds_epi16(o5[12], o6[13]);
+        o7[15] = _mm512_adds_epi16(o5[15], o6[14]);
+        butterfly_x32(o7[15], o7[0], wpair_512(c2, 0, 1), wpair_512(c2, 1, 2), &top8[1], &dummy);
+        butterfly_x32(o7[12], o7[3], wpair_512(c14, 1, 0), wpair_512(c14, 0, 3), &dummy, &top8[7]);
+        butterfly_x32(o7[11], o7[4], wpair_512(c10, 0, 1), wpair_512(c10, 1, 2), &top8[5], &dummy);
+        butterfly_x32(o7[8], o7[7], wpair_512(c6, 1, 0), wpair_512(c6, 0, 3), &dummy, &top8[3]);
+        top8[1] = _mm512_srai_epi16(_mm512_add_epi16(top8[1], rnd), 4);
+        top8[3] = _mm512_srai_epi16(_mm512_add_epi16(top8[3], rnd), 4);
+        top8[5] = _mm512_srai_epi16(_mm512_add_epi16(top8[5], rnd), 4);
+        top8[7] = _mm512_srai_epi16(_mm512_add_epi16(top8[7], rnd), 4);
     }
-    svt_lbd_fdct32_N4_row_pass_x8_avx512(top8, output);
+
+    // Inline row pass: 4x 8x8 transpose -> fdct32_x8_top8_local -> 1x 8x8 transpose.
+    __m128i t[4][8], rin[32], rout[8], out8[8];
+    for (int r = 0; r < 8; r++) {
+        const __m256i lo = _mm512_castsi512_si256(top8[r]);
+        const __m256i hi = _mm512_extracti64x4_epi64(top8[r], 1);
+        t[0][r]          = _mm256_castsi256_si128(lo);
+        t[1][r]          = _mm256_extracti128_si256(lo, 1);
+        t[2][r]          = _mm256_castsi256_si128(hi);
+        t[3][r]          = _mm256_extracti128_si256(hi, 1);
+    }
+    for (int b = 0; b < 4; b++) {
+        transpose_8x8_epi16_local(t[b], rin + b * 8);
+    }
+    fdct32_x8_top8_local(rin, rout, 12);
+    transpose_8x8_epi16_local(rout, out8);
+
+    const __m512i z = _mm512_setzero_si512();
+    for (int r = 0; r < 8; r++) {
+        _mm256_storeu_si256((__m256i*)(output + r * 32 + 0), _mm256_cvtepi16_epi32(out8[r]));
+        _mm256_storeu_si256((__m256i*)(output + r * 32 + 8), _mm256_setzero_si256());
+        _mm512_storeu_si512((__m512i*)(output + r * 32 + 16), z);
+    }
+    for (int r = 8; r < 32; r++) {
+        _mm512_storeu_si512((__m512i*)(output + r * 32 + 0), z);
+        _mm512_storeu_si512((__m512i*)(output + r * 32 + 16), z);
+    }
 }
