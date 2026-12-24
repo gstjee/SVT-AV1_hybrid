@@ -931,3 +931,43 @@ All 6/6 SHA-256 matched on the first compile:
   - **Option 3 (`subp-cache`):** `svf()`/`cross_half()` almost never repeat (`0.2%`/`0.0%`). Even though full-pel `vf()` hits `39.5%` (`480k` calls), AVX-512 `vf()` is already so fast that hashing + tag/store L1d traffic slightly outweighs the saved calls (`+0.28%` / `+0.43%`).
 - **Action:** Reverted all Option 2 & Option 3 source changes cleanly back to `h_v1.7` (`073c5a9`); preserved benchmark logs in `tools/hybrid_bench/results.tsv`.
 - **Next recommended target:** **CfL / `UV_LOOP` redundancy elimination + AVX-512 CfL** (`UV_CFL` `3.1%` + `UV_LOOP` `4.8%–6.8%` from Option 1's 12W `MD_PD1` profile — pure CPU, zero wasted speculative work, zero GPU TDP contention).
+
+---
+
+## 23. `h_v1.8` — `--enable-cfl-opt` (Cross-Mode `alpha=0` DC Cache + Fused CfL Residual Kernel)
+
+*(Scope: Preset 5 @ 1080p, `LTO=OFF`, `PGO=OFF`, `SVT_AV1_STAGE_PROF=OFF`, `-mno-avx` untouched on `CODEC`, **TDP locked at 12W** via `intel-rapl-mmio:0` PL1/PL2=`12000000` µW, 100% bit-exact.)*
+
+### Changes Completed in `h_v1.8` (Gated behind `--enable-cfl-opt 0|1`, default `0`, top of `--help`)
+1. **Cross-mode CfL `alpha == 0` DC cache (`cfl_dc_cache[2]`, 80 bytes on `ModeDecisionContext`):**
+   - Zero heap alloc, zero stack bloat, reset per SB via `sb_epoch`.
+   - Caches exact `(dist, bits)` for `alpha_q3 == 0` (`UV_DC_PRED`) across all intra luma modes of the same block (`ind_uv_avail == 0` **and** `1`), keyed by `(sb_epoch, txb_ctx_gen, org_x, org_y, bsize, tx_depth, qp_index, pf_shape, dc_val)`.
+   - Seeded from `cfl_prediction`'s `UV_DC_PRED/DCT_DCT` evaluation when `skip_chroma_rate_est` parity matches (`is_full_loop == 0` ignores `mds_do_spatial_sse`).
+   - **Measured hit rates:**
+     - `H_10s.y4m`: **`86,582 / 216,696` (`40.0%` hit)** — skips 86,582 full `svt_aom_full_loop_uv` + `cfl_predict` + `residual_kernel` calls.
+     - `testsrc2_1080p_60.y4m`: **`14,926 / 27,264` (`54.7%` hit)**.
+2. **Fused `svt_cfl_predict_res_lbd_avx512` (`Source/Lib/ASM_AVX512/cfl_avx512.c`):**
+   - Fuses CfL prediction + `[0, 255]` clamp + subtraction directly into `int16_t cand_bf->residual`, eliminating the `scratch_prediction_ptr` write/re-read round-trip and second `svt_aom_residual_kernel` call inside `av1_cost_calc_cfl`.
+   - Keeps `w=4` (`37.3%`) and `w=8` (`45.3%`) strictly SSE4.1/AVX2 (zero ZMM instructions -> zero AVX-512 frequency transition on `82.6%` of calls); uses AVX-512 ZMM for `w=16/32`.
+   - Exact bit-for-bit negative rounding match to `_mm256_sign_epi16(_mm256_mulhrs_epi16(_mm256_abs_epi16(ac), alpha_q12), ac_sign)`.
+3. **Bumped `SVT_AV1_HYBRID_VERSION` to `"h_v1.8"`**; verified `lto_priv=0`, `vk_stage_prof=0`, `cfl_avx512=1`.
+
+### Bit-Exact Verification (vs `OriginalBin_LTO_PGO_off`, Preset 5, explicit `LD_LIBRARY_PATH`)
+All **6/6 SHA-256 PASS** for `--enable-avx512-tx-opt 1 --enable-cfl-opt 1`:
+- `H_10s.y4m` CRF 12 / 34 / 55: PASS (`2e20d808b8e45dc3...` at CRF 34)
+- `testsrc2_1080p_60.y4m` CRF 18 / 34 / 50: PASS (`a1cb40ac247974b8...` at CRF 34)
+
+### Verified 12W Interleaved Benchmarks (Preset 5, CRF 34, default keyint, `WARMUP=2`, `RUNS=4`)
+*(Format: new value as % of baseline, with explicit faster/slower wording.)*
+
+| Variant | Clip | Wall Time (Base → Hyb) | FPS (Base → Hyb) | User CPU (Base → Hyb) |
+|---|---|---:|---:|---:|
+| `h_v1.8_avxonly` (`txopt` alone) | `H_10s.y4m` | `11.300→11.020s` (**97.5%**, 2.54% faster) | `22.394→22.970` (**102.6%**, 2.57% faster) | `72.25→70.48s` (**97.6%**, 2.44% faster) |
+| `h_v1.8_v2` (`txopt` + fused CfL only) | `H_10s.y4m` | `11.225→11.020s` (**98.2%**, 1.86% faster) | `22.542→23.015` (**102.1%**, 2.10% faster) | `72.13→70.22s` (**97.4%**, 2.64% faster) |
+| **`h_v1.8_v3` (`txopt` + fused CfL + `cfl_dc_cache`)** | **`H_10s.y4m`** | **`11.380→11.105s` (97.6%, 2.48% faster)** | **`22.263→22.796` (102.4%, 2.40% faster)** | **`72.56→70.43s` (97.1%, 2.94% faster)** |
+| `h_v1.8_avxonly` (`txopt` alone) | `testsrc2` | `3.045→2.965s` (**97.4%**, 2.70% faster) | `20.325→20.902` (**102.8%**, 2.84% faster) | `15.59→15.20s` (**97.5%**, 2.47% faster) |
+| `h_v1.8_v2` (`txopt` + fused CfL only) | `testsrc2` | `3.035→2.975s` (**98.0%**, 2.02% faster) | `20.295→20.728` (**102.1%**, 2.13% faster) | `15.65→15.20s` (**97.1%**, 2.87% faster) |
+| **`h_v1.8_v3` (`txopt` + fused CfL + `cfl_dc_cache`)** | **`testsrc2`** | **`3.085→2.950s` (95.6%, 4.58% faster)** | **`20.108→20.958` (104.2%, 4.22% faster)** | **`15.59→15.25s` (97.8%, 2.18% faster)** |
+
+- **Takeaway:** Combining `--enable-avx512-tx-opt 1 --enable-cfl-opt 1` sets new **12W records** on both clips (`H_10s` user CPU **97.1%** of baseline / **2.94% faster**; `testsrc2` wall **95.6%** of baseline / **4.58% faster**, FPS **104.2%** / **4.22% faster**), with zero outliers on `testsrc2` and 4/4 rounds faster on both clips.
+- **Note on v1 (`--enable-cfl-opt 1` alone before fixes):** `H_10s` wall was 100.5% of baseline (0.48% slower), `testsrc2` wall was 101.7% (1.63% slower) due to (a) a 4.2 KiB unused stack struct, (b) unconditional ZMM instructions on `w=4/8` (`82.6%` of calls), and (c) `!ctx->mds_do_spatial_sse` accidentally blocking the DC cache. All three were diagnosed via hit-rate probes and fixed in `v3`.

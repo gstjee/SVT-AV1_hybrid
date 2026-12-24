@@ -3444,6 +3444,27 @@ static void pme_search(PictureControlSet* pcs, ModeDecisionContext* ctx, EbPictu
     }
 }
 
+#if EN_AVX512_SUPPORT
+void svt_cfl_predict_res_lbd_avx512(const int16_t* pred_buf_q3, uint8_t dc_val, const uint8_t* src, int32_t src_stride,
+                                    int16_t* res, int32_t res_stride, int32_t alpha_q3, int32_t width, int32_t height);
+#endif
+
+// Lean helper computing exact chroma pf_shape used inside svt_aom_full_loop_uv (full_loop.c:2301-2316).
+static INLINE uint8_t cfl_effective_pf_shape(const ModeDecisionContext* ctx, const ModeDecisionCandidateBuffer* cand_bf) {
+    uint8_t pf_shape = (uint8_t)ctx->pf_ctrls.pf_shape;
+    if (ctx->md_stage == MD_STAGE_3 && ctx->use_tx_shortcuts_mds3 && ctx->chroma_complexity == COMPONENT_LUMA) {
+        pf_shape = (uint8_t)N4_SHAPE;
+    } else if (ctx->tx_shortcut_ctrls.apply_pf_on_coeffs && ctx->md_stage == MD_STAGE_3 &&
+               ctx->chroma_complexity == COMPONENT_LUMA) {
+        const TxSize   tx_size_uv = av1_get_max_uv_txsize(ctx->blk_geom->bsize, 1, 1);
+        const uint16_t th         = (uint16_t)((tx_size_wide[tx_size_uv] >> 4) * (tx_size_high[tx_size_uv] >> 4));
+        if ((cand_bf->cnt_nz_coeff < th) || !cand_bf->block_has_coeff) {
+            pf_shape = (uint8_t)N4_SHAPE;
+        }
+    }
+    return pf_shape;
+}
+
 static void av1_cost_calc_cfl(PictureControlSet* pcs, ModeDecisionCandidateBuffer* cand_bf, ModeDecisionContext* ctx,
                               uint32_t component_mask, EbPictureBufferDesc* input_pic,
                               uint32_t input_cb_origin_in_index, uint32_t blk_chroma_origin_index,
@@ -3482,41 +3503,57 @@ static void av1_cost_calc_cfl(PictureControlSet* pcs, ModeDecisionCandidateBuffe
                                                           CFL_PRED_U); // once for U, once for V
         assert(chroma_width * CFL_BUF_LINE + chroma_height <= CFL_BUF_SQUARE);
 
-        if (!SVT_EFFECTIVE_HBD_MD(ctx->hbd_md)) {
-            svt_cfl_predict_lbd(ctx->pred_buf_q3,
-                                &(cand_bf->pred->u_buffer[blk_chroma_origin_index]),
-                                cand_bf->pred->u_stride,
-                                &(ctx->scratch_prediction_ptr->u_buffer[blk_chroma_origin_index]),
-                                ctx->scratch_prediction_ptr->u_stride,
-                                alpha_q3,
-                                8,
-                                chroma_width,
-                                chroma_height);
-        } else {
-            svt_cfl_predict_hbd(ctx->pred_buf_q3,
-                                ((uint16_t*)cand_bf->pred->u_buffer) + blk_chroma_origin_index,
-                                cand_bf->pred->u_stride,
-                                ((uint16_t*)ctx->scratch_prediction_ptr->u_buffer) + blk_chroma_origin_index,
-                                ctx->scratch_prediction_ptr->u_stride,
-                                alpha_q3,
-                                10,
-                                chroma_width,
-                                chroma_height);
-        }
+#if EN_AVX512_SUPPORT
+        if (ctx->cfl_opt_on && svt_aom_use_avx512 && !SVT_EFFECTIVE_HBD_MD(ctx->hbd_md)) {
+            svt_cfl_predict_res_lbd_avx512(
+                ctx->pred_buf_q3,
+                cand_bf->pred->u_buffer[blk_chroma_origin_index],
+                input_pic->u_buffer + input_cb_origin_in_index,
+                input_pic->u_stride,
+                (int16_t*)cand_bf->residual->u_buffer + blk_chroma_origin_index,
+                cand_bf->residual->u_stride,
+                alpha_q3,
+                (int32_t)chroma_width,
+                (int32_t)chroma_height);
+        } else
+#endif
+        {
+            if (!SVT_EFFECTIVE_HBD_MD(ctx->hbd_md)) {
+                svt_cfl_predict_lbd(ctx->pred_buf_q3,
+                                    &(cand_bf->pred->u_buffer[blk_chroma_origin_index]),
+                                    cand_bf->pred->u_stride,
+                                    &(ctx->scratch_prediction_ptr->u_buffer[blk_chroma_origin_index]),
+                                    ctx->scratch_prediction_ptr->u_stride,
+                                    alpha_q3,
+                                    8,
+                                    chroma_width,
+                                    chroma_height);
+            } else {
+                svt_cfl_predict_hbd(ctx->pred_buf_q3,
+                                    ((uint16_t*)cand_bf->pred->u_buffer) + blk_chroma_origin_index,
+                                    cand_bf->pred->u_stride,
+                                    ((uint16_t*)ctx->scratch_prediction_ptr->u_buffer) + blk_chroma_origin_index,
+                                    ctx->scratch_prediction_ptr->u_stride,
+                                    alpha_q3,
+                                    10,
+                                    chroma_width,
+                                    chroma_height);
+            }
 
-        // Cb Residual
-        svt_aom_residual_kernel(input_pic->u_buffer,
-                                input_cb_origin_in_index,
-                                input_pic->u_stride,
-                                ctx->scratch_prediction_ptr->u_buffer,
-                                blk_chroma_origin_index,
-                                ctx->scratch_prediction_ptr->u_stride,
-                                (int16_t*)cand_bf->residual->u_buffer,
-                                blk_chroma_origin_index,
-                                cand_bf->residual->u_stride,
-                                SVT_EFFECTIVE_HBD_MD(ctx->hbd_md),
-                                chroma_width,
-                                chroma_height);
+            // Cb Residual
+            svt_aom_residual_kernel(input_pic->u_buffer,
+                                    input_cb_origin_in_index,
+                                    input_pic->u_stride,
+                                    ctx->scratch_prediction_ptr->u_buffer,
+                                    blk_chroma_origin_index,
+                                    ctx->scratch_prediction_ptr->u_stride,
+                                    (int16_t*)cand_bf->residual->u_buffer,
+                                    blk_chroma_origin_index,
+                                    cand_bf->residual->u_stride,
+                                    SVT_EFFECTIVE_HBD_MD(ctx->hbd_md),
+                                    chroma_width,
+                                    chroma_height);
+        }
         svt_aom_full_loop_uv(pcs,
                              ctx,
                              cand_bf,
@@ -3556,41 +3593,57 @@ static void av1_cost_calc_cfl(PictureControlSet* pcs, ModeDecisionCandidateBuffe
                                                              CFL_PRED_V); // once for U, once for V
         assert(chroma_width * CFL_BUF_LINE + chroma_height <= CFL_BUF_SQUARE);
 
-        if (!SVT_EFFECTIVE_HBD_MD(ctx->hbd_md)) {
-            svt_cfl_predict_lbd(ctx->pred_buf_q3,
-                                &(cand_bf->pred->v_buffer[blk_chroma_origin_index]),
-                                cand_bf->pred->v_stride,
-                                &(ctx->scratch_prediction_ptr->v_buffer[blk_chroma_origin_index]),
-                                ctx->scratch_prediction_ptr->v_stride,
-                                alpha_q3,
-                                8,
-                                chroma_width,
-                                chroma_height);
-        } else {
-            svt_cfl_predict_hbd(ctx->pred_buf_q3,
-                                ((uint16_t*)cand_bf->pred->v_buffer) + blk_chroma_origin_index,
-                                cand_bf->pred->v_stride,
-                                ((uint16_t*)ctx->scratch_prediction_ptr->v_buffer) + blk_chroma_origin_index,
-                                ctx->scratch_prediction_ptr->v_stride,
-                                alpha_q3,
-                                10,
-                                chroma_width,
-                                chroma_height);
-        }
+#if EN_AVX512_SUPPORT
+        if (ctx->cfl_opt_on && svt_aom_use_avx512 && !SVT_EFFECTIVE_HBD_MD(ctx->hbd_md)) {
+            svt_cfl_predict_res_lbd_avx512(
+                ctx->pred_buf_q3,
+                cand_bf->pred->v_buffer[blk_chroma_origin_index],
+                input_pic->v_buffer + input_cb_origin_in_index,
+                input_pic->v_stride,
+                (int16_t*)cand_bf->residual->v_buffer + blk_chroma_origin_index,
+                cand_bf->residual->v_stride,
+                alpha_q3,
+                (int32_t)chroma_width,
+                (int32_t)chroma_height);
+        } else
+#endif
+        {
+            if (!SVT_EFFECTIVE_HBD_MD(ctx->hbd_md)) {
+                svt_cfl_predict_lbd(ctx->pred_buf_q3,
+                                    &(cand_bf->pred->v_buffer[blk_chroma_origin_index]),
+                                    cand_bf->pred->v_stride,
+                                    &(ctx->scratch_prediction_ptr->v_buffer[blk_chroma_origin_index]),
+                                    ctx->scratch_prediction_ptr->v_stride,
+                                    alpha_q3,
+                                    8,
+                                    chroma_width,
+                                    chroma_height);
+            } else {
+                svt_cfl_predict_hbd(ctx->pred_buf_q3,
+                                    ((uint16_t*)cand_bf->pred->v_buffer) + blk_chroma_origin_index,
+                                    cand_bf->pred->v_stride,
+                                    ((uint16_t*)ctx->scratch_prediction_ptr->v_buffer) + blk_chroma_origin_index,
+                                    ctx->scratch_prediction_ptr->v_stride,
+                                    alpha_q3,
+                                    10,
+                                    chroma_width,
+                                    chroma_height);
+            }
 
-        // Cr Residual
-        svt_aom_residual_kernel(input_pic->v_buffer,
-                                input_cb_origin_in_index,
-                                input_pic->v_stride,
-                                ctx->scratch_prediction_ptr->v_buffer,
-                                blk_chroma_origin_index,
-                                ctx->scratch_prediction_ptr->v_stride,
-                                (int16_t*)cand_bf->residual->v_buffer,
-                                blk_chroma_origin_index,
-                                cand_bf->residual->v_stride,
-                                SVT_EFFECTIVE_HBD_MD(ctx->hbd_md),
-                                chroma_width,
-                                chroma_height);
+            // Cr Residual
+            svt_aom_residual_kernel(input_pic->v_buffer,
+                                    input_cb_origin_in_index,
+                                    input_pic->v_stride,
+                                    ctx->scratch_prediction_ptr->v_buffer,
+                                    blk_chroma_origin_index,
+                                    ctx->scratch_prediction_ptr->v_stride,
+                                    (int16_t*)cand_bf->residual->v_buffer,
+                                    blk_chroma_origin_index,
+                                    cand_bf->residual->v_stride,
+                                    SVT_EFFECTIVE_HBD_MD(ctx->hbd_md),
+                                    chroma_width,
+                                    chroma_height);
+        }
         svt_aom_full_loop_uv(pcs,
                              ctx,
                              cand_bf,
@@ -3633,6 +3686,9 @@ static uint64_t md_cfl_rd_pick_alpha(PictureControlSet* pcs, ModeDecisionCandida
         0);
     uint64_t best_rd_uv[CFL_JOINT_SIGNS][CFL_PRED_PLANES];
     uint8_t  best_c[CFL_JOINT_SIGNS][CFL_PRED_PLANES];
+    const bool use_dc_cache = ctx->cfl_opt_on && !SVT_EFFECTIVE_HBD_MD(ctx->hbd_md) &&
+        !is_inter_mode(cand_bf->cand->block_mi.mode) && !cand_bf->cand->block_mi.use_intrabc;
+    const uint8_t pf_shape = use_dc_cache ? cfl_effective_pf_shape(ctx, cand_bf) : 0;
 
     for (uint8_t plane = 0; plane < CFL_PRED_PLANES; plane++) {
         coeff_bits                               = 0;
@@ -3650,17 +3706,48 @@ static uint64_t md_cfl_rd_pick_alpha(PictureControlSet* pcs, ModeDecisionCandida
         const uint8_t joint_sign_neg            = PLANE_SIGN_TO_JOINT_SIGN(plane, CFL_SIGN_ZERO, CFL_SIGN_NEG);
         cand_bf->cand->block_mi.cfl_alpha_idx   = 0;
         cand_bf->cand->block_mi.cfl_alpha_signs = joint_sign_neg;
-        // Only caculate cfl cost for joint_sign_neg
-        av1_cost_calc_cfl(pcs,
-                          cand_bf,
-                          ctx,
-                          (plane == 0) ? COMPONENT_CHROMA_CB : COMPONENT_CHROMA_CR,
-                          input_pic,
-                          input_cb_origin_in_index,
-                          blk_chroma_origin_index,
-                          full_dist,
-                          &coeff_bits,
-                          0);
+        const uint8_t dc_val = (plane == 0) ? cand_bf->pred->u_buffer[blk_chroma_origin_index]
+                                            : cand_bf->pred->v_buffer[blk_chroma_origin_index];
+        bool dc_hit = false;
+        if (use_dc_cache) {
+            const typeof(ctx->cfl_dc_cache[0])* e = &ctx->cfl_dc_cache[plane];
+            if (e->valid && e->sb_epoch == ctx->sb_epoch && e->txb_ctx_gen == ctx->txb_ctx_gen &&
+                e->org_x == (uint16_t)ctx->blk_org_x && e->org_y == (uint16_t)ctx->blk_org_y &&
+                e->bsize == (uint8_t)ctx->blk_geom->bsize && e->tx_depth == cand_bf->cand->block_mi.tx_depth &&
+                e->qp_index == (uint8_t)ctx->qp_index && e->pf_shape == pf_shape && e->dc_val == dc_val) {
+                full_dist[DIST_SSD][DIST_CALC_RESIDUAL] = e->dist;
+                coeff_bits                              = e->bits;
+                dc_hit                                  = true;
+            }
+        }
+        if (!dc_hit) {
+            // Only caculate cfl cost for joint_sign_neg
+            av1_cost_calc_cfl(pcs,
+                              cand_bf,
+                              ctx,
+                              (plane == 0) ? COMPONENT_CHROMA_CB : COMPONENT_CHROMA_CR,
+                              input_pic,
+                              input_cb_origin_in_index,
+                              blk_chroma_origin_index,
+                              full_dist,
+                              &coeff_bits,
+                              0);
+            if (use_dc_cache) {
+                typeof(ctx->cfl_dc_cache[0])* e = &ctx->cfl_dc_cache[plane];
+                e->sb_epoch    = ctx->sb_epoch;
+                e->txb_ctx_gen = ctx->txb_ctx_gen;
+                e->org_x       = (uint16_t)ctx->blk_org_x;
+                e->org_y       = (uint16_t)ctx->blk_org_y;
+                e->bsize       = (uint8_t)ctx->blk_geom->bsize;
+                e->tx_depth    = cand_bf->cand->block_mi.tx_depth;
+                e->qp_index    = (uint8_t)ctx->qp_index;
+                e->pf_shape    = pf_shape;
+                e->dc_val      = dc_val;
+                e->valid       = 1;
+                e->dist        = full_dist[DIST_SSD][DIST_CALC_RESIDUAL];
+                e->bits        = coeff_bits;
+            }
+        }
         if (coeff_bits != INT64_MAX) {
             // Collect RD stats for CFL_SIGN_NEG
             const int32_t alpha_rate_neg      = ctx->md_rate_est_ctx->cfl_alpha_fac_bits[joint_sign_neg][plane][0];
@@ -3857,6 +3944,39 @@ static void cfl_prediction(PictureControlSet* pcs, ModeDecisionCandidateBuffer* 
                              &cb_coeff_bits,
                              &cr_coeff_bits,
                              0);
+        // Seed cross-mode CfL alpha=0 DC cache when UV_DC_PRED/DCT_DCT matches exact skip_chroma_rate_est parity.
+        // Note: full_loop_uv is called with is_full_loop=0 here, so mds_do_spatial_sse is NOT used.
+        if (ctx->cfl_opt_on && !SVT_EFFECTIVE_HBD_MD(ctx->hbd_md) &&
+            !is_inter_mode(cand_bf->cand->block_mi.mode) && !cand_bf->cand->block_mi.use_intrabc &&
+            non_cfl_uv_mode == UV_DC_PRED && non_cfl_tx_type == DCT_DCT) {
+            const TxSize   tx_size_uv = av1_get_max_uv_txsize(ctx->blk_geom->bsize, 1, 1);
+            const bool     lvl_approx = (ctx->rate_est_ctrls.coeff_rate_est_lvl >= 2 ||
+                                         ctx->rate_est_ctrls.coeff_rate_est_lvl == 0);
+            const uint64_t skip_th    = ((uint64_t)tx_size_wide[tx_size_uv] * tx_size_high[tx_size_uv]) >> 6;
+            if (!lvl_approx || ((cand_bf->eob.u[0] < skip_th) == (cand_bf->eob.v[0] < skip_th))) {
+                const uint8_t pf_shape = cfl_effective_pf_shape(ctx, cand_bf);
+                const uint8_t dcs[2]   = {cand_bf->pred->u_buffer[blk_chroma_origin_index],
+                                          cand_bf->pred->v_buffer[blk_chroma_origin_index]};
+                const uint64_t dists[2] = {cb_full_distortion[DIST_SSD][DIST_CALC_RESIDUAL],
+                                           cr_full_distortion[DIST_SSD][DIST_CALC_RESIDUAL]};
+                const uint64_t bits[2]  = {cb_coeff_bits, cr_coeff_bits};
+                for (int p = 0; p < 2; p++) {
+                    typeof(ctx->cfl_dc_cache[0])* e = &ctx->cfl_dc_cache[p];
+                    e->sb_epoch    = ctx->sb_epoch;
+                    e->txb_ctx_gen = ctx->txb_ctx_gen;
+                    e->org_x       = (uint16_t)ctx->blk_org_x;
+                    e->org_y       = (uint16_t)ctx->blk_org_y;
+                    e->bsize       = (uint8_t)ctx->blk_geom->bsize;
+                    e->tx_depth    = cand_bf->cand->block_mi.tx_depth;
+                    e->qp_index    = (uint8_t)ctx->qp_index;
+                    e->pf_shape    = pf_shape;
+                    e->dc_val      = dcs[p];
+                    e->valid       = 1;
+                    e->dist        = dists[p];
+                    e->bits        = bits[p];
+                }
+            }
+        }
 
         non_cfl_cost = RDCOST(
             full_lambda,

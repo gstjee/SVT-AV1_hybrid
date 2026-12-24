@@ -1375,6 +1375,23 @@ typedef struct ModeDecisionContext {
     // MDS0 luma variances of the current block against its prepared source terms
     SrcVarCtx src_var;
     bool      src_var_on;
+    // h_v1.8: CfL alpha=0 DC cache (80 B total, hits across all intra luma modes of the same block!)
+    struct {
+        uint32_t sb_epoch;
+        uint32_t txb_ctx_gen;
+        uint16_t org_x;
+        uint16_t org_y;
+        uint8_t  bsize;
+        uint8_t  tx_depth;
+        uint8_t  qp_index;
+        uint8_t  pf_shape;
+        uint8_t  dc_val;
+        uint8_t  valid;
+        uint16_t pad;
+        uint64_t dist;
+        uint64_t bits;
+    } cfl_dc_cache[2];
+    bool      cfl_opt_on;
     DECLARE_ALIGNED(16, int8_t, md_coeff_contexts[MAX_TX_SQUARE]);
 } ModeDecisionContext;
 
