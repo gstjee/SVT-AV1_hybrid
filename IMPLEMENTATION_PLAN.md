@@ -885,3 +885,49 @@ All 6/6 SHA-256 matched on the first compile:
 | **`testsrc2_1080p_60.y4m`** | **`2.230->2.175s`** | **`+2.53%`** | **`+1.91%`** | **`11.12->10.93s`** | **`-1.75%`** | `516->514%` | `2786->2724` |
 
 - **Takeaway:** Zero outliers across all 16 rounds; **4/4 rounds faster on both clips in user CPU** (and 4/4 on `H_10s` in wall/FPS). Both `h_v1.6` and `h_v1.7` sit squarely in the **`+2.1% to +2.6%` wall / `-1.8% to -2.6%` user CPU** band — pure-CPU RTCD AVX-512 headroom at Preset 5 @ 1080p (`LTO=OFF`, `PGO=OFF`, `-mno-avx`) is now effectively saturated.
+
+---
+
+## 22. 12W TDP Lock Baseline + Option 2 (`PREP_SUBP` Vulkan) & Option 3 (`subp-cache`) Experiments (Reverted)
+
+*(Scope: Preset 5 @ 1080p, `LTO=OFF`, `PGO=OFF`, `SVT_AV1_STAGE_PROF=OFF`, `-mno-avx` untouched on `CODEC`, **TDP locked at 12W** via `/sys/class/powercap/intel-rapl-mmio:0/constraint_{0,1}_power_limit_uw = 12000000`, 100% bit-exact.)*
+
+### Fresh 12W Baseline (`h_v1.7` vs `OriginalBin_LTO_PGO_off`, `WARMUP=2`, `RUNS=4`)
+
+| Clip | Wall (Base -> Hyb) | Wall Delta | FPS Delta | User CPU (Base -> Hyb) | User Delta | CPU% / MHz / Temp |
+|---|---|---:|---:|---:|---:|---|
+| **`H_10s.y4m`** | `11.115->10.790s` (`22.790->23.452 fps`) | **`+3.01%`** | **`+2.90%`** | `71.35->69.53s` | **`-2.54%`** | `650->656%`, `1882->1880 MHz`, `65.1->65.4°C` |
+| **`testsrc2_1080p_60.y4m`** | `3.010->2.905s` (`20.527->21.235 fps`) | **`+3.61%`** | **`+3.45%`** | `15.48->14.95s` | **`-3.36%`** | `529->532%`, `2114->2030 MHz`, `67.5->67.6°C` |
+
+### What Was Tested in `h_v1.8` (Both 12/12 SHA-256 Bit-Exact PASS, Both Reverted)
+1. **Option 2 (`--enable-subp-hybrid 0|1`):**
+   - Async single-slot zero-copy BDA Vulkan dispatch (`subp_halfpel.comp`, 160 B SLM, gen-tagged direct host writes to `4096`-aligned `pcs->vk_subp_table` — zero `memset`, zero readback `memcpy`, `noy8b` `syowner` fix for `enhanced_pic`, `svt_aom_free` fix for `svt_aom_memalign`).
+   - Exactness: **6/6 SHA-256 PASS** (`H_10s` CRF 12/34/55, `testsrc2` CRF 18/34/50) and 0 GPU/CPU variance mismatches.
+   - Measured GPU stats (`H_10s.y4m` CRF 34, 249 inter frames): **`16,505.5` avg tasks/f**, `upload=0.100 ms/f`, **`gpu=4.344 ms/f`**, **`wait=2.480 ms/f`**.
+   - Hit-rate probe (`H_10s`): `vk_hit=699,991` / `1,054,537` lookups (`66.4%`), `vk_notready=55,254` (`5.2%`), `vk_mvmiss=299,292` (`28.4%`) — only **`17.0%`** of `4,109,870` GPU tasks were ever read by `MD_PD1` (`83.0%` wasted speculative work!).
+2. **Option 3 (`--enable-subp-cache 0|1`):**
+   - Direct-mapped per-`ModeDecisionContext` variance memoization cache reset per SB via `sb_epoch`.
+   - Exactness: **6/6 SHA-256 PASS** (`H_10s` CRF 12/34/55, `testsrc2` CRF 18/34/50).
+   - Hit-rate probe (`H_10s`, 512 entries = 16 KiB):
+     - `svf()`: **`26,648 / 10,882,036` (`0.2%` hit)** — pure L1d pollution & hash overhead.
+     - `cross_half()`: **`0 / 1,149,676` (`0.0%` hit)** — pure wasted stores/lookups.
+     - Full-pel center `vf()`: **`479,737 / 1,213,798` (`39.5%` hit)**.
+   - Trimmed to a lean 128-entry (4 KiB) **full-pel-only `vf()`** cache (`h_v1.8_fpcache`, zero `svf()`/`cross()` overhead).
+
+### Verified 12W Interleaved Results (Preset 5, CRF 34, default keyint, `WARMUP=2`, `RUNS=4`)
+
+| Variant | `H_10s` Wall Δ | `H_10s` User Δ | `testsrc2` Wall Δ | `testsrc2` User Δ | Verdict |
+|---|---:|---:|---:|---:|---|
+| **`h_v1.8_avxonly` (`avx512-tx-opt` alone)** | **`+2.54%`** (`11.30->11.02s`) | **`-2.44%`** (`72.25->70.48s`) | **`+2.70%`** (`3.045->2.965s`) | **`-2.47%`** (`15.59->15.20s`) | **Baseline parity (0 overhead)** |
+| `h_v1.8_cache` (512-entry `svf+cross+ctr`) | `-0.58%` (`11.23->11.30s`) | `-1.68%` (`71.86->70.65s`) | `-0.50%` (`3.010->3.025s`) | `-0.68%` (`15.48->15.38s`) | Reverted (`+0.8%..+1.8%` user loss) |
+| `h_v1.8_vksubp` (Vulkan `PREP_SUBP`) | `-0.79%` (`11.26->11.35s`) | `-0.69%` (`72.07->71.57s`) | `-2.27%` (`3.010->3.080s`) | `-1.38%` (`15.53->15.32s`) | Reverted (`83%` wasted GPU tasks + 12W TDP sharing) |
+| `h_v1.8_fpcache` (128-entry full-pel only) | `+2.09%` (`10.28->10.07s`) | `-2.43%` (`70.16->68.46s`) | `+2.78%` (`2.775->2.700s`) | `-2.07%` (`14.97->14.66s`) | Tested direct A/B below |
+
+- **Direct back-to-back 12W A/B (`avxonly` vs `avx+fpcache`):**
+  - `H_10s.y4m` clean pairs r2–r4 (user CPU): `68.11->68.33s` (`+0.32%`), `70.44->70.71s` (`+0.38%`), `70.35->70.44s` (`+0.13%`) — mean **`+0.28%` slower**.
+  - `testsrc2_1080p_60.y4m` median (user CPU): `15.13->15.20s` (**`+0.43%` slower**).
+- **Root-cause takeaway:**
+  - **Option 2 (`PREP_SUBP` GPU):** At 12W shared CPU+iGPU TDP, speculative prepass runs **`4.34 ms/f` on GPU** (> `~2.4 ms/f` CPU wall), wastes **`83%`** of dispatched tasks, and steals package power from CPU cores.
+  - **Option 3 (`subp-cache`):** `svf()`/`cross_half()` almost never repeat (`0.2%`/`0.0%`). Even though full-pel `vf()` hits `39.5%` (`480k` calls), AVX-512 `vf()` is already so fast that hashing + tag/store L1d traffic slightly outweighs the saved calls (`+0.28%` / `+0.43%`).
+- **Action:** Reverted all Option 2 & Option 3 source changes cleanly back to `h_v1.7` (`073c5a9`); preserved benchmark logs in `tools/hybrid_bench/results.tsv`.
+- **Next recommended target:** **CfL / `UV_LOOP` redundancy elimination + AVX-512 CfL** (`UV_CFL` `3.1%` + `UV_LOOP` `4.8%–6.8%` from Option 1's 12W `MD_PD1` profile — pure CPU, zero wasted speculative work, zero GPU TDP contention).
