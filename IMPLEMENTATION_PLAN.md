@@ -1015,3 +1015,43 @@ All **6/6 SHA-256 PASS** for `--enable-avx512-tx-opt 1 --enable-cfl-opt 1 --enab
 | **`h_v1.9_d1_final` (with `d1`)** | **`testsrc2`** | **`3.010→2.935s` (97.51%, 2.56% faster)** | **`20.437→21.046` (102.98%, 2.98% faster)** | **`15.50→15.07s` (97.23%, 2.85% faster)** | `2065→2059 MHz`, `69.9→69.9°C` |
 
 - **Takeaway:** `h_v1.9` sets a **new all-time 12W `H_10s.y4m` wall & FPS record** (`10.915s`, `96.81%` of baseline, **3.30% faster** wall; `23.220 fps`, **3.31% faster** FPS; user CPU `96.70%` of baseline, **3.42% faster**) with matched clocks and temperatures (`1884→1890 MHz`, `68.9→68.8°C`), and solidly improves `testsrc2` user CPU (`97.23%` of baseline, **2.85% faster** vs `h_v1.8`'s `97.8%` / `2.18% faster`).
+
+---
+
+## 25. `h_v2.0` — Fast `N4_SHAPE` AVX-512 Transforms (`8x8_N4`, `16x16_N4`, `32x32_N4`)
+
+*(Scope: Preset 5 @ 1080p, `LTO=OFF`, `PGO=OFF`, `SVT_AV1_STAGE_PROF=OFF`, `-mno-avx` untouched on `CODEC`, **TDP locked at 12W** via `intel-rapl-mmio:0` PL1/PL2=`12000000` µW, 100% bit-exact.)*
+
+### Probe Findings (`FTX_UV` = `3,857.0M` cycles on `H_10s`, `543.2M` on `testsrc2`)
+- `tx=3 (TX_32X32) pf=2 (N4_SHAPE)`: **`745.3M` cycles (`19.3%` on `H_10s`, `28.2%` on `testsrc2`, `4,061` cyc/call)** — previously ran **two full 32×32 transposes + full 32-col `fdct32_x32_avx512`** on 24 zero rows/cols.
+- `tx=1 (TX_8X8) pf=2 (N4_SHAPE)`: **`207.7M` cycles (`5.4%`, `1,009` cyc/call)** — 65% slower than full `TX_8X8` (`610` cyc/call) because it fell back to 32-bit AVX2, even though `write_buffer_8x8_N4` writes only the top-left **2×2** coefficients!
+- `tx=2 (TX_16X16) pf=2 (N4_SHAPE)`: **`353.9M` cycles (`9.2%`, `1,523` cyc/call)** — widened `rin[16]` to `__m256i` and ran `fdct16_x16_bit` for the row pass instead of `fdct16_x8_bit`.
+- Also confirmed `h_v1.9`'s `--enable-optb-opt` cut total `svt_av1_optimize_b` cycles from `21,567M → 19,429M` (**90.1%** of before) on `H_10s` and `8,891M → 8,168M` (**91.9%**) on `testsrc2`.
+
+### Changes Completed in `h_v2.0` (53 total RTCD bindings under `--enable-avx512-tx-opt`)
+1. **`svt_av1_fwd_txfm2d_8x8_N4_avx512`** (`Source/Lib/ASM_AVX512/lowbd_fwd_txfm_small_avx512.c`, bound in `aom_dsp_rtcd.{h,c}`):
+   - Int16 `fdct8_x8` column pass → top 2 rows only → 2-lane row `fdct8_x8` → 4 ZMM zero stores + top-left 2×2 output.
+   - **Per-kernel probe drop:** `H_10s` `207.7M → 126.3M` (**60.8%**, **1.64× faster**); `testsrc2` `8.2M → 2.8M` (**34.1%**, **2.94× faster**).
+2. **`svt_av1_fwd_txfm2d_16x16_N4_avx512`** (`lowbd_fwd_txfm_small_avx512.c`):
+   - Added `fdct16_x8_bit` (`__m128i`, `cospi12_q13`) replacing widened `__m256i fdct16_x16_bit` in the row pass (2× narrower).
+   - **Per-kernel probe drop:** `H_10s` `353.9M → 248.0M` (**70.1%**, **1.43× faster**); `testsrc2` `8.2M → 5.8M` (**70.7%**, **1.41× faster**).
+3. **`svt_lbd_fwd_txfm2d_32x32_N4_dct_avx512`** (`lowbd_fwd_txfm2d_avx512.c` + `svt_lbd_fdct32_N4_row_pass_x8_avx512`):
+   - Eliminated both full 32×32 transposes and replaced 32-col row DCT with `4× transpose_8x8_epi16 + fdct32_x8_bit + 1× transpose_8x8_epi16`.
+   - Normalized to `tx=3 pf=0`, dropped from `1.01×` to `0.96×` (note: remaining cost is `fdct32_x32_avx512` col-pass register pressure — `0x1240` stack frame, 24 spills — plus 56 spills at the cross-TU `row_pass` call boundary and 4 KiB output zeroing).
+4. **Bumped `SVT_AV1_HYBRID_VERSION` to `"h_v2.0"`**; verified `lto_priv=0`, `vk_stage_prof=0`, `n4_8x8=1`.
+
+### Bit-Exact Verification (vs `OriginalBin_LTO_PGO_off`, Preset 5, explicit `LD_LIBRARY_PATH`)
+All **6/6 SHA-256 PASS** on first compile (`--enable-avx512-tx-opt 1 --enable-cfl-opt 1 --enable-optb-opt 1`):
+- `H_10s.y4m` CRF 12 / 34 / 55: PASS
+- `testsrc2_1080p_60.y4m` CRF 18 / 34 / 50: PASS
+
+### Verified 12W Interleaved Benchmarks (Preset 5, CRF 34, default keyint, `WARMUP=2`, `RUNS=4`)
+*(Format: new value as % of baseline, with explicit faster/slower wording.)*
+
+| Variant | Clip | Wall Time (Base → Hyb) | FPS (Base → Hyb) | User CPU (Base → Hyb) | Clocks / Temp |
+|---|---|---:|---:|---:|---|
+| `h_v2.0_n4_opt` (r3/r4 `cpu%` dip) | `H_10s.y4m` | `11.140→11.010s` (**98.83%**, 1.18% faster) | `22.728→23.003` (**101.21%**, 1.21% faster) | **`71.89→69.43s` (96.58%, 3.55% faster)** | `1892→1884 MHz`, `67.8→67.8°C` |
+| **`h_v2.0_n4_confirm` (clean 4/4)** | **`H_10s.y4m`** | **`11.135→10.890s` (97.80%, 2.25% faster)** | **`22.735→23.267` (102.34%, 2.34% faster)** | **`71.67→69.53s` (97.01%, 3.08% faster)** | `1886→1864 MHz`, `68.6→68.3°C` |
+| **`h_v2.0_n4_opt` (clean 4/4)** | **`testsrc2`** | **`2.970→2.910s` (97.98%, 2.06% faster)** | **`20.764→21.316` (102.66%, 2.66% faster)** | **`15.44→14.97s` (96.96%, 3.10% faster)** | `2048→2014 MHz`, `69.3→69.1°C` |
+
+- **Takeaway:** Strictly new **all-time 12W absolute records** on both clips — `H_10s.y4m` median wall **`10.890s`** / **`23.267 fps`** / user **`69.43–69.53s`**, and `testsrc2` median wall **`2.910s`** / **`21.316 fps`** / user **`14.97s`** (4/4 rounds faster on both clips in wall, FPS, and user CPU).
