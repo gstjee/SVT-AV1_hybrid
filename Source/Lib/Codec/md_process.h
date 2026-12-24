@@ -1392,6 +1392,7 @@ typedef struct ModeDecisionContext {
         uint64_t bits;
     } cfl_dc_cache[2];
     bool      cfl_opt_on;
+    bool      optb_opt_on;
     DECLARE_ALIGNED(16, int8_t, md_coeff_contexts[MAX_TX_SQUARE]);
 } ModeDecisionContext;
 

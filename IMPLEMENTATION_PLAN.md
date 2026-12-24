@@ -971,3 +971,47 @@ All **6/6 SHA-256 PASS** for `--enable-avx512-tx-opt 1 --enable-cfl-opt 1`:
 
 - **Takeaway:** Combining `--enable-avx512-tx-opt 1 --enable-cfl-opt 1` sets new **12W records** on both clips (`H_10s` user CPU **97.1%** of baseline / **2.94% faster**; `testsrc2` wall **95.6%** of baseline / **4.58% faster**, FPS **104.2%** / **4.22% faster**), with zero outliers on `testsrc2` and 4/4 rounds faster on both clips.
 - **Note on v1 (`--enable-cfl-opt 1` alone before fixes):** `H_10s` wall was 100.5% of baseline (0.48% slower), `testsrc2` wall was 101.7% (1.63% slower) due to (a) a 4.2 KiB unused stack struct, (b) unconditional ZMM instructions on `w=4/8` (`82.6%` of calls), and (c) `!ctx->mds_do_spatial_sse` accidentally blocking the DC cache. All three were diagnosed via hit-rate probes and fixed in `v3`.
+
+---
+
+## 24. `h_v1.9` — `--enable-optb-opt` (`UV_LOOP` Probe Discovery + Bit-Exact `svt_av1_optimize_b` Fast Paths)
+
+*(Scope: Preset 5 @ 1080p, `LTO=OFF`, `PGO=OFF`, `SVT_AV1_STAGE_PROF=OFF`, `-mno-avx` untouched on `CODEC`, **TDP locked at 12W** via `intel-rapl-mmio:0` PL1/PL2=`12000000` µW, 100% bit-exact.)*
+
+### Profiling Findings That Redirected Effort (Saved Wasted Work)
+Cycle probes inside `svt_aom_full_loop_uv`, `compute_cfl_ac_components`, `svt_aom_quantize_inv_quantize`, and `update_coeff_simple` showed:
+- `compute_cfl_ac_components`: `inv_tx=272.1M`, `sub=21.5M`, `avg=19.9M` on `H_10s` (`sub+avg` = **0.2%** of `UV_LOOP` — not worth vectorizing).
+- `svt_aom_picture_full_distortion32_bits_single` when `eob == 0`: already fast-pathed (`svt_full_distortion_kernel_cbf_zero32_bits`); only `55.0M` cycles (**0.3%** of `UV_LOOP`) on `H_10s` and `3.7M` on `testsrc2`.
+- **`svt_aom_full_loop_uv` (`17,946.7M` cycles on `H_10s`, `4,667.8M` on `testsrc2`):**
+  - `quant` (`svt_aom_quantize_inv_quantize`): **50.7%** (`H_10s`, `9,100.8M`) / **71.5%** (`testsrc2`, `3,339.3M`), of which **`svt_av1_optimize_b`** alone is **68.8%** (`7,618.9M` UV) / **84.6%** (`3,263.9M` UV).
+  - Combined **`svt_av1_optimize_b` (Y + UV):** **`21,567.3M` cycles on `H_10s`** (`UV 7.6B + Y 13.9B`) and **`8,891.0M` cycles on `testsrc2`** (`UV 3.3B + Y 5.6B`).
+  - `ftx` (`svt_aom_estimate_transform`): **22.8%** (`H_10s`, `4,095.8M`) / **11.0%** (`testsrc2`, `511.5M`).
+  - `dist_sp` (`is_full_loop == 1`): **15.6%** / **10.8%**; `rate`: **4.8%** / **3.3%**; `ctx`: **4.1%** / **2.8%**; `dist_c`: **2.0%** / **0.7%**.
+  - Key root causes: `get_eob_cost()` in `rd_cost.c` was **out-of-line across TUs** (`LTO=OFF`), `rdmult` performed a 64-bit `/ 100` divide even when `rweight == 100`, `*eob == 1` (`19.7%` of UV calls on `H_10s`) ran full setup/switch overhead, and `update_coeff_simple` reloaded `dqcoeff[ci]` and recomputed shifts on `abs_qc == 1` (`32.3%` on `H_10s`, `36.7%` on `testsrc2`).
+  - `update_coeff_simple` zero/nonzero run probe: `H_10s` `z=42.3%`, `qc1=32.3%`, `qc2+=25.4%`, `p_stay_z=58.8%`; `testsrc2` `z=50.2%`, `qc1=36.7%`, `qc2+=13.1%`, `p_stay_z=58.4%`, `nz_off=29.5%` — confirmed keeping SVT-AV1's branchless `abs(qc) <= 1` path is right.
+
+### Changes Completed in `h_v1.9` (Gated behind `--enable-optb-opt 0|1`, default `0`, top of `--help`)
+1. **`svt_av1_optimize_b_fast` (`Source/Lib/Codec/full_loop.c`):**
+   - `get_eob_cost_fast`: inlined copy of `rd_cost.c:182` (eliminates cross-TU calls inside `svt_av1_optimize_b` and `update_coeff_eob`).
+   - `rweight == 100` fast path removing 64-bit `/ 100` integer divide in `rdmult`.
+   - Fast `*eob == 1` DC-only path (skips `set_levels`, `eob_loop`, `simp`, `dc`, and `tx_class` switch).
+   - `update_coeff_eob_fast_rdoq` & `update_coeff_general_fast`: direct table reads + single `sign_cost` computation for `abs_qc == 1`, avoids duplicate `get_coeff_cost_general`/`get_coeff_cost_eob` & duplicate `get_br_ctx` for `abs_qc >= 2`.
+   - `update_coeff_simple_fast`: hoists loop-invariant `d1 = dequant[1] >> shift`, `d1_sq_sh = (d1*d1) << (2*shift)`, `two_d1_sh = d1 << (2*shift + 1)` when `iqm_ptr == NULL` (100% of Preset 5), eliminating `dqcoeff[ci]` loads and per-coeff shifts on all `abs_qc == 1` entries (`14.7M` on `H_10s`, `18.7M` on `testsrc2`) while keeping `abs(qc) <= 1` branchless.
+2. **Bumped `SVT_AV1_HYBRID_VERSION` to `"h_v1.9"`**; verified `lto_priv=0`, `vk_stage_prof=0`, `optb_fast=1`.
+
+### Bit-Exact Verification (vs `OriginalBin_LTO_PGO_off`, Preset 5, explicit `LD_LIBRARY_PATH`)
+All **6/6 SHA-256 PASS** for `--enable-avx512-tx-opt 1 --enable-cfl-opt 1 --enable-optb-opt 1`:
+- `H_10s.y4m` CRF 12 / 34 / 55: PASS (`30bf52f3...` / `2e20d808...` / `4946486e...`)
+- `testsrc2_1080p_60.y4m` CRF 18 / 34 / 50: PASS (`1ca47fbb...` / `a1cb40ac...` / `4e4556e9...`)
+
+### Verified 12W Interleaved Benchmarks (Preset 5, CRF 34, default keyint, `WARMUP=2`, `RUNS=4`)
+*(Format: new value as % of baseline, with explicit faster/slower wording.)*
+
+| Variant | Clip | Wall Time (Base → Hyb) | FPS (Base → Hyb) | User CPU (Base → Hyb) | Clocks / Temp |
+|---|---|---:|---:|---:|---|
+| `h_v1.9_tx_cfl_optb` (pre-`d1`) | `H_10s.y4m` | `11.245→10.965s` (**97.51%**, 2.55% faster) | `22.534→23.098` (**102.50%**, 2.50% faster) | `71.94→69.46s` (**96.55%**, 3.58% faster) | `1891→1858 MHz`, `67.6→67.6°C` |
+| **`h_v1.9_d1_final` (with `d1`)** | **`H_10s.y4m`** | **`11.275→10.915s` (96.81%, 3.30% faster)** | **`22.476→23.220` (103.31%, 3.31% faster)** | **`72.07→69.69s` (96.70%, 3.42% faster)** | `1884→1890 MHz`, `68.9→68.8°C` |
+| `h_v1.9_tx_cfl_optb` (pre-`d1`) | `testsrc2` | `3.000→2.930s` (**97.67%**, 2.39% faster) | `20.509→21.083` (**102.80%**, 2.80% faster) | `15.48→14.93s` (**96.45%**, 3.72% faster) | `2074→2020 MHz`, `69.1→68.8°C` |
+| **`h_v1.9_d1_final` (with `d1`)** | **`testsrc2`** | **`3.010→2.935s` (97.51%, 2.56% faster)** | **`20.437→21.046` (102.98%, 2.98% faster)** | **`15.50→15.07s` (97.23%, 2.85% faster)** | `2065→2059 MHz`, `69.9→69.9°C` |
+
+- **Takeaway:** `h_v1.9` sets a **new all-time 12W `H_10s.y4m` wall & FPS record** (`10.915s`, `96.81%` of baseline, **3.30% faster** wall; `23.220 fps`, **3.31% faster** FPS; user CPU `96.70%` of baseline, **3.42% faster**) with matched clocks and temperatures (`1884→1890 MHz`, `68.9→68.8°C`), and solidly improves `testsrc2` user CPU (`97.23%` of baseline, **2.85% faster** vs `h_v1.8`'s `97.8%` / `2.18% faster`).

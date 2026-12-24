@@ -1094,6 +1094,7 @@ EbErrorType svt_av1_set_default_params(EbSvtAv1EncConfiguration* config_ptr) {
     config_ptr->vk_hybrid_stats          = false;
     config_ptr->enable_avx512_tx_opt     = false;
     config_ptr->enable_cfl_opt           = false;
+    config_ptr->enable_optb_opt          = false;
     config_ptr->gop_constraint_rc        = 0;
     config_ptr->maximum_buffer_size_ms   = 1000; // default settings for CBR
     config_ptr->starting_buffer_level_ms = 600; // default settings for CBR
@@ -2591,6 +2592,7 @@ EB_API EbErrorType svt_av1_enc_parse_parameter(EbSvtAv1EncConfiguration* config_
         {"vk-hybrid-stats", &config_struct->vk_hybrid_stats},
         {"enable-avx512-tx-opt", &config_struct->enable_avx512_tx_opt},
         {"enable-cfl-opt", &config_struct->enable_cfl_opt},
+        {"enable-optb-opt", &config_struct->enable_optb_opt},
         {"adaptive-film-grain", &config_struct->adaptive_film_grain},
         {"enable-kf-tf", &config_struct->enable_tf_key},
         {"enable-intrabc", &config_struct->enable_intrabc},

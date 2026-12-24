@@ -4673,6 +4673,7 @@ static void copy_api_from_app(SequenceControlSet* scs, EbSvtAv1EncConfiguration*
     scs->static_config.vk_hybrid_stats          = config_struct->vk_hybrid_stats;
     scs->static_config.enable_avx512_tx_opt     = config_struct->enable_avx512_tx_opt;
     scs->static_config.enable_cfl_opt           = config_struct->enable_cfl_opt;
+    scs->static_config.enable_optb_opt          = config_struct->enable_optb_opt;
 #if SVT_AV1_HAVE_VULKAN
     if (scs->static_config.enable_vk_hybrid && scs->enc_ctx && !scs->enc_ctx->vk_hybrid_ctx) {
         scs->enc_ctx->vk_hybrid_ctx = vk_hybrid_create(scs->static_config.vk_hybrid_stats);

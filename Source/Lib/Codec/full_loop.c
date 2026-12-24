@@ -1425,6 +1425,627 @@ static void svt_av1_optimize_b(PictureControlSet* pcs, ModeDecisionContext* ctx,
     ctx->rdoq_rate_key    = get_rdoq_rate_key(tx_size, tx_type, plane_type, txb_skip_context, dc_sign_context);
 }
 
+// ============================================================================
+// h_v1.9: --enable-optb-opt (100% bit-exact RDOQ optimize_b fast paths)
+// ============================================================================
+static AOM_FORCE_INLINE int get_eob_cost_fast(int eob, const LvMapEobCost* txb_eob_costs,
+                                              const LvMapCoeffCost* txb_costs, TxClass tx_class) {
+    int       eob_extra;
+    const int eob_pt        = get_eob_pos_token(eob, &eob_extra);
+    const int eob_multi_ctx = (tx_class == TX_CLASS_2D) ? 0 : 1;
+    int       eob_cost      = txb_eob_costs->eob_cost[eob_multi_ctx][eob_pt - 1];
+
+    if (eob_pt > 2) {
+        const int cnt = eob_pt - 3;
+        const int bit = (eob_extra >> cnt) & 1;
+        eob_cost += txb_costs->eob_extra_cost[cnt][bit];
+        eob_cost += av1_cost_literal(cnt);
+    }
+    return eob_cost;
+}
+
+static AOM_FORCE_INLINE void update_coeff_eob_fast_rdoq(int* accu_rate, int64_t* accu_dist, uint16_t* eob, int* nz_num,
+                                                        int* nz_ci, int si, TxSize tx_size, TxClass tx_class, int bwl,
+                                                        int height, int dc_sign_ctx, int64_t rdmult, int shift,
+                                                        const int16_t* dequant, const int16_t* scan,
+                                                        const LvMapEobCost* txb_eob_costs,
+                                                        const LvMapCoeffCost* txb_costs, const TranLow* tcoeff,
+                                                        TranLow* qcoeff, TranLow* dqcoeff, uint8_t* levels,
+                                                        int sharpness, const QmVal* iqm_ptr, int8_t* nz_ctx) {
+    const int     ci        = scan[si];
+    const TranLow qc        = qcoeff[ci];
+    const int     coeff_ctx = nz_ctx ? nz_ctx[ci] : get_lower_levels_ctx(levels, ci, bwl, tx_size, tx_class);
+    if (qc == 0) {
+        *accu_rate += txb_costs->base_cost[coeff_ctx][0];
+        return;
+    }
+
+    const TranLow        tqc               = tcoeff[ci];
+    const TranLow        dqc               = dqcoeff[ci];
+    const int            sign              = (qc < 0) ? 1 : 0;
+    const TranLow        abs_qc            = sign ? -qc : qc;
+    const int            sign_cost         = (ci == 0) ? txb_costs->dc_sign_cost[dc_sign_ctx][sign] : av1_cost_literal(1);
+    const int64_t        dist              = get_coeff_dist_diff0(tqc, dqc, shift);
+    const int32_t* const bc                = txb_costs->base_cost[coeff_ctx];
+    const int            new_eob           = si + 1;
+    const int            coeff_ctx_new_eob = get_lower_levels_ctx_eob(bwl, height, si);
+    const int            new_eob_cost      = get_eob_cost_fast(new_eob, txb_eob_costs, txb_costs, tx_class);
+    const int32_t* const eob_bc            = txb_costs->base_eob_cost[coeff_ctx_new_eob];
+
+    if (abs_qc == 1) {
+        int           rate           = bc[1] + sign_cost;
+        int64_t       d_cur          = dist;
+        int64_t       rd             = RDCOST(rdmult, *accu_rate + rate, *accu_dist + dist);
+        const int     rate_low       = bc[0];
+        const int64_t rd_low         = RDCOST(rdmult, *accu_rate + rate_low, *accu_dist);
+        int           lower_level    = 0;
+        if (rd_low < rd) {
+            lower_level = 1;
+            rd          = rd_low;
+            rate        = rate_low;
+            d_cur       = 0;
+        }
+        const int     rate_coeff_eob = new_eob_cost + eob_bc[0] + sign_cost;
+        const int64_t rd_new_eob     = RDCOST(rdmult, rate_coeff_eob, dist);
+        if (sharpness == 0 && rd_new_eob < rd) {
+            for (int ni = 0; ni < *nz_num; ++ni) {
+                const int last_ci                          = nz_ci[ni];
+                levels[get_padded_idx(last_ci, bwl)] = 0;
+                qcoeff[last_ci]                      = 0;
+                dqcoeff[last_ci]                     = 0;
+                if (nz_ctx) {
+                    refresh_nz_ctx_2d(nz_ctx, levels, last_ci, 0, bwl, tx_size);
+                }
+            }
+            *eob        = new_eob;
+            *nz_num     = 0;
+            *accu_rate  = rate_coeff_eob;
+            *accu_dist  = dist;
+            lower_level = 0;
+        } else {
+            *accu_rate += rate;
+            *accu_dist += d_cur;
+        }
+        if (lower_level) {
+            qcoeff[ci]                      = 0;
+            dqcoeff[ci]                     = 0;
+            levels[get_padded_idx(ci, bwl)] = 0;
+            if (nz_ctx) {
+                refresh_nz_ctx_2d(nz_ctx, levels, ci, 0, bwl, tx_size);
+            }
+        } else {
+            nz_ci[*nz_num] = ci;
+            ++*nz_num;
+        }
+        return;
+    }
+
+    // abs_qc >= 2
+    const TranLow abs_qc_low = abs_qc - 1;
+    const int     dqv        = get_dqv(dequant, ci, iqm_ptr);
+    TranLow       qc_low, dqc_low;
+    get_qc_dqc_low(abs_qc, sign, dqv, shift, &qc_low, &dqc_low);
+    const int64_t dist_low = get_coeff_dist_diff0(tqc, dqc_low, shift);
+
+    int rate, rate_low, rate_coeff_eob, rate_coeff_eob_low;
+    if (abs_qc <= NUM_BASE_LEVELS) {
+        rate               = bc[abs_qc] + sign_cost;
+        rate_low           = bc[abs_qc_low] + sign_cost;
+        rate_coeff_eob     = new_eob_cost + eob_bc[abs_qc - 1] + sign_cost;
+        rate_coeff_eob_low = new_eob_cost + eob_bc[abs_qc_low - 1] + sign_cost;
+    } else {
+        const int    br_ctx     = get_br_ctx(levels, ci, bwl, tx_class);
+        const int*   lps        = txb_costs->lps_cost[br_ctx];
+        const int    br_ctx_eob = get_br_ctx_eob(ci, bwl, tx_class);
+        const int*   lps_eob    = txb_costs->lps_cost[br_ctx_eob];
+        const int    clamped    = AOMMIN(abs_qc, 3);
+        const int    clamped_lo = AOMMIN(abs_qc_low, 3);
+        const int    br_hi      = get_br_cost(abs_qc, lps);
+        const int    br_lo      = (abs_qc_low > NUM_BASE_LEVELS) ? get_br_cost(abs_qc_low, lps) : 0;
+        const int    bre_hi     = get_br_cost(abs_qc, lps_eob);
+        const int    bre_lo     = (abs_qc_low > NUM_BASE_LEVELS) ? get_br_cost(abs_qc_low, lps_eob) : 0;
+        rate                    = bc[clamped] + sign_cost + br_hi;
+        rate_low                = bc[clamped_lo] + sign_cost + br_lo;
+        rate_coeff_eob          = new_eob_cost + eob_bc[clamped - 1] + sign_cost + bre_hi;
+        rate_coeff_eob_low      = new_eob_cost + eob_bc[clamped_lo - 1] + sign_cost + bre_lo;
+    }
+
+    int64_t rd     = RDCOST(rdmult, *accu_rate + rate, *accu_dist + dist);
+    int64_t d_cur  = dist;
+    int     r_cur  = rate;
+    int     lower_level = 0;
+
+    const int64_t rd_low = RDCOST(rdmult, *accu_rate + rate_low, *accu_dist + dist_low);
+    if (rd_low < rd) {
+        lower_level = 1;
+        rd          = rd_low;
+        r_cur       = rate_low;
+        d_cur       = dist_low;
+    }
+
+    int     lower_level_new_eob = 0;
+    int64_t dist_new_eob        = dist;
+    int64_t rd_new_eob          = RDCOST(rdmult, rate_coeff_eob, dist);
+    const int64_t rd_new_eob_low = RDCOST(rdmult, rate_coeff_eob_low, dist_low);
+    if (rd_new_eob_low < rd_new_eob) {
+        lower_level_new_eob = 1;
+        rd_new_eob          = rd_new_eob_low;
+        rate_coeff_eob      = rate_coeff_eob_low;
+        dist_new_eob        = dist_low;
+    }
+
+    if (sharpness == 0 && rd_new_eob < rd) {
+        for (int ni = 0; ni < *nz_num; ++ni) {
+            const int last_ci                          = nz_ci[ni];
+            levels[get_padded_idx(last_ci, bwl)] = 0;
+            qcoeff[last_ci]                      = 0;
+            dqcoeff[last_ci]                     = 0;
+            if (nz_ctx) {
+                refresh_nz_ctx_2d(nz_ctx, levels, last_ci, 0, bwl, tx_size);
+            }
+        }
+        *eob        = new_eob;
+        *nz_num     = 0;
+        *accu_rate  = rate_coeff_eob;
+        *accu_dist  = dist_new_eob;
+        lower_level = lower_level_new_eob;
+    } else {
+        *accu_rate += r_cur;
+        *accu_dist += d_cur;
+    }
+
+    if (lower_level) {
+        const uint8_t lvl               = (uint8_t)AOMMIN(abs_qc_low, INT8_MAX);
+        qcoeff[ci]                      = qc_low;
+        dqcoeff[ci]                     = dqc_low;
+        levels[get_padded_idx(ci, bwl)] = lvl;
+        if (nz_ctx) {
+            refresh_nz_ctx_2d(nz_ctx, levels, ci, lvl, bwl, tx_size);
+        }
+    }
+    if (qcoeff[ci]) {
+        nz_ci[*nz_num] = ci;
+        ++*nz_num;
+    }
+}
+
+static INLINE void update_coeff_general_fast(int* accu_rate, int64_t* accu_dist, int si, int eob, TxSize tx_size,
+                                             TxClass tx_class, int bwl, int height, int64_t rdmult, int shift,
+                                             int dc_sign_ctx, const int16_t* dequant, const int16_t* scan,
+                                             const LvMapCoeffCost* txb_costs, const TranLow* tcoeff, TranLow* qcoeff,
+                                             TranLow* dqcoeff, uint8_t* levels, const QmVal* iqm_ptr, int8_t* nz_ctx) {
+    const int     ci        = scan[si];
+    const TranLow qc        = qcoeff[ci];
+    const int     is_last   = si == (eob - 1);
+    const int     coeff_ctx = get_lower_levels_ctx_general(is_last, si, bwl, height, levels, ci, tx_size, tx_class);
+    if (qc == 0) {
+        *accu_rate += txb_costs->base_cost[coeff_ctx][0];
+        return;
+    }
+    const int            sign      = (qc < 0) ? 1 : 0;
+    const TranLow        abs_qc    = sign ? -qc : qc;
+    const TranLow        tqc       = tcoeff[ci];
+    const TranLow        dqc       = dqcoeff[ci];
+    const int64_t        dist      = get_coeff_dist_diff0(tqc, dqc, shift);
+    const int            sign_cost = (ci == 0) ? txb_costs->dc_sign_cost[dc_sign_ctx][sign] : av1_cost_literal(1);
+    const int32_t* const bc        = is_last ? txb_costs->base_eob_cost[coeff_ctx] : txb_costs->base_cost[coeff_ctx];
+
+    TranLow qc_low = 0, dqc_low = 0, abs_qc_low = 0;
+    int64_t dist_low = 0;
+    int     rate, rate_low;
+    if (abs_qc == 1) {
+        rate     = bc[is_last ? 0 : 1] + sign_cost;
+        rate_low = txb_costs->base_cost[coeff_ctx][0];
+    } else {
+        const int dqv = get_dqv(dequant, ci, iqm_ptr);
+        get_qc_dqc_low(abs_qc, sign, dqv, shift, &qc_low, &dqc_low);
+        abs_qc_low = abs_qc - 1;
+        dist_low   = get_coeff_dist_diff0(tqc, dqc_low, shift);
+        if (abs_qc <= NUM_BASE_LEVELS) {
+            rate     = bc[is_last ? (abs_qc - 1) : abs_qc] + sign_cost;
+            rate_low = bc[is_last ? (abs_qc_low - 1) : abs_qc_low] + sign_cost;
+        } else {
+            const int  br_ctx = is_last ? get_br_ctx_eob(ci, bwl, tx_class) : get_br_ctx(levels, ci, bwl, tx_class);
+            const int* lps    = txb_costs->lps_cost[br_ctx];
+            const int  c_hi   = AOMMIN(abs_qc, 3);
+            const int  c_lo   = AOMMIN(abs_qc_low, 3);
+            rate              = bc[is_last ? (c_hi - 1) : c_hi] + sign_cost + get_br_cost(abs_qc, lps);
+            rate_low          = bc[is_last ? (c_lo - 1) : c_lo] + sign_cost +
+                ((abs_qc_low > NUM_BASE_LEVELS) ? get_br_cost(abs_qc_low, lps) : 0);
+        }
+    }
+    const int64_t rd     = RDCOST(rdmult, rate, dist);
+    const int64_t rd_low = RDCOST(rdmult, rate_low, dist_low);
+    if (rd_low < rd) {
+        const uint8_t lvl               = (uint8_t)AOMMIN(abs_qc_low, INT8_MAX);
+        qcoeff[ci]                      = qc_low;
+        dqcoeff[ci]                     = dqc_low;
+        levels[get_padded_idx(ci, bwl)] = lvl;
+        if (nz_ctx) {
+            refresh_nz_ctx_2d(nz_ctx, levels, ci, lvl, bwl, tx_size);
+        }
+        *accu_rate += rate_low;
+        *accu_dist += dist_low;
+    } else {
+        *accu_rate += rate;
+        *accu_dist += dist;
+    }
+}
+
+static AOM_FORCE_INLINE void update_coeff_simple_fast(int* accu_rate, int si, TxSize tx_size, TxClass tx_class,
+                                                      int bwl, int64_t rdmult, int shift, const int16_t* dequant,
+                                                      const int16_t* scan, const LvMapCoeffCost* txb_costs,
+                                                      const TranLow* tcoeff, TranLow* qcoeff, TranLow* dqcoeff,
+                                                      uint8_t* levels, const QmVal* iqm_ptr, int8_t* nz_ctx,
+                                                      int32_t d1, int64_t d1_sq_sh, int64_t two_d1_sh) {
+    const int     ci        = scan[si];
+    const TranLow qc        = qcoeff[ci];
+    const int     coeff_ctx = nz_ctx ? nz_ctx[ci] : get_lower_levels_ctx(levels, ci, bwl, tx_size, tx_class);
+    if (nz_ctx && !iqm_ptr && abs(qc) <= 1) {
+        const int32_t* const base_cost = txb_costs->base_cost[coeff_ctx];
+        const TranLow        abs_qc    = abs(qc);
+        const TranLow        abs_tqc   = abs(tcoeff[ci]);
+        const int            rate      = abs_qc ? base_cost[1] + av1_cost_literal(1) : base_cost[0];
+        const int            rate_low  = rate - base_cost[5];
+        const int64_t        dist1     = d1_sq_sh - two_d1_sh * (int64_t)abs_tqc;
+        const int64_t        rd        = RDCOST(rdmult, rate, dist1);
+        const int64_t        rd_low    = RDCOST(rdmult, rate_low, 0);
+        const int            lower     = abs_qc & (d1 >= abs_tqc) & (rd_low < rd);
+        *accu_rate += lower ? rate_low : rate;
+        if (lower) {
+            qcoeff[ci]                      = 0;
+            dqcoeff[ci]                     = 0;
+            levels[get_padded_idx(ci, bwl)] = 0;
+            refresh_nz_ctx_2d(nz_ctx, levels, ci, 0, bwl, tx_size);
+        }
+        return;
+    }
+    if (qc == 0) {
+        *accu_rate += txb_costs->base_cost[coeff_ctx][0];
+        return;
+    }
+    const TranLow abs_qc  = abs(qc);
+    const TranLow abs_tqc = abs(tcoeff[ci]);
+    if (abs_qc == 1 && !iqm_ptr) {
+        const int32_t* const base_cost = txb_costs->base_cost[coeff_ctx];
+        const int            rate      = base_cost[1] + av1_cost_literal(1);
+        if (d1 < abs_tqc) {
+            *accu_rate += rate;
+            return;
+        }
+        const int     rate_low = rate - base_cost[5];
+        const int64_t dist1    = d1_sq_sh - two_d1_sh * (int64_t)abs_tqc;
+        const int64_t rd       = RDCOST(rdmult, rate, dist1);
+        const int64_t rd_low   = RDCOST(rdmult, rate_low, 0);
+        if (rd_low < rd) {
+            qcoeff[ci]                      = 0;
+            dqcoeff[ci]                     = 0;
+            levels[get_padded_idx(ci, bwl)] = 0;
+            if (nz_ctx) {
+                refresh_nz_ctx_2d(nz_ctx, levels, ci, 0, bwl, tx_size);
+            }
+            *accu_rate += rate_low;
+        } else {
+            *accu_rate += rate;
+        }
+        return;
+    }
+    update_coeff_simple(accu_rate,
+                        si,
+                        0,
+                        tx_size,
+                        tx_class,
+                        bwl,
+                        rdmult,
+                        shift,
+                        dequant,
+                        scan,
+                        txb_costs,
+                        tcoeff,
+                        qcoeff,
+                        dqcoeff,
+                        levels,
+                        iqm_ptr,
+                        nz_ctx);
+}
+
+static void svt_av1_optimize_b_fast(PictureControlSet* pcs, ModeDecisionContext* ctx, int16_t txb_skip_context,
+                                    int16_t dc_sign_context, const TranLow* coeff_ptr, const MacroblockPlane* p,
+                                    TranLow* qcoeff_ptr, TranLow* dqcoeff_ptr, uint16_t* eob, const QuantParam* qparam,
+                                    TxSize tx_size, TxType tx_type, bool is_inter, uint8_t use_sharpness,
+                                    uint8_t delta_q_present, uint8_t picture_qp, uint32_t lambda, int plane) {
+    SequenceControlSet*    scs        = pcs->scs;
+    bool                   allintra   = scs->allintra;
+    bool                   rtc        = scs->static_config.rtc;
+    int                    sharpness  = 0;
+    const ScanOrder* const scan_order = get_scan_order(tx_size, tx_type);
+    const int16_t*         scan       = scan_order->scan;
+    const int              shift      = av1_get_tx_scale_tab[tx_size];
+    const PlaneType        plane_type = plane;
+    const TxSize           txs_ctx    = get_txsize_entropy_ctx(tx_size);
+    const TxClass          tx_class   = tx_type_to_class[tx_type];
+    const int              bwl        = get_txb_bwl(tx_size);
+    const int              width      = get_txb_wide(tx_size);
+    const int              height     = get_txb_high(tx_size);
+    const LvMapCoeffCost*  txb_costs      = &ctx->md_rate_est_ctx->coeff_fac_bits[txs_ctx][plane_type];
+    const int              eob_multi_size = txsize_log2_minus4[tx_size];
+    const LvMapEobCost*    txb_eob_costs  = &ctx->md_rate_est_ctx->eob_frac_bits[eob_multi_size][plane_type];
+    const int              non_skip_cost  = txb_costs->txb_skip_cost[txb_skip_context][0];
+    const int              skip_cost      = txb_costs->txb_skip_cost[txb_skip_context][1];
+    int                    rweight        = 100;
+    const int32_t          sharpness_val  = CLIP3(0, 7, pcs->scs->static_config.sharpness);
+    const int              rshift         = MAX(2, (int)sharpness_val);
+    if (use_sharpness && delta_q_present && plane == 0) {
+        int diff = ctx->sb_ptr->qindex - quantizer_to_qindex[picture_qp];
+        if (diff < 0) {
+            sharpness = 1;
+            rweight   = 0;
+        }
+    }
+    const int     prm = (is_inter && plane_type == PLANE_TYPE_Y && ctx->rdoq_ctrls.inter_y_rd_mult)
+        ? ctx->rdoq_ctrls.inter_y_rd_mult
+        : plane_rd_mult[allintra || rtc][is_inter][plane_type];
+    const int64_t rdmult = (rweight == 100 ? ((int64_t)lambda * prm + 2) : ((((int64_t)lambda * prm) * rweight) / 100 + 2)) >> rshift;
+
+    // Fast DC-only path when *eob == 1 (skips set_levels, eob_loop, simp, dc, switch).
+    if (*eob == 1) {
+        const int     ci        = scan[0];
+        const TranLow qc        = qcoeff_ptr[ci];
+        const int     sign      = (qc < 0) ? 1 : 0;
+        const TranLow abs_qc    = sign ? -qc : qc;
+        const int     eob_mctx  = (tx_class == TX_CLASS_2D) ? 0 : 1;
+        int           accu_rate = txb_eob_costs->eob_cost[eob_mctx][0];
+        int64_t       accu_dist = 0;
+        const int     sign_cost = (ci == 0) ? txb_costs->dc_sign_cost[dc_sign_context][sign] : av1_cost_literal(1);
+        const TranLow tqc       = coeff_ptr[ci];
+        const TranLow dqc       = dqcoeff_ptr[ci];
+        const int64_t dist      = get_coeff_dist_diff0(tqc, dqc, shift);
+        if (abs_qc == 1) {
+            accu_rate += txb_costs->base_eob_cost[0][0] + sign_cost;
+            accu_dist = dist;
+        } else {
+            const int            dqv        = get_dqv(p->dequant_qtx, ci, qparam->iqmatrix);
+            TranLow              qc_low, dqc_low;
+            get_qc_dqc_low(abs_qc, sign, dqv, shift, &qc_low, &dqc_low);
+            const TranLow        abs_qc_low = abs_qc - 1;
+            const int64_t        dist_low   = get_coeff_dist_diff0(tqc, dqc_low, shift);
+            const int32_t* const eob_bc     = txb_costs->base_eob_cost[0];
+            int                  rate, rate_low;
+            if (abs_qc <= NUM_BASE_LEVELS) {
+                rate     = eob_bc[abs_qc - 1] + sign_cost;
+                rate_low = eob_bc[abs_qc_low - 1] + sign_cost;
+            } else {
+                const int  br_ctx = get_br_ctx_eob(ci, bwl, tx_class);
+                const int* lps    = txb_costs->lps_cost[br_ctx];
+                rate              = eob_bc[AOMMIN(abs_qc, 3) - 1] + sign_cost + get_br_cost(abs_qc, lps);
+                rate_low          = eob_bc[AOMMIN(abs_qc_low, 3) - 1] + sign_cost +
+                    ((abs_qc_low > NUM_BASE_LEVELS) ? get_br_cost(abs_qc_low, lps) : 0);
+            }
+            if (RDCOST(rdmult, rate_low, dist_low) < RDCOST(rdmult, rate, dist)) {
+                qcoeff_ptr[ci]  = qc_low;
+                dqcoeff_ptr[ci] = dqc_low;
+                accu_rate += rate_low;
+                accu_dist = dist_low;
+            } else {
+                accu_rate += rate;
+                accu_dist = dist;
+            }
+        }
+        if (sharpness == 0 && RDCOST(rdmult, skip_cost, 0) < RDCOST(rdmult, accu_rate + non_skip_cost, accu_dist)) {
+            qcoeff_ptr[ci]  = 0;
+            dqcoeff_ptr[ci] = 0;
+            accu_rate       = 0;
+            *eob            = 0;
+        }
+        ctx->rdoq_rate        = accu_rate;
+        ctx->rdoq_rate_qcoeff = qcoeff_ptr;
+        ctx->rdoq_rate_eob    = *eob;
+        ctx->rdoq_rate_key    = get_rdoq_rate_key(tx_size, tx_type, plane_type, txb_skip_context, dc_sign_context);
+        return;
+    }
+
+    const int      eob_cost = get_eob_cost_fast(*eob, txb_eob_costs, txb_costs, tx_class);
+    uint8_t* const levels   = set_levels(ctx->md_levels_buf, width, height);
+    svt_av1_txb_init_levels(qcoeff_ptr, width, get_levels_rows(scan, *eob, bwl, height, tx_class), levels);
+
+    DECLARE_ALIGNED(32, int8_t, nz_ctx_buf[32 * 32]);
+    int8_t* nz_ctx = NULL;
+    if (SVT_RDOQ_2D_CONTEXTS && tx_class == TX_CLASS_2D && *eob > 8) {
+        const int last = scan[*eob - 1];
+        const int rows = AOMMIN(height, ((last >> bwl) + (last & (width - 1)) + 2) & ~1);
+        svt_av1_get_nz_map_contexts_2d_rows(levels, tx_size, rows, nz_ctx_buf);
+        nz_ctx = nz_ctx_buf;
+    }
+
+    int           accu_rate  = eob_cost;
+    int64_t       accu_dist  = 0;
+    int           si         = *eob - 1;
+    const int     ci         = scan[si];
+    const TranLow qc         = qcoeff_ptr[ci];
+    const int     sign       = qc < 0;
+    const TranLow abs_qc     = sign ? -qc : qc;
+    const int     max_nz_num = 4;
+    int           nz_num     = 1;
+    int           nz_ci[5]   = {ci, 0, 0, 0, 0};
+
+    if (abs_qc >= 2) {
+        update_coeff_general_fast(&accu_rate,
+                                  &accu_dist,
+                                  si,
+                                  *eob,
+                                  tx_size,
+                                  tx_class,
+                                  bwl,
+                                  height,
+                                  rdmult,
+                                  shift,
+                                  dc_sign_context,
+                                  p->dequant_qtx,
+                                  scan,
+                                  txb_costs,
+                                  coeff_ptr,
+                                  qcoeff_ptr,
+                                  dqcoeff_ptr,
+                                  levels,
+                                  qparam->iqmatrix,
+                                  nz_ctx);
+        --si;
+    } else {
+        assert(abs_qc == 1);
+        const int coeff_ctx = get_lower_levels_ctx_eob(bwl, height, si);
+        accu_rate += txb_costs->base_eob_cost[coeff_ctx][0] +
+            ((ci == 0) ? txb_costs->dc_sign_cost[dc_sign_context][sign] : av1_cost_literal(1));
+        accu_dist += get_coeff_dist_diff0(coeff_ptr[ci], dqcoeff_ptr[ci], shift);
+        --si;
+    }
+
+#define UPDATE_COEFF_EOB_LOOP_FAST(tx_class_literal, nz_ctx_arg)                                  \
+    for (; si >= 0 && nz_num <= max_nz_num; --si) {                                               \
+        if (nz_ctx_arg) {                                                                         \
+            si = skip_zero_coeffs_2d(si, 0, scan, qcoeff_ptr, nz_ctx_arg, txb_costs, &accu_rate); \
+            if (si < 0) {                                                                         \
+                break;                                                                            \
+            }                                                                                     \
+        }                                                                                         \
+        update_coeff_eob_fast_rdoq(&accu_rate,                                                    \
+                                   &accu_dist,                                                    \
+                                   eob,                                                           \
+                                   &nz_num,                                                       \
+                                   nz_ci,                                                         \
+                                   si,                                                            \
+                                   tx_size,                                                       \
+                                   tx_class_literal,                                              \
+                                   bwl,                                                           \
+                                   height,                                                        \
+                                   dc_sign_context,                                               \
+                                   rdmult,                                                        \
+                                   shift,                                                         \
+                                   p->dequant_qtx,                                                \
+                                   scan,                                                          \
+                                   txb_eob_costs,                                                 \
+                                   txb_costs,                                                     \
+                                   coeff_ptr,                                                     \
+                                   qcoeff_ptr,                                                    \
+                                   dqcoeff_ptr,                                                   \
+                                   levels,                                                        \
+                                   sharpness,                                                     \
+                                   qparam->iqmatrix,                                              \
+                                   nz_ctx_arg);                                                   \
+    }
+    switch (tx_class) {
+    case TX_CLASS_2D:
+        if (nz_ctx) {
+            UPDATE_COEFF_EOB_LOOP_FAST(TX_CLASS_2D, nz_ctx);
+        } else {
+            UPDATE_COEFF_EOB_LOOP_FAST(TX_CLASS_2D, NULL);
+        }
+        break;
+    case TX_CLASS_HORIZ:
+        UPDATE_COEFF_EOB_LOOP_FAST(TX_CLASS_HORIZ, NULL);
+        break;
+    case TX_CLASS_VERT:
+        UPDATE_COEFF_EOB_LOOP_FAST(TX_CLASS_VERT, NULL);
+        break;
+#undef UPDATE_COEFF_EOB_LOOP_FAST
+    default:
+        assert(false);
+    }
+
+    if (si == -1 && nz_num <= max_nz_num) {
+        update_skip(&accu_rate,
+                    accu_dist,
+                    eob,
+                    nz_num,
+                    nz_ci,
+                    rdmult,
+                    skip_cost,
+                    non_skip_cost,
+                    qcoeff_ptr,
+                    dqcoeff_ptr,
+                    sharpness);
+    }
+
+    if (si >= 1) {
+        int si_end = 1;
+        if (ctx->rdoq_ctrls.cut_off_num) {
+            const int cut_off_coeff = AOMMAX((width * height) >> 7,
+                                             (*eob * ctx->rdoq_ctrls.cut_off_num) / ctx->rdoq_ctrls.cut_off_denum);
+            si_end                  = AOMMAX(1, *eob - cut_off_coeff);
+        }
+        const int32_t d1        = (!qparam->iqmatrix) ? ((int32_t)p->dequant_qtx[1] >> shift) : 0;
+        const int64_t d1_sq_sh  = ((int64_t)d1 * d1) << (2 * shift);
+        const int64_t two_d1_sh = ((int64_t)d1 << (2 * shift + 1));
+#define UPDATE_COEFF_SIMPLE_LOOP_FAST(tx_class_literal, nz_ctx_arg) \
+    for (; si >= si_end; --si) {                                    \
+        update_coeff_simple_fast(&accu_rate,                        \
+                                 si,                                \
+                                 tx_size,                           \
+                                 tx_class_literal,                  \
+                                 bwl,                               \
+                                 rdmult,                            \
+                                 shift,                             \
+                                 p->dequant_qtx,                    \
+                                 scan,                              \
+                                 txb_costs,                         \
+                                 coeff_ptr,                         \
+                                 qcoeff_ptr,                        \
+                                 dqcoeff_ptr,                       \
+                                 levels,                            \
+                                 qparam->iqmatrix,                  \
+                                 nz_ctx_arg,                        \
+                                 d1,                                \
+                                 d1_sq_sh,                          \
+                                 two_d1_sh);                        \
+    }
+        switch (tx_class) {
+        case TX_CLASS_2D:
+            if (nz_ctx) {
+                UPDATE_COEFF_SIMPLE_LOOP_FAST(TX_CLASS_2D, nz_ctx);
+            } else {
+                UPDATE_COEFF_SIMPLE_LOOP_FAST(TX_CLASS_2D, NULL);
+            }
+            break;
+        case TX_CLASS_HORIZ:
+            UPDATE_COEFF_SIMPLE_LOOP_FAST(TX_CLASS_HORIZ, NULL);
+            break;
+        case TX_CLASS_VERT:
+            UPDATE_COEFF_SIMPLE_LOOP_FAST(TX_CLASS_VERT, NULL);
+            break;
+#undef UPDATE_COEFF_SIMPLE_LOOP_FAST
+        default:
+            assert(false);
+        }
+    }
+
+    if (si == 0) {
+        int64_t dummy_dist = 0;
+        update_coeff_general_fast(&accu_rate,
+                                  &dummy_dist,
+                                  si,
+                                  *eob,
+                                  tx_size,
+                                  tx_class,
+                                  bwl,
+                                  height,
+                                  rdmult,
+                                  shift,
+                                  dc_sign_context,
+                                  p->dequant_qtx,
+                                  scan,
+                                  txb_costs,
+                                  coeff_ptr,
+                                  qcoeff_ptr,
+                                  dqcoeff_ptr,
+                                  levels,
+                                  qparam->iqmatrix,
+                                  NULL);
+    }
+    ctx->rdoq_rate        = accu_rate;
+    ctx->rdoq_rate_qcoeff = si > 0 ? NULL : qcoeff_ptr;
+    ctx->rdoq_rate_eob    = *eob;
+    ctx->rdoq_rate_key    = get_rdoq_rate_key(tx_size, tx_type, plane_type, txb_skip_context, dc_sign_context);
+}
+
 static INLINE TxSize aom_av1_get_adjusted_tx_size(TxSize tx_size) {
     switch (tx_size) {
     case TX_64X64:
@@ -1935,24 +2556,45 @@ uint8_t svt_aom_quantize_inv_quantize(PictureControlSet* pcs, ModeDecisionContex
     }
     if (perform_rdoq && *eob != 0) {
         // Perform rdoq
-        svt_av1_optimize_b(pcs,
-                           ctx,
-                           txb_skip_context,
-                           dc_sign_context,
-                           (TranLow*)coeff,
-                           &candidate_plane,
-                           quant_coeff,
-                           (TranLow*)recon_coeff,
-                           eob,
-                           &qparam,
-                           txsize,
-                           tx_type,
-                           is_inter,
-                           scs->vq_ctrls.sharpness_ctrls.rdoq,
-                           pcs->ppcs->frm_hdr.delta_q_params.delta_q_present,
-                           pcs->ppcs->picture_qp,
-                           lambda,
-                           (component_type == COMPONENT_LUMA) ? 0 : 1);
+        if (ctx->optb_opt_on) {
+            svt_av1_optimize_b_fast(pcs,
+                                    ctx,
+                                    txb_skip_context,
+                                    dc_sign_context,
+                                    (TranLow*)coeff,
+                                    &candidate_plane,
+                                    quant_coeff,
+                                    (TranLow*)recon_coeff,
+                                    eob,
+                                    &qparam,
+                                    txsize,
+                                    tx_type,
+                                    is_inter,
+                                    scs->vq_ctrls.sharpness_ctrls.rdoq,
+                                    pcs->ppcs->frm_hdr.delta_q_params.delta_q_present,
+                                    pcs->ppcs->picture_qp,
+                                    lambda,
+                                    (component_type == COMPONENT_LUMA) ? 0 : 1);
+        } else {
+            svt_av1_optimize_b(pcs,
+                               ctx,
+                               txb_skip_context,
+                               dc_sign_context,
+                               (TranLow*)coeff,
+                               &candidate_plane,
+                               quant_coeff,
+                               (TranLow*)recon_coeff,
+                               eob,
+                               &qparam,
+                               txsize,
+                               tx_type,
+                               is_inter,
+                               scs->vq_ctrls.sharpness_ctrls.rdoq,
+                               pcs->ppcs->frm_hdr.delta_q_params.delta_q_present,
+                               pcs->ppcs->picture_qp,
+                               lambda,
+                               (component_type == COMPONENT_LUMA) ? 0 : 1);
+        }
     }
 
     // Apply coefficient shaving for luma after all quantization/RDOQ is complete.

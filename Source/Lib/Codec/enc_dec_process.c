@@ -2743,6 +2743,7 @@ EbErrorType svt_aom_mode_decision_kernel_iter(void* context) {
     ModeDecisionContext*     md_ctx        = ed_ctx->md_ctx;
     PictureParentControlSet* ppcs          = pcs->ppcs;
     md_ctx->cfl_opt_on                     = scs->static_config.enable_cfl_opt;
+    md_ctx->optb_opt_on                    = scs->static_config.enable_optb_opt;
     md_ctx->encoder_bit_depth              = (uint8_t)scs->static_config.encoder_bit_depth;
     md_ctx->corrupted_mv_check             = (pcs->ppcs->aligned_width >= (1 << (MV_IN_USE_BITS - 3))) ||
         (pcs->ppcs->aligned_height >= (1 << (MV_IN_USE_BITS - 3)));
