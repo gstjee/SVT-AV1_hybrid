@@ -1218,3 +1218,44 @@ All **6/6 SHA-256 PASS** on first compile (`--enable-avx512-tx-opt 1 --enable-cf
 - **Takeaway:** Strictly **new all-time 12W user CPU record** (`71.46→67.11s`, **93.91%** of baseline, **6.48% faster**) and **new all-time 12W FPS/wall gain** (**105.08%** FPS / **5.08% faster**, **95.27%** wall / **4.97% faster**; 0 outliers, matched `63.9°C`, SHA-256 `be178d39abd6ba73...`).
 - **Remaining untouched high-leverage targets:** `dd_quant + tt_quant` (`17,848.1M` combined, `svt_av1_optimize_b`), `TX_64X64` (`8,002.1M`), `cost_coeffs_txb` full misses (`4,868.2M`, esp. `raster_2d` `2,177.0M` and `nz_map_ctx` `836.7M`), `2D_UNI` convolve (`3,377.8M`), `dd_d32` (`2,952.4M`), and `tt_itx` (`2,483.6M`, esp. `tx=3`/`tx=2`).
 
+---
+
+## 30. `h_v2.5` — Exact AVX-512 32-bit Coefficient Distortion (`kernel32` + `cbf_zero32`)
+
+*(Scope: Preset 5 @ 1080p, `LTO=OFF`, `PGO=OFF`, `SVT_AV1_STAGE_PROF=OFF`, `-mno-avx` untouched on `CODEC`, **TDP locked at 12W** via `intel-rapl-mmio:0` PL1/PL2=`12000000` µW, 100% bit-exact. Locked benchmark rule: **`H_10s.y4m` ONLY, Preset 5, CRF 34, `WARMUP=2`, `RUNS=6`**.)*
+
+### Probe Discovery (`H_10s.y4m`, Preset 5, CRF 34, `h_v2.4`)
+- **`svt_aom_picture_full_distortion32_bits_single` (`D32`):** **`3,874.1M` cycles** — both kernels were AVX2-only (`SET_SSE41_AVX2`):
+  - `kernel32`: `n=2,657,977`, `2,711.8M` cycles (`avg=1,020.3`; `area <= 1024`: `1,862.0M`, `68.7%`).
+  - `cbf_zero`: `n=1,379,589`, `1,162.3M` cycles (`avg=842.5`; AVX2 processed only **4 `int32_t`/iter**; `area <= 1024`: `714.0M`, `61.4%`).
+- **`svt_av1_optimize_b_fast` (`optb_fast`):** `Q fp` = `4,033.7M` (already AVX-512), `Q b` = `2,892.3M` (already AVX-512), `OB simple` = `6,538.1M` (`1,135,041` calls, `45.5M` iters; earlier `14,166M` probe reading was inflated by `_Atomic` counter contention inside the inner loop).
+
+### Changes Evaluated in `h_v2.5`
+1. **KEPT — Exact AVX-512 `D32` Kernels (`Source/Lib/ASM_AVX512/pic_operators_intrin_avx512.c`, gated under `--enable-avx512-tx-opt`):**
+   - `svt_full_distortion_kernel32_bits_avx512`: 16 `int32_t`/iter with exact `_mm512_mul_epi32` (even + odd 32-bit lanes → 64-bit products, exact for all `int32_t`), specialized `area_width == 32` and `16` loops, masked tail for `col < 16`.
+   - `svt_full_distortion_kernel_cbf_zero32_bits_avx512`: 16 `int32_t`/iter (**4× wider** than AVX2's 4-wide loop), flat 1D loop when `coeff_stride == area_width` (`32` elem unroll + `16` + masked tail).
+   - Bound via `svt_aom_enable_common_avx512_tx_opt()` in `Source/Lib/Codec/common_dsp_rtcd.{h,c}` (called from `Source/Lib/Globals/enc_handle.c` only when `--enable-avx512-tx-opt 1`).
+2. **REVERTED — `svt_av1_update_coeff_simple_2d_avx512` (gather-based RDOQ simple 2D batch loop):**
+   - Regressed `OB simple` from **`6,538.1M → 12,944.2M` (198.0% of before, 98.0% slower)** because `11,138,001` `|qc| >= 2` hits + `1,941,598` `lower` hits in `13,479,559` calls bounced ~97% of batches back to scalar after paying ZMM gather overhead. Reverted cleanly.
+3. Bumped `SVT_AV1_HYBRID_VERSION` to `"h_v2.5"`; rebuilt `HybridBin/` (`lto_priv=0`, `vk_stage_prof=0`).
+
+### Per-Option Cycle Probes (`H_10s.y4m`, Preset 5, CRF 34)
+| Kernel | Before | After (`h_v2.5_clean`) | % of Before | Speed Result |
+|---|---:|---:|---:|---|
+| **`kernel32`** (`n=2,657,977`) | `2,711.8M` (`AVX2`) | **`2,307.2M`** (`AVX-512`) | **85.1%** | **17.5% faster** (`404.6M` saved) |
+| **`cbf_zero`** (`n=1,379,589`) | `1,162.3M` (`AVX2`, 4-wide) | **`906.6M`** (`AVX-512`) | **78.0%** | **28.2% faster** (`255.7M` saved) |
+| **`D32` TOTAL** | `3,874.1M` | **`3,213.8M`** | **83.0%** | **20.5% faster** (`660.3M` saved) |
+| **`simple_2d_avx512`** *(reverted)* | `6,538.1M` | `12,944.2M` | **198.0%** | **98.0% slower — REVERTED** |
+
+### Verified 12W Interleaved Benchmark (`H_10s.y4m` only, Preset 5, CRF 34, `WARMUP=2`, `RUNS=6`)
+*(Format: new value as % of baseline, with explicit faster/slower wording.)*
+
+| Variant | Wall Time (Base → Hyb) | FPS (Base → Hyb) | User CPU (Base → Hyb) | Clocks / Temp |
+|---|---:|---:|---:|---|
+| `h_v2.5` *(pre-revert, w/ `simple_2d`)* | `11.1350→10.5900s` (**95.11%**, **5.15% faster**) | `22.745→23.945` (**105.28%**, **5.28% faster**) | `71.17→67.36s` (**94.65%**, **5.66% faster**) | `1898→1908 MHz`, `61.5→61.7°C` |
+| **`h_v2.5_clean` *(`D32` AVX-512 only)*** | **`11.2750→10.6250s` (94.23%, 6.12% faster)** | **`22.472→23.850` (106.13%, 6.13% faster)** | **`71.15→66.61s` (93.62%, 6.82% faster)** | `1914→1896 MHz`, `62.9→63.0°C` |
+
+- **Takeaway:** Strictly **new all-time 12W record on every metric** — **wall 94.23% (6.12% faster)**, **FPS 106.13% (6.13% faster)**, **user CPU 93.62% (6.82% faster, first time under `67.0s`, dropping `0.50s` below `h_v2.4`'s `67.11s` and `4.54s` below baseline)**. Round 4 hit `10.44s` / `24.260 fps` / `66.45s` user CPU.
+- **Next high-leverage targets:** `D32` `madd_epi16` fast path (for `|coeff|, |d| <= 32767`), `update_coeff_simple_fast` scalar `qc == 0` short-circuit (`42.3%` of `45.5M` iters), `2D_UNI` convolve (`3,377.8M`), `tt_itx` (`2,483.6M`, esp. `tx=3`/`tx=2`), and `cost_coeffs_txb` full misses (`4,868.2M`).
+
+

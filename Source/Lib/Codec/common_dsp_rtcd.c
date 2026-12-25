@@ -2375,4 +2375,20 @@ void svt_aom_enable_intra_opt(EbCpuFlags flags) {
 #endif
 }
 
+void svt_aom_enable_common_avx512_tx_opt(EbCpuFlags flags) {
+#if defined(ARCH_X86_64) && EN_AVX512_SUPPORT
+    RUN_ONCE_MUTEX(common_rtcd_init_mutex);
+    svt_block_on_mutex(common_rtcd_init_mutex);
+    flags &= svt_aom_get_cpu_flags_to_use();
+    if ((flags & (EB_CPU_FLAGS_AVX512BW | EB_CPU_FLAGS_AVX512VL)) ==
+        (EB_CPU_FLAGS_AVX512BW | EB_CPU_FLAGS_AVX512VL)) {
+        svt_full_distortion_kernel32_bits          = svt_full_distortion_kernel32_bits_avx512;
+        svt_full_distortion_kernel_cbf_zero32_bits = svt_full_distortion_kernel_cbf_zero32_bits_avx512;
+    }
+    svt_release_mutex(common_rtcd_init_mutex);
+#else
+    (void)flags;
+#endif
+}
+
 // clang-format on

@@ -1406,6 +1406,7 @@ EB_API EbErrorType svt_av1_enc_init(EbComponentType* svt_enc_component) {
     svt_aom_setup_rtcd_internal(scs->static_config.use_cpu_flags);
     if (scs->static_config.enable_avx512_tx_opt) {
         svt_aom_enable_avx512_tx_opt(scs->static_config.use_cpu_flags);
+        svt_aom_enable_common_avx512_tx_opt(scs->static_config.use_cpu_flags);
     }
     if (scs->static_config.enable_intra_opt) {
         svt_aom_enable_intra_opt(scs->static_config.use_cpu_flags);

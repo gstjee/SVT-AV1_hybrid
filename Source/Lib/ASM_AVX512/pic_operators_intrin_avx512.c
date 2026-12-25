@@ -338,4 +338,139 @@ uint64_t svt_spatial_full_distortion_kernel_avx512(uint8_t* input, uint32_t inpu
     return hadd32_avx2_intrin(sum);
 }
 
+// h_v2.5: Exact AVX-512 32-bit coefficient distortion kernels (16 int32_t/iter, exact for all int32_t).
+void svt_full_distortion_kernel32_bits_avx512(int32_t* coeff, int32_t* recon_coeff, uint32_t stride,
+                                              uint32_t area_width, uint32_t area_height,
+                                              uint64_t distortion_result[DIST_CALC_TOTAL]) {
+    __m512i  sum1 = _mm512_setzero_si512();
+    __m512i  sum2 = _mm512_setzero_si512();
+    uint32_t row  = area_height;
+
+    if (area_width == 32) {
+        do {
+            const __m512i x0  = _mm512_loadu_si512((const __m512i*)coeff);
+            const __m512i y0  = _mm512_loadu_si512((const __m512i*)recon_coeff);
+            const __m512i d0  = _mm512_sub_epi32(x0, y0);
+            const __m512i xo0 = _mm512_srli_epi64(x0, 32);
+            const __m512i dd0 = _mm512_srli_epi64(d0, 32);
+            sum2 = _mm512_add_epi64(sum2, _mm512_add_epi64(_mm512_mul_epi32(x0, x0), _mm512_mul_epi32(xo0, xo0)));
+            sum1 = _mm512_add_epi64(sum1, _mm512_add_epi64(_mm512_mul_epi32(d0, d0), _mm512_mul_epi32(dd0, dd0)));
+
+            const __m512i x1  = _mm512_loadu_si512((const __m512i*)(coeff + 16));
+            const __m512i y1  = _mm512_loadu_si512((const __m512i*)(recon_coeff + 16));
+            const __m512i d1  = _mm512_sub_epi32(x1, y1);
+            const __m512i xo1 = _mm512_srli_epi64(x1, 32);
+            const __m512i dd1 = _mm512_srli_epi64(d1, 32);
+            sum2 = _mm512_add_epi64(sum2, _mm512_add_epi64(_mm512_mul_epi32(x1, x1), _mm512_mul_epi32(xo1, xo1)));
+            sum1 = _mm512_add_epi64(sum1, _mm512_add_epi64(_mm512_mul_epi32(d1, d1), _mm512_mul_epi32(dd1, dd1)));
+
+            coeff += stride;
+            recon_coeff += stride;
+        } while (--row);
+    } else if (area_width == 16) {
+        do {
+            const __m512i x  = _mm512_loadu_si512((const __m512i*)coeff);
+            const __m512i y  = _mm512_loadu_si512((const __m512i*)recon_coeff);
+            const __m512i d  = _mm512_sub_epi32(x, y);
+            const __m512i xo = _mm512_srli_epi64(x, 32);
+            const __m512i dd = _mm512_srli_epi64(d, 32);
+            sum2 = _mm512_add_epi64(sum2, _mm512_add_epi64(_mm512_mul_epi32(x, x), _mm512_mul_epi32(xo, xo)));
+            sum1 = _mm512_add_epi64(sum1, _mm512_add_epi64(_mm512_mul_epi32(d, d), _mm512_mul_epi32(dd, dd)));
+
+            coeff += stride;
+            recon_coeff += stride;
+        } while (--row);
+    } else {
+        do {
+            int32_t* ct  = coeff;
+            int32_t* rt  = recon_coeff;
+            uint32_t col = area_width;
+            while (col >= 16) {
+                const __m512i x  = _mm512_loadu_si512((const __m512i*)ct);
+                const __m512i y  = _mm512_loadu_si512((const __m512i*)rt);
+                const __m512i d  = _mm512_sub_epi32(x, y);
+                const __m512i xo = _mm512_srli_epi64(x, 32);
+                const __m512i dd = _mm512_srli_epi64(d, 32);
+                sum2 = _mm512_add_epi64(sum2, _mm512_add_epi64(_mm512_mul_epi32(x, x), _mm512_mul_epi32(xo, xo)));
+                sum1 = _mm512_add_epi64(sum1, _mm512_add_epi64(_mm512_mul_epi32(d, d), _mm512_mul_epi32(dd, dd)));
+                ct += 16;
+                rt += 16;
+                col -= 16;
+            }
+            if (col) {
+                const __mmask16 m  = (1u << col) - 1u;
+                const __m512i   x  = _mm512_maskz_loadu_epi32(m, ct);
+                const __m512i   y  = _mm512_maskz_loadu_epi32(m, rt);
+                const __m512i   d  = _mm512_sub_epi32(x, y);
+                const __m512i   xo = _mm512_srli_epi64(x, 32);
+                const __m512i   dd = _mm512_srli_epi64(d, 32);
+                sum2 = _mm512_add_epi64(sum2, _mm512_add_epi64(_mm512_mul_epi32(x, x), _mm512_mul_epi32(xo, xo)));
+                sum1 = _mm512_add_epi64(sum1, _mm512_add_epi64(_mm512_mul_epi32(d, d), _mm512_mul_epi32(dd, dd)));
+            }
+            coeff += stride;
+            recon_coeff += stride;
+        } while (--row);
+    }
+
+    distortion_result[0] = (uint64_t)_mm512_reduce_add_epi64(sum1);
+    distortion_result[1] = (uint64_t)_mm512_reduce_add_epi64(sum2);
+}
+
+void svt_full_distortion_kernel_cbf_zero32_bits_avx512(int32_t* coeff, uint32_t coeff_stride,
+                                                       uint64_t distortion_result[DIST_CALC_TOTAL],
+                                                       uint32_t area_width, uint32_t area_height) {
+    __m512i sum = _mm512_setzero_si512();
+
+    if (coeff_stride == area_width) {
+        uint32_t n = area_width * area_height;
+        while (n >= 32) {
+            const __m512i x0  = _mm512_loadu_si512((const __m512i*)coeff);
+            const __m512i x1  = _mm512_loadu_si512((const __m512i*)(coeff + 16));
+            const __m512i xo0 = _mm512_srli_epi64(x0, 32);
+            const __m512i xo1 = _mm512_srli_epi64(x1, 32);
+            sum = _mm512_add_epi64(sum, _mm512_add_epi64(_mm512_mul_epi32(x0, x0), _mm512_mul_epi32(xo0, xo0)));
+            sum = _mm512_add_epi64(sum, _mm512_add_epi64(_mm512_mul_epi32(x1, x1), _mm512_mul_epi32(xo1, xo1)));
+            coeff += 32;
+            n -= 32;
+        }
+        while (n >= 16) {
+            const __m512i x  = _mm512_loadu_si512((const __m512i*)coeff);
+            const __m512i xo = _mm512_srli_epi64(x, 32);
+            sum = _mm512_add_epi64(sum, _mm512_add_epi64(_mm512_mul_epi32(x, x), _mm512_mul_epi32(xo, xo)));
+            coeff += 16;
+            n -= 16;
+        }
+        if (n) {
+            const __mmask16 m  = (1u << n) - 1u;
+            const __m512i   x  = _mm512_maskz_loadu_epi32(m, coeff);
+            const __m512i   xo = _mm512_srli_epi64(x, 32);
+            sum = _mm512_add_epi64(sum, _mm512_add_epi64(_mm512_mul_epi32(x, x), _mm512_mul_epi32(xo, xo)));
+        }
+    } else {
+        uint32_t row = area_height;
+        do {
+            int32_t* ct  = coeff;
+            uint32_t col = area_width;
+            while (col >= 16) {
+                const __m512i x  = _mm512_loadu_si512((const __m512i*)ct);
+                const __m512i xo = _mm512_srli_epi64(x, 32);
+                sum = _mm512_add_epi64(sum, _mm512_add_epi64(_mm512_mul_epi32(x, x), _mm512_mul_epi32(xo, xo)));
+                ct += 16;
+                col -= 16;
+            }
+            if (col) {
+                const __mmask16 m  = (1u << col) - 1u;
+                const __m512i   x  = _mm512_maskz_loadu_epi32(m, ct);
+                const __m512i   xo = _mm512_srli_epi64(x, 32);
+                sum = _mm512_add_epi64(sum, _mm512_add_epi64(_mm512_mul_epi32(x, x), _mm512_mul_epi32(xo, xo)));
+            }
+            coeff += coeff_stride;
+        } while (--row);
+    }
+
+    const uint64_t total = (uint64_t)_mm512_reduce_add_epi64(sum);
+    distortion_result[0] = total;
+    distortion_result[1] = total;
+}
+
 #endif // EN_AVX512_SUPPORT
