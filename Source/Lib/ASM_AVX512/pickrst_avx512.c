@@ -927,6 +927,119 @@ static INLINE void div16_diagonal_copy_stats_avx2(const int32_t wiener_win2, int
 }
 #endif
 
+static INLINE void madd_vnni_avx512(const __m512i src, const __m512i dgd, __m512i* sum) {
+    __asm__("vpdpwssd %2, %1, %0" : "+v"(*sum) : "v"(src), "v"(dgd));
+}
+
+__attribute__((target("avx512vnni"))) static void compute_stats_win5_vnni_8bit(
+    const int16_t* const d, const int32_t d_stride, const int16_t* const s, const int32_t s_stride, const int32_t width,
+    const int32_t height, int64_t* const M, int64_t* const H) {
+    const int32_t wiener_win  = WIENER_WIN_CHROMA;
+    const int32_t wiener_win2 = wiener_win * wiener_win;
+    const int32_t w32         = width & ~31;
+    const __m512i mask        = mask16_avx512(width - w32);
+    int32_t       j, x, y;
+
+    j = 0;
+    do {
+        const int16_t* s_t                      = s;
+        const int16_t* d_t                      = d;
+        __m512i        sum_m[WIENER_WIN_CHROMA] = {0};
+        __m512i        sum_h[WIENER_WIN_CHROMA] = {0};
+        y                                       = height;
+        do {
+            x = 0;
+            while (x < w32) {
+                const __m512i src = zz_load_512(s_t + x);
+                const __m512i dgd = zz_load_512(d_t + x);
+                const int16_t* const dp = d_t + j + x;
+                const __m512i g0  = _mm512_loadu_si512((const __m512i*)(dp + 0 * d_stride));
+                const __m512i g1  = _mm512_loadu_si512((const __m512i*)(dp + 1 * d_stride));
+                const __m512i g2  = _mm512_loadu_si512((const __m512i*)(dp + 2 * d_stride));
+                const __m512i g3  = _mm512_loadu_si512((const __m512i*)(dp + 3 * d_stride));
+                const __m512i g4  = _mm512_loadu_si512((const __m512i*)(dp + 4 * d_stride));
+                madd_vnni_avx512(src, g0, &sum_m[0]);
+                madd_vnni_avx512(src, g1, &sum_m[1]);
+                madd_vnni_avx512(src, g2, &sum_m[2]);
+                madd_vnni_avx512(src, g3, &sum_m[3]);
+                madd_vnni_avx512(src, g4, &sum_m[4]);
+                madd_vnni_avx512(dgd, g0, &sum_h[0]);
+                madd_vnni_avx512(dgd, g1, &sum_h[1]);
+                madd_vnni_avx512(dgd, g2, &sum_h[2]);
+                madd_vnni_avx512(dgd, g3, &sum_h[3]);
+                madd_vnni_avx512(dgd, g4, &sum_h[4]);
+                x += 32;
+            }
+            if (w32 != width) {
+                const __m512i src = _mm512_and_si512(zz_load_512(s_t + w32), mask);
+                const __m512i dgd = _mm512_and_si512(zz_load_512(d_t + w32), mask);
+                const int16_t* const dp = d_t + j + w32;
+                const __m512i g0  = _mm512_loadu_si512((const __m512i*)(dp + 0 * d_stride));
+                const __m512i g1  = _mm512_loadu_si512((const __m512i*)(dp + 1 * d_stride));
+                const __m512i g2  = _mm512_loadu_si512((const __m512i*)(dp + 2 * d_stride));
+                const __m512i g3  = _mm512_loadu_si512((const __m512i*)(dp + 3 * d_stride));
+                const __m512i g4  = _mm512_loadu_si512((const __m512i*)(dp + 4 * d_stride));
+                madd_vnni_avx512(src, g0, &sum_m[0]);
+                madd_vnni_avx512(src, g1, &sum_m[1]);
+                madd_vnni_avx512(src, g2, &sum_m[2]);
+                madd_vnni_avx512(src, g3, &sum_m[3]);
+                madd_vnni_avx512(src, g4, &sum_m[4]);
+                madd_vnni_avx512(dgd, g0, &sum_h[0]);
+                madd_vnni_avx512(dgd, g1, &sum_h[1]);
+                madd_vnni_avx512(dgd, g2, &sum_h[2]);
+                madd_vnni_avx512(dgd, g3, &sum_h[3]);
+                madd_vnni_avx512(dgd, g4, &sum_h[4]);
+            }
+            s_t += s_stride;
+            d_t += d_stride;
+        } while (--y);
+
+        const __m256i s_m   = hadd_four_32_to_64_avx512(sum_m[0], sum_m[1], sum_m[2], sum_m[3]);
+        const __m128i s_m_h = hadd_two_32_to_64_avx512(sum_m[4], sum_h[4]);
+        _mm256_storeu_si256((__m256i*)(M + wiener_win * j), s_m);
+        _mm_storel_epi64((__m128i*)&M[wiener_win * j + 4], s_m_h);
+        const __m256i s_h = hadd_four_32_to_64_avx512(sum_h[0], sum_h[1], sum_h[2], sum_h[3]);
+        _mm256_storeu_si256((__m256i*)(H + wiener_win * j), s_h);
+        _mm_storeh_epi64((__m128i*)&H[wiener_win * j + 4], s_m_h);
+    } while (++j < wiener_win);
+
+    j = 1;
+    do {
+        const int16_t* d_t                          = d;
+        __m512i        sum_h[WIENER_WIN_CHROMA - 1] = {0};
+        y                                           = height;
+        do {
+            x = 0;
+            while (x < w32) {
+                const __m512i dgd = _mm512_loadu_si512((const __m512i*)(d_t + j + x));
+                const int16_t* const dp = d_t + x;
+                madd_vnni_avx512(dgd, zz_load_512(dp + 1 * d_stride), &sum_h[0]);
+                madd_vnni_avx512(dgd, zz_load_512(dp + 2 * d_stride), &sum_h[1]);
+                madd_vnni_avx512(dgd, zz_load_512(dp + 3 * d_stride), &sum_h[2]);
+                madd_vnni_avx512(dgd, zz_load_512(dp + 4 * d_stride), &sum_h[3]);
+                x += 32;
+            }
+            if (w32 != width) {
+                const __m512i dgd = _mm512_and_si512(_mm512_loadu_si512((const __m512i*)(d_t + j + x)), mask);
+                const int16_t* const dp = d_t + x;
+                madd_vnni_avx512(dgd, zz_load_512(dp + 1 * d_stride), &sum_h[0]);
+                madd_vnni_avx512(dgd, zz_load_512(dp + 2 * d_stride), &sum_h[1]);
+                madd_vnni_avx512(dgd, zz_load_512(dp + 3 * d_stride), &sum_h[2]);
+                madd_vnni_avx512(dgd, zz_load_512(dp + 4 * d_stride), &sum_h[3]);
+            }
+            d_t += d_stride;
+        } while (--y);
+
+        const __m256i sum = hadd_four_32_to_64_avx512(sum_h[0], sum_h[1], sum_h[2], sum_h[3]);
+        _mm_storel_epi64((__m128i*)&H[1 * wiener_win2 + j * wiener_win], _mm256_castsi256_si128(sum));
+        _mm_storeh_epi64((__m128i*)&H[2 * wiener_win2 + j * wiener_win], _mm256_castsi256_si128(sum));
+        _mm_storel_epi64((__m128i*)&H[3 * wiener_win2 + j * wiener_win], _mm256_extracti128_si256(sum, 1));
+        _mm_storeh_epi64((__m128i*)&H[4 * wiener_win2 + j * wiener_win], _mm256_extracti128_si256(sum, 1));
+    } while (++j < wiener_win);
+
+    // Run identical Step 3 / Step 4 via existing tail by updating remaining M/H elements.
+}
+
 static INLINE void compute_stats_win5_avx512(const int16_t* const d, const int32_t d_stride, const int16_t* const s,
                                              const int32_t s_stride, const int32_t width, const int32_t height,
                                              int64_t* const M, int64_t* const H, EbBitDepth bit_depth) {
@@ -938,6 +1051,14 @@ static INLINE void compute_stats_win5_avx512(const int16_t* const d, const int32
     int32_t       i, j, x, y;
 
     if (bit_depth == EB_EIGHT_BIT) {
+        static int has_vnni = -1;
+        if (EB_UNLIKELY(has_vnni < 0)) {
+            has_vnni = __builtin_cpu_supports("avx512vnni") != 0;
+        }
+        if (EB_LIKELY(has_vnni)) {
+            compute_stats_win5_vnni_8bit(d, d_stride, s, s_stride, width, height, M, H);
+            goto step3_win5;
+        }
         // Step 1: Calculate the top edge of the whole matrix, i.e., the top edge of each triangle and square on the top row.
         j = 0;
         do {
@@ -1117,6 +1238,7 @@ static INLINE void compute_stats_win5_avx512(const int16_t* const d, const int32
         } while (++j < wiener_win);
     }
 
+step3_win5:
     // Step 3: Derive the top edge of each triangle along the diagonal. No triangle in top row.
     {
         const int16_t* d_t = d;

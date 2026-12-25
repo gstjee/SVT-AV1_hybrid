@@ -1916,6 +1916,29 @@ All **6/6 SHA-256 PASS** on first compile (`--enable-avx512-tx-opt 1 --enable-cf
 - FPS: **`22.960 → 25.139`** (**109.49%**, **9.49% faster**; **peak round `25.379 fps`!**)
 - User CPU: **`71.48 → 64.62s`** (**90.40%**, **10.62% faster**; `6.86s` saved; **peak round `64.34s`!**)
 
+## 49. `h_v2.24` — `compute_stats_win5_vnni_8bit` (Inline `vpdpwssd`) + `svt_memcpy` → glibc EVEX AVX-512
+
+### Changes
+1. **`Source/Lib/ASM_AVX512/pickrst_avx512.c`:**
+   - Added `__attribute__((target("avx512vnni")))` `compute_stats_win5_vnni_8bit` using inline `vpdpwssd` (replacing `14 × vpmaddwd + 14 × vpaddd` with `14 × vpdpwssd` inside `compute_stats_win5_avx512` 8-bit Step 1 & Step 2), guarded by cached `__builtin_cpu_supports("avx512vnni")` (safe on non-ICL AVX-512F CPUs).
+2. **`Source/Lib/ASM_AVX2/pic_operators_intrin_avx2.c`:**
+   - Replaced `svt_memcpy_intrin_avx2`'s 32B loop + byte-by-byte tail with `memcpy(dst_ptr, src_ptr, size)`, delegating to glibc's hand-tuned EVEX AVX-512 `memmove_evex_unaligned_erms`.
+3. **Reverted:** `pic_operators_intrin_avx512.c` direct `vpmovzxbw` from memory (`495 → 531` samples, **107.3%**, **6.8% slower**) reverted cleanly.
+4. **`Source/API/EbSvtAv1Enc.h`:** bumped `SVT_AV1_HYBRID_VERSION` to `h_v2.24`.
+
+### Bit-Exact Verification & `SIGPROF` Proof (`H_10s.y4m`, Preset 5, CRF 34)
+- **6/6 SHA-256 PASS** (`H_10s` CRF 12/34/55 + `testsrc2` CRF 18/34/50 in `h_v2.24`; `H_10s` CRF 34 re-verified after reverting `pic_operators_intrin_avx512.c`).
+- `lto_priv=0`, `vk_stage_prof=0`; `SIGPROF` (`61,079` total, `drops=0`; `60,933` in run 1):
+  - `compute_stats_win5_vnni_8bit`: `533 → 390` (**73.2%**, **36.7% faster**, `143` dropped; `414` in run 1).
+  - `svt_memcpy_intrin_avx2` + `__memmove_evex_unaligned_erms`: `779 → 731` (run 1) / `771` (run 2).
+
+### Verified 12W Benchmark (`H_10s.y4m` only, Preset 5, CRF 34, `WARMUP=2`, `RUNS=6`, `0` outliers)
+- PL1=PL2=`12000000` µW, `1883 → 1885 MHz`, `67.0 → 67.1°C`
+- Wall: `11.0700 → 10.1450s` (**91.64%**, **9.12% faster**; best rounds `10.06s` / `10.07s`)
+- FPS: `22.867 → 24.969` (**109.19%**, **9.19% faster**; peak round `25.187 fps`)
+- **User CPU: `71.68 → 64.57s` (90.08%, 11.01% faster; `7.11s` saved — FIRST TIME >11% faster user CPU!)**
+- **Single-run verify peak:** `26.437 fps` (`9.494s`).
+
 
 
 
