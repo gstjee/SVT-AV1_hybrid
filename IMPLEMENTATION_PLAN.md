@@ -1086,3 +1086,52 @@ All **6/6 SHA-256 PASS** on first compile (`--enable-avx512-tx-opt 1 --enable-cf
 
 - **Takeaway:** New **all-time 12W user CPU records on both clips** (`H_10s` **96.20%** of baseline / **3.95% faster**, `testsrc2` **96.65%** / **3.46% faster**), with wall **2.89% faster** (`H_10s`, 4/4 rounds faster) and **3.26% faster** (`testsrc2`).
 - **Cumulative pure-CPU, `LTO=OFF`, `PGO=OFF`, 100% bit-exact status:** Leaf RTCD AVX-512 + CfL + RDOQ `optimize_b` + `N4` transforms are now firmly at **`~96.2%–96.7%` user CPU (`3.5%–4.0%` faster)** and **`~96.8%–97.2%` wall (`2.9%–3.3%` faster)** at 12W. The next major pure-CPU lever is **`LTO=ON` + `PGO=ON`** parity testing when ready to widen scope.
+
+---
+
+## 27. `h_v2.2` — `--enable-intra-opt` (AVX-512VL-VNNI `filter_intra` + AVX-512BW/VL `smooth` / `smooth_v` / `smooth_h`)
+
+*(Scope: Preset 5 @ 1080p, `LTO=OFF`, `PGO=OFF`, `SVT_AV1_STAGE_PROF=OFF`, `-mno-avx` untouched on `CODEC`, **TDP locked at 12W** via `intel-rapl-mmio:0` PL1/PL2=`12000000` µW, 100% bit-exact. New locked benchmark rule: **`H_10s.y4m` ONLY, Preset 5, CRF 34, `WARMUP=2`, `RUNS=6`**.)*
+
+### Probe Discovery (`build_intra_predictors` in `MD_MDS0`)
+- `SVT_STAGE_PROF` on `H_10s.y4m` Preset 5 CRF 34 (`85,063.2 ms` total): `MD_ENCDEC` = `67,937 ms` (`79.9%`), `MD_PD1` = `62,622 ms` (`73.6%`).
+- Inside `MD_MDS0`, `intra_pred` was `10,877.3M` cycles (`29.2%`, `4.89M` calls), and inside `build_intra_predictors`:
+  - **`filter_intra_predictor`** (`SSE4.1`-only): `1,623.8M` cycles (`27.2%` of intra pred) — used a `uint8_t buffer[33][33]` stack buffer, `memcpy` in, `4× maddubs + 3× hadd`, and a full copy-out loop.
+  - **`smooth_predictor`** (`SSSE3`-only): `1,566.8M` cycles (`27.4%` of intra pred) — processed 8 px/iter and recomputed `top[x]`, `weights_x`, and `(256-w_x)*tr` on every row.
+  - **`smooth_v_predictor` / `smooth_h_predictor`** (`SSSE3`-only): `149.8M` + `137.3M` cycles (`6.1%` combined).
+  - Combined `filter_intra + smooth*` = **`3,477.7M` cycles (~60% of all `build_intra_predictors`)**.
+
+### Changes Completed in `h_v2.2` (Gated behind `--enable-intra-opt 0|1`, default `0`, top of `--help`)
+1. **`svt_av1_filter_intra_predictor_avx512vnni`** (`Source/Lib/ASM_AVX512/filterintra_avx512icl.c`, compiled with `-mavx512vnni`):
+   - Eliminated `buffer[33][33]`, input `memcpy`, and copy-out loop (reads `r==0` from `above-1` and `r>=2` straight from `dst-stride`, writes directly to `dst`).
+   - Uses 128-bit AVX-512VL-VNNI (`_mm_dpbusd_epi32`) with zero `hadd` and zero cross-lane bypass latency (avoids ZMM frequency dips).
+   - Guarded by `EB_CPU_FLAGS_AVX512ICL` in `svt_aom_enable_intra_opt()`.
+2. **`smooth`, `smooth_v`, `smooth_h` AVX-512BW/VL (`w=16/32/64`)** (`Source/Lib/ASM_AVX512/intra_pred_avx512.c`):
+   - 36 new RTCD bindings (`12` block sizes × `3` modes); `w=4/8` remain SSSE3.
+   - `SMOOTH_PRED`: hoists `tw[k]` and `ct[k] = (256-w_x)*tr + 256` outside the `y` loop (1/2/4 ZMMs/row, direct `_mm512_cvtepi32_epi8` stores).
+   - `SMOOTH_V` / `SMOOTH_H`: exact unsigned `uint16_t` math (max sum `256*255+128 = 65,408 <= 65,535`), 1 YMM for `w=16`, 1/2 ZMMs for `w=32/64`, hoisted `above`/`sm_weights_w` terms.
+3. **Bumped `SVT_AV1_HYBRID_VERSION` to `"h_v2.2"`**; verified `lto_priv=0`, `vk_stage_prof=0`, `new_syms=7`.
+
+### Bit-Exact Verification (vs `OriginalBin_LTO_PGO_off`, Preset 5, explicit `LD_LIBRARY_PATH`)
+All **6/6 SHA-256 PASS** on first compile (`--enable-avx512-tx-opt 1 --enable-cfl-opt 1 --enable-optb-opt 1 --enable-intra-opt 1`):
+- `H_10s.y4m` CRF 12 / 34 / 55: PASS (`be178d39abd6ba73498c3a24dfc5362c57c0b8a63fb73b833a148030c3440343` at CRF 34)
+- `testsrc2_1080p_60.y4m` CRF 18 / 34 / 50: PASS (`a1cb40ac247974b8381aee2e019d4e9eb17e2517bc96ccc49b8b08e683ef6b4b` at CRF 34)
+
+### Per-Kernel Cycle Probe (`H_10s.y4m`, Preset 5, CRF 34, `--enable-intra-opt 0` → `1`)
+| Kernel | `intra-opt=0` | `intra-opt=1` | % of Baseline | Speedup |
+|---|---:|---:|---:|---:|
+| **`filter_intra` (all widths)** | `1,623.8M` | `838.0M` | **51.6%** | **1.94×** (`93.8%` faster) |
+| **`SMOOTH_PRED` (all widths)** | `1,566.8M` | `562.7M` | **35.9%** | **2.78×** (`178.4%` faster; `w=32`: **3.67×**) |
+| **`SMOOTH_V_PRED`** | `149.8M` | `121.2M` | **80.9%** | **1.24×** (`23.6%` faster; `w=64`: **4.55×**) |
+| **`SMOOTH_H_PRED`** | `137.3M` | `60.7M` | **44.2%** | **2.26×** (`126.2%` faster; `w=64`: **8.98×**) |
+| **Combined (`fi` + `SMOOTH*`)** | **`3,477.7M`** | **`1,582.6M`** | **45.5%** | **2.20×** (**`1,895.1M` cycles saved**) |
+
+### Verified 12W Interleaved Benchmarks (`H_10s.y4m`, Preset 5, CRF 34, `WARMUP=2`, `RUNS=6`)
+*(Format: new value as % of baseline, with explicit faster/slower wording.)*
+
+| Variant | Wall Time (Base → Hyb) | FPS (Base → Hyb) | User CPU (Base → Hyb) | Clocks / Temp |
+|---|---:|---:|---:|---|
+| **`--enable-intra-opt 1` alone** | `11.0350→10.8800s` (**98.60%**, **1.42% faster**) | `22.963→23.296` (**101.45%**, **1.45% faster**) | `70.98→70.30s` (**99.04%**, **0.97% faster**) | `1916→1892 MHz`, `63.0→63.0°C` |
+| **Full stack (`tx+cfl+optb+intra`)** | **`11.0450→10.6250s` (96.20%, 3.95% faster)** | **`22.948→23.863` (103.99%, 3.99% faster)** | **`71.07→68.18s` (95.93%, 4.24% faster)** | `1882→1858 MHz`, `63.8→63.8°C` |
+
+- **Takeaway:** Strictly **new all-time 12W record** on `H_10s.y4m` Preset 5 CRF 34 (`10.6250s` wall / `23.863 fps` / `68.18s` user CPU — **3.95% faster wall, 3.99% faster FPS, 4.24% faster user CPU**, 6/6 rounds faster on both wall and user CPU, matched temperatures).

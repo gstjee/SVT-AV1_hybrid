@@ -2320,4 +2320,59 @@ void svt_aom_setup_common_rtcd_internal(EbCpuFlags flags) {
     svt_release_mutex(common_rtcd_init_mutex);
 }
 
+#if defined(ARCH_X86_64) && EN_AVX512_SUPPORT
+void svt_av1_filter_intra_predictor_avx512vnni(uint8_t *dst, ptrdiff_t stride, TxSize tx_size, const uint8_t *above, const uint8_t *left, int32_t mode);
+#define DECL_SMOOTH_AVX512(w, h) \
+    void svt_aom_smooth_predictor_##w##x##h##_avx512(uint8_t *dst, ptrdiff_t stride, const uint8_t *above, const uint8_t *left); \
+    void svt_aom_smooth_v_predictor_##w##x##h##_avx512(uint8_t *dst, ptrdiff_t stride, const uint8_t *above, const uint8_t *left); \
+    void svt_aom_smooth_h_predictor_##w##x##h##_avx512(uint8_t *dst, ptrdiff_t stride, const uint8_t *above, const uint8_t *left);
+DECL_SMOOTH_AVX512(16, 4)
+DECL_SMOOTH_AVX512(16, 8)
+DECL_SMOOTH_AVX512(16, 16)
+DECL_SMOOTH_AVX512(16, 32)
+DECL_SMOOTH_AVX512(16, 64)
+DECL_SMOOTH_AVX512(32, 8)
+DECL_SMOOTH_AVX512(32, 16)
+DECL_SMOOTH_AVX512(32, 32)
+DECL_SMOOTH_AVX512(32, 64)
+DECL_SMOOTH_AVX512(64, 16)
+DECL_SMOOTH_AVX512(64, 32)
+DECL_SMOOTH_AVX512(64, 64)
+#undef DECL_SMOOTH_AVX512
+#endif
+
+void svt_aom_enable_intra_opt(EbCpuFlags flags) {
+#if defined(ARCH_X86_64) && EN_AVX512_SUPPORT
+    RUN_ONCE_MUTEX(common_rtcd_init_mutex);
+    svt_block_on_mutex(common_rtcd_init_mutex);
+    flags &= svt_aom_get_cpu_flags_to_use();
+    if ((flags & (EB_CPU_FLAGS_AVX512BW | EB_CPU_FLAGS_AVX512VL)) ==
+        (EB_CPU_FLAGS_AVX512BW | EB_CPU_FLAGS_AVX512VL)) {
+#define BIND_SMOOTH_AVX512(w, h) \
+    svt_aom_smooth_predictor_##w##x##h   = svt_aom_smooth_predictor_##w##x##h##_avx512; \
+    svt_aom_smooth_v_predictor_##w##x##h = svt_aom_smooth_v_predictor_##w##x##h##_avx512; \
+    svt_aom_smooth_h_predictor_##w##x##h = svt_aom_smooth_h_predictor_##w##x##h##_avx512;
+        BIND_SMOOTH_AVX512(16, 4)
+        BIND_SMOOTH_AVX512(16, 8)
+        BIND_SMOOTH_AVX512(16, 16)
+        BIND_SMOOTH_AVX512(16, 32)
+        BIND_SMOOTH_AVX512(16, 64)
+        BIND_SMOOTH_AVX512(32, 8)
+        BIND_SMOOTH_AVX512(32, 16)
+        BIND_SMOOTH_AVX512(32, 32)
+        BIND_SMOOTH_AVX512(32, 64)
+        BIND_SMOOTH_AVX512(64, 16)
+        BIND_SMOOTH_AVX512(64, 32)
+        BIND_SMOOTH_AVX512(64, 64)
+#undef BIND_SMOOTH_AVX512
+    }
+    if (flags & EB_CPU_FLAGS_AVX512ICL) {
+        svt_av1_filter_intra_predictor = svt_av1_filter_intra_predictor_avx512vnni;
+    }
+    svt_release_mutex(common_rtcd_init_mutex);
+#else
+    (void)flags;
+#endif
+}
+
 // clang-format on

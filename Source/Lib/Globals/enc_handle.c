@@ -1407,6 +1407,9 @@ EB_API EbErrorType svt_av1_enc_init(EbComponentType* svt_enc_component) {
     if (scs->static_config.enable_avx512_tx_opt) {
         svt_aom_enable_avx512_tx_opt(scs->static_config.use_cpu_flags);
     }
+    if (scs->static_config.enable_intra_opt) {
+        svt_aom_enable_intra_opt(scs->static_config.use_cpu_flags);
+    }
     svt_run_once(&global_tables_once, init_global_tables);
 
     // Per-instance block geometry table allocation
@@ -4674,6 +4677,7 @@ static void copy_api_from_app(SequenceControlSet* scs, EbSvtAv1EncConfiguration*
     scs->static_config.enable_avx512_tx_opt     = config_struct->enable_avx512_tx_opt;
     scs->static_config.enable_cfl_opt           = config_struct->enable_cfl_opt;
     scs->static_config.enable_optb_opt          = config_struct->enable_optb_opt;
+    scs->static_config.enable_intra_opt         = config_struct->enable_intra_opt;
 #if SVT_AV1_HAVE_VULKAN
     if (scs->static_config.enable_vk_hybrid && scs->enc_ctx && !scs->enc_ctx->vk_hybrid_ctx) {
         scs->enc_ctx->vk_hybrid_ctx = vk_hybrid_create(scs->static_config.vk_hybrid_stats);

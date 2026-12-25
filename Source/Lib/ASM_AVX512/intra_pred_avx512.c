@@ -250,3 +250,260 @@ void svt_av1_dr_prediction_z2_avx512(uint8_t* dst, ptrdiff_t stride, int32_t bw,
     assert(!upsample_above && !upsample_left);
     dr_prediction_z2_hxw_avx512(bh, bw, dst, stride, above, left, dx, dy);
 }
+
+// -----------------------------------------------------------------------------
+// h_v2.2: --enable-intra-opt — AVX-512BW/VL SMOOTH / SMOOTH_V / SMOOTH_H (w=16/32/64)
+// Precomputes top/weight terms once outside the y loop; w=4/8 stay SSSE3.
+
+extern const uint8_t sm_weight_arrays[];
+
+static INLINE void smooth_pred_16xh_avx512(uint8_t* dst, ptrdiff_t stride, const uint8_t* above, const uint8_t* left,
+                                           uint32_t bh) {
+    const uint8_t* const sm_w = sm_weight_arrays + 16;
+    const uint8_t* const sm_h = sm_weight_arrays + bh;
+    const int32_t        bl   = left[bh - 1];
+    const __m512i        v256 = _mm512_set1_epi32(256);
+    const __m512i        vtr  = _mm512_set1_epi32((int32_t)above[15]);
+    const __m512i        t0   = _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i*)above));
+    const __m512i        w0   = _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i*)sm_w));
+    const __m512i        tw0  = _mm512_or_si512(t0, _mm512_slli_epi32(w0, 16));
+    const __m512i        ct0  = _mm512_add_epi32(_mm512_mullo_epi32(_mm512_sub_epi32(v256, w0), vtr), v256);
+
+    for (uint32_t y = 0; y < bh; ++y) {
+        const int32_t wy   = sm_h[y];
+        const __m512i wl_y = _mm512_set1_epi32(wy | ((int32_t)left[y] << 16));
+        const __m512i bl_v = _mm512_set1_epi32((256 - wy) * bl);
+        const __m512i p0   = _mm512_srli_epi32(
+            _mm512_add_epi32(_mm512_add_epi32(_mm512_madd_epi16(tw0, wl_y), ct0), bl_v), 9);
+        _mm_storeu_si128((__m128i*)dst, _mm512_cvtepi32_epi8(p0));
+        dst += stride;
+    }
+}
+
+static INLINE void smooth_pred_32xh_avx512(uint8_t* dst, ptrdiff_t stride, const uint8_t* above, const uint8_t* left,
+                                           uint32_t bh) {
+    const uint8_t* const sm_w = sm_weight_arrays + 32;
+    const uint8_t* const sm_h = sm_weight_arrays + bh;
+    const int32_t        bl   = left[bh - 1];
+    const __m512i        v256 = _mm512_set1_epi32(256);
+    const __m512i        vtr  = _mm512_set1_epi32((int32_t)above[31]);
+
+    const __m512i t0  = _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i*)above));
+    const __m512i w0  = _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i*)sm_w));
+    const __m512i tw0 = _mm512_or_si512(t0, _mm512_slli_epi32(w0, 16));
+    const __m512i ct0 = _mm512_add_epi32(_mm512_mullo_epi32(_mm512_sub_epi32(v256, w0), vtr), v256);
+
+    const __m512i t1  = _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i*)(above + 16)));
+    const __m512i w1  = _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i*)(sm_w + 16)));
+    const __m512i tw1 = _mm512_or_si512(t1, _mm512_slli_epi32(w1, 16));
+    const __m512i ct1 = _mm512_add_epi32(_mm512_mullo_epi32(_mm512_sub_epi32(v256, w1), vtr), v256);
+
+    for (uint32_t y = 0; y < bh; ++y) {
+        const int32_t wy   = sm_h[y];
+        const __m512i wl_y = _mm512_set1_epi32(wy | ((int32_t)left[y] << 16));
+        const __m512i bl_v = _mm512_set1_epi32((256 - wy) * bl);
+        const __m512i p0   = _mm512_srli_epi32(
+            _mm512_add_epi32(_mm512_add_epi32(_mm512_madd_epi16(tw0, wl_y), ct0), bl_v), 9);
+        const __m512i p1   = _mm512_srli_epi32(
+            _mm512_add_epi32(_mm512_add_epi32(_mm512_madd_epi16(tw1, wl_y), ct1), bl_v), 9);
+        _mm_storeu_si128((__m128i*)dst, _mm512_cvtepi32_epi8(p0));
+        _mm_storeu_si128((__m128i*)(dst + 16), _mm512_cvtepi32_epi8(p1));
+        dst += stride;
+    }
+}
+
+static INLINE void smooth_pred_64xh_avx512(uint8_t* dst, ptrdiff_t stride, const uint8_t* above, const uint8_t* left,
+                                           uint32_t bh) {
+    const uint8_t* const sm_w = sm_weight_arrays + 64;
+    const uint8_t* const sm_h = sm_weight_arrays + bh;
+    const int32_t        bl   = left[bh - 1];
+    const __m512i        v256 = _mm512_set1_epi32(256);
+    const __m512i        vtr  = _mm512_set1_epi32((int32_t)above[63]);
+    __m512i              tw[4], ct[4];
+
+    for (int k = 0; k < 4; ++k) {
+        const __m512i t = _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i*)(above + k * 16)));
+        const __m512i w = _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i*)(sm_w + k * 16)));
+        tw[k]           = _mm512_or_si512(t, _mm512_slli_epi32(w, 16));
+        ct[k]           = _mm512_add_epi32(_mm512_mullo_epi32(_mm512_sub_epi32(v256, w), vtr), v256);
+    }
+
+    for (uint32_t y = 0; y < bh; ++y) {
+        const int32_t wy   = sm_h[y];
+        const __m512i wl_y = _mm512_set1_epi32(wy | ((int32_t)left[y] << 16));
+        const __m512i bl_v = _mm512_set1_epi32((256 - wy) * bl);
+        for (int k = 0; k < 4; ++k) {
+            const __m512i p = _mm512_srli_epi32(
+                _mm512_add_epi32(_mm512_add_epi32(_mm512_madd_epi16(tw[k], wl_y), ct[k]), bl_v), 9);
+            _mm_storeu_si128((__m128i*)(dst + k * 16), _mm512_cvtepi32_epi8(p));
+        }
+        dst += stride;
+    }
+}
+
+#define DEF_SMOOTH_AVX512(w, h)                                                                                        \
+    void svt_aom_smooth_predictor_##w##x##h##_avx512(                                                                  \
+        uint8_t* dst, ptrdiff_t stride, const uint8_t* above, const uint8_t* left) {                                   \
+        smooth_pred_##w##xh_avx512(dst, stride, above, left, h);                                                       \
+    }
+
+DEF_SMOOTH_AVX512(16, 4)
+DEF_SMOOTH_AVX512(16, 8)
+DEF_SMOOTH_AVX512(16, 16)
+DEF_SMOOTH_AVX512(16, 32)
+DEF_SMOOTH_AVX512(16, 64)
+DEF_SMOOTH_AVX512(32, 8)
+DEF_SMOOTH_AVX512(32, 16)
+DEF_SMOOTH_AVX512(32, 32)
+DEF_SMOOTH_AVX512(32, 64)
+DEF_SMOOTH_AVX512(64, 16)
+DEF_SMOOTH_AVX512(64, 32)
+DEF_SMOOTH_AVX512(64, 64)
+
+// SMOOTH_V: pred[y][x] = (w_y * top[x] + (256 - w_y) * bl + 128) >> 8
+// Max sum = 256 * 255 + 128 = 65408 <= 65535 -> exact in uint16_t!
+static INLINE void smooth_v_pred_16xh_avx512(uint8_t* dst, ptrdiff_t stride, const uint8_t* above, const uint8_t* left,
+                                             uint32_t bh) {
+    const uint8_t* const sm_h = sm_weight_arrays + bh;
+    const uint16_t       bl   = left[bh - 1];
+    const __m256i        top  = _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i*)above));
+
+    for (uint32_t y = 0; y < bh; ++y) {
+        const uint16_t wy = sm_h[y];
+        const __m256i  wv = _mm256_set1_epi16((int16_t)wy);
+        const __m256i  kv = _mm256_set1_epi16((int16_t)((256 - wy) * bl + 128));
+        const __m256i  s  = _mm256_srli_epi16(_mm256_add_epi16(_mm256_mullo_epi16(top, wv), kv), 8);
+        _mm_storeu_si128((__m128i*)dst, _mm256_cvtepi16_epi8(s));
+        dst += stride;
+    }
+}
+
+static INLINE void smooth_v_pred_32xh_avx512(uint8_t* dst, ptrdiff_t stride, const uint8_t* above, const uint8_t* left,
+                                             uint32_t bh) {
+    const uint8_t* const sm_h = sm_weight_arrays + bh;
+    const uint16_t       bl   = left[bh - 1];
+    const __m512i        top  = _mm512_cvtepu8_epi16(_mm256_loadu_si256((const __m256i*)above));
+
+    for (uint32_t y = 0; y < bh; ++y) {
+        const uint16_t wy = sm_h[y];
+        const __m512i  wv = _mm512_set1_epi16((int16_t)wy);
+        const __m512i  kv = _mm512_set1_epi16((int16_t)((256 - wy) * bl + 128));
+        const __m512i  s  = _mm512_srli_epi16(_mm512_add_epi16(_mm512_mullo_epi16(top, wv), kv), 8);
+        _mm256_storeu_si256((__m256i*)dst, _mm512_cvtepi16_epi8(s));
+        dst += stride;
+    }
+}
+
+static INLINE void smooth_v_pred_64xh_avx512(uint8_t* dst, ptrdiff_t stride, const uint8_t* above, const uint8_t* left,
+                                             uint32_t bh) {
+    const uint8_t* const sm_h = sm_weight_arrays + bh;
+    const uint16_t       bl   = left[bh - 1];
+    const __m512i        top0 = _mm512_cvtepu8_epi16(_mm256_loadu_si256((const __m256i*)above));
+    const __m512i        top1 = _mm512_cvtepu8_epi16(_mm256_loadu_si256((const __m256i*)(above + 32)));
+
+    for (uint32_t y = 0; y < bh; ++y) {
+        const uint16_t wy = sm_h[y];
+        const __m512i  wv = _mm512_set1_epi16((int16_t)wy);
+        const __m512i  kv = _mm512_set1_epi16((int16_t)((256 - wy) * bl + 128));
+        const __m512i  s0 = _mm512_srli_epi16(_mm512_add_epi16(_mm512_mullo_epi16(top0, wv), kv), 8);
+        const __m512i  s1 = _mm512_srli_epi16(_mm512_add_epi16(_mm512_mullo_epi16(top1, wv), kv), 8);
+        _mm256_storeu_si256((__m256i*)dst, _mm512_cvtepi16_epi8(s0));
+        _mm256_storeu_si256((__m256i*)(dst + 32), _mm512_cvtepi16_epi8(s1));
+        dst += stride;
+    }
+}
+
+#define DEF_SMOOTH_V_AVX512(w, h)                                                                                      \
+    void svt_aom_smooth_v_predictor_##w##x##h##_avx512(                                                                \
+        uint8_t* dst, ptrdiff_t stride, const uint8_t* above, const uint8_t* left) {                                   \
+        smooth_v_pred_##w##xh_avx512(dst, stride, above, left, h);                                                     \
+    }
+
+DEF_SMOOTH_V_AVX512(16, 4)
+DEF_SMOOTH_V_AVX512(16, 8)
+DEF_SMOOTH_V_AVX512(16, 16)
+DEF_SMOOTH_V_AVX512(16, 32)
+DEF_SMOOTH_V_AVX512(16, 64)
+DEF_SMOOTH_V_AVX512(32, 8)
+DEF_SMOOTH_V_AVX512(32, 16)
+DEF_SMOOTH_V_AVX512(32, 32)
+DEF_SMOOTH_V_AVX512(32, 64)
+DEF_SMOOTH_V_AVX512(64, 16)
+DEF_SMOOTH_V_AVX512(64, 32)
+DEF_SMOOTH_V_AVX512(64, 64)
+
+// SMOOTH_H: pred[y][x] = (w_x * left[y] + (256 - w_x) * tr + 128) >> 8
+// Max sum = 256 * 255 + 128 = 65408 <= 65535 -> exact in uint16_t!
+static INLINE void smooth_h_pred_16xh_avx512(uint8_t* dst, ptrdiff_t stride, const uint8_t* above, const uint8_t* left,
+                                             uint32_t bh) {
+    const uint8_t* const sm_w = sm_weight_arrays + 16;
+    const __m256i        v256 = _mm256_set1_epi16(256);
+    const __m256i        v128 = _mm256_set1_epi16(128);
+    const __m256i        vtr  = _mm256_set1_epi16((int16_t)above[15]);
+    const __m256i        wx   = _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i*)sm_w));
+    const __m256i        cx   = _mm256_add_epi16(_mm256_mullo_epi16(_mm256_sub_epi16(v256, wx), vtr), v128);
+
+    for (uint32_t y = 0; y < bh; ++y) {
+        const __m256i ly = _mm256_set1_epi16((int16_t)left[y]);
+        const __m256i s  = _mm256_srli_epi16(_mm256_add_epi16(_mm256_mullo_epi16(wx, ly), cx), 8);
+        _mm_storeu_si128((__m128i*)dst, _mm256_cvtepi16_epi8(s));
+        dst += stride;
+    }
+}
+
+static INLINE void smooth_h_pred_32xh_avx512(uint8_t* dst, ptrdiff_t stride, const uint8_t* above, const uint8_t* left,
+                                             uint32_t bh) {
+    const uint8_t* const sm_w = sm_weight_arrays + 32;
+    const __m512i        v256 = _mm512_set1_epi16(256);
+    const __m512i        v128 = _mm512_set1_epi16(128);
+    const __m512i        vtr  = _mm512_set1_epi16((int16_t)above[31]);
+    const __m512i        wx   = _mm512_cvtepu8_epi16(_mm256_loadu_si256((const __m256i*)sm_w));
+    const __m512i        cx   = _mm512_add_epi16(_mm512_mullo_epi16(_mm512_sub_epi16(v256, wx), vtr), v128);
+
+    for (uint32_t y = 0; y < bh; ++y) {
+        const __m512i ly = _mm512_set1_epi16((int16_t)left[y]);
+        const __m512i s  = _mm512_srli_epi16(_mm512_add_epi16(_mm512_mullo_epi16(wx, ly), cx), 8);
+        _mm256_storeu_si256((__m256i*)dst, _mm512_cvtepi16_epi8(s));
+        dst += stride;
+    }
+}
+
+static INLINE void smooth_h_pred_64xh_avx512(uint8_t* dst, ptrdiff_t stride, const uint8_t* above, const uint8_t* left,
+                                             uint32_t bh) {
+    const uint8_t* const sm_w = sm_weight_arrays + 64;
+    const __m512i        v256 = _mm512_set1_epi16(256);
+    const __m512i        v128 = _mm512_set1_epi16(128);
+    const __m512i        vtr  = _mm512_set1_epi16((int16_t)above[63]);
+    const __m512i        wx0  = _mm512_cvtepu8_epi16(_mm256_loadu_si256((const __m256i*)sm_w));
+    const __m512i        wx1  = _mm512_cvtepu8_epi16(_mm256_loadu_si256((const __m256i*)(sm_w + 32)));
+    const __m512i        cx0  = _mm512_add_epi16(_mm512_mullo_epi16(_mm512_sub_epi16(v256, wx0), vtr), v128);
+    const __m512i        cx1  = _mm512_add_epi16(_mm512_mullo_epi16(_mm512_sub_epi16(v256, wx1), vtr), v128);
+
+    for (uint32_t y = 0; y < bh; ++y) {
+        const __m512i ly = _mm512_set1_epi16((int16_t)left[y]);
+        const __m512i s0 = _mm512_srli_epi16(_mm512_add_epi16(_mm512_mullo_epi16(wx0, ly), cx0), 8);
+        const __m512i s1 = _mm512_srli_epi16(_mm512_add_epi16(_mm512_mullo_epi16(wx1, ly), cx1), 8);
+        _mm256_storeu_si256((__m256i*)dst, _mm512_cvtepi16_epi8(s0));
+        _mm256_storeu_si256((__m256i*)(dst + 32), _mm512_cvtepi16_epi8(s1));
+        dst += stride;
+    }
+}
+
+#define DEF_SMOOTH_H_AVX512(w, h)                                                                                      \
+    void svt_aom_smooth_h_predictor_##w##x##h##_avx512(                                                                \
+        uint8_t* dst, ptrdiff_t stride, const uint8_t* above, const uint8_t* left) {                                   \
+        smooth_h_pred_##w##xh_avx512(dst, stride, above, left, h);                                                     \
+    }
+
+DEF_SMOOTH_H_AVX512(16, 4)
+DEF_SMOOTH_H_AVX512(16, 8)
+DEF_SMOOTH_H_AVX512(16, 16)
+DEF_SMOOTH_H_AVX512(16, 32)
+DEF_SMOOTH_H_AVX512(16, 64)
+DEF_SMOOTH_H_AVX512(32, 8)
+DEF_SMOOTH_H_AVX512(32, 16)
+DEF_SMOOTH_H_AVX512(32, 32)
+DEF_SMOOTH_H_AVX512(32, 64)
+DEF_SMOOTH_H_AVX512(64, 16)
+DEF_SMOOTH_H_AVX512(64, 32)
+DEF_SMOOTH_H_AVX512(64, 64)

@@ -234,6 +234,7 @@
 #define ENABLE_AVX512_TX_OPT_TOKEN "--enable-avx512-tx-opt"
 #define ENABLE_CFL_OPT_TOKEN "--enable-cfl-opt"
 #define ENABLE_OPTB_OPT_TOKEN "--enable-optb-opt"
+#define ENABLE_INTRA_OPT_TOKEN "--enable-intra-opt"
 
 static EbErrorType validate_error(EbErrorType err, const char* token, const char* value) {
     switch (err) {
@@ -776,6 +777,7 @@ ConfigDescription config_entry_hybrid[] = {
     {ENABLE_AVX512_TX_OPT_TOKEN, "Enable native AVX-512BW/VL quantize, lowbd int16 txfms, nz_ctx, err, satd, sad16/32 & var32x8/64x16 (bit-exact 8-bit), default is 0 [0-1]"},
     {ENABLE_CFL_OPT_TOKEN, "Enable CfL redundancy elimination (DC/winner UV_LOOP reuse) + fused AVX-512 CfL residual (bit-exact 8-bit), default is 0 [0-1]"},
     {ENABLE_OPTB_OPT_TOKEN, "Enable bit-exact RDOQ optimize_b fast paths (inline get_eob_cost, eob==1 DC fast path, rdmult div removal, streamlined eob_loop), default is 0 [0-1]"},
+    {ENABLE_INTRA_OPT_TOKEN, "Enable bit-exact AVX-512VL-VNNI filter_intra (no stack buffer/memcpy) + AVX-512BW/VL smooth/smooth_v/smooth_h (w=16/32/64), default is 0 [0-1]"},
     {NULL, NULL}};
 
 ConfigDescription config_entry_options[] = {
@@ -1157,6 +1159,7 @@ ConfigEntry config_entry[] = {
     {ENABLE_AVX512_TX_OPT_TOKEN, "EnableAvx512TxOpt", set_cfg_generic_token},
     {ENABLE_CFL_OPT_TOKEN, "EnableCflOpt", set_cfg_generic_token},
     {ENABLE_OPTB_OPT_TOKEN, "EnableOptbOpt", set_cfg_generic_token},
+    {ENABLE_INTRA_OPT_TOKEN, "EnableIntraOpt", set_cfg_generic_token},
 
     // Options
     {INPUT_FILE_TOKEN, "InputFile", set_cfg_input_file},

@@ -42,6 +42,7 @@ EbCpuFlags svt_aom_get_cpu_flags();
 EbCpuFlags svt_aom_get_cpu_flags_to_use();
 #endif
 void svt_aom_setup_common_rtcd_internal(EbCpuFlags flags);
+void svt_aom_enable_intra_opt(EbCpuFlags flags);
 
 // Returns 1 if the library was compiled with SVT_AV1_UNIT_TEST_BUILD defined,
 // 0 otherwise. The unit-test harness calls this at startup to verify it is
