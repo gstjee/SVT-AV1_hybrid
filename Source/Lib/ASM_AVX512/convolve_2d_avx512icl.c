@@ -94,32 +94,19 @@ static INLINE void xy_y_round_store_32x2_nornd_avx512(const __m512i r0[2], const
     xy_y_pack_store_32x2_avx512(ra, rb, dst, stride);
 }
 
-// For w >= 64: hor_6tap/8tap/2tap stores each 64-px block as two 32-col halves whose 8-px qwords
-// interleave at byte offsets {0,16,32,48} (half=0) and {8,24,40,56} (half=1).
-static INLINE void xy_y_round_store_32x2_evodd_nornd_avx512(const __m512i r0[2], const __m512i r1[2],
-                                                            uint8_t* const dst, const ptrdiff_t stride) {
+// h_v2.7: For w >= 64, pair even/odd 32-col halves so each output row is written with a single
+// full 64 B _mm512_storeu_si512 (zero scalar 8B stores, zero GPR extracts, zero cross-lane permutes!).
+// t0 = packus(ra0, rb0), t1 = packus(ra1, rb1) -> unpacklo/hi_epi64 directly yields row0[0..63]/row1[0..63].
+static INLINE __m512i xy_y_pack_pair_nornd_avx512(const __m512i r0[2], const __m512i r1[2]) {
     const __m512i ra = _mm512_packs_epi32(_mm512_srai_epi32(r0[0], 11), _mm512_srai_epi32(r0[1], 11));
     const __m512i rb = _mm512_packs_epi32(_mm512_srai_epi32(r1[0], 11), _mm512_srai_epi32(r1[1], 11));
-    const __m512i t  = _mm512_packus_epi16(ra, rb);
-    const __m512i p  = _mm512_permutexvar_epi64(_mm512_setr_epi64(0, 2, 4, 6, 1, 3, 5, 7), t);
-    const __m256i p0 = _mm512_castsi512_si256(p);
-    const __m256i p1 = _mm512_extracti64x4_epi64(p, 1);
-    const uint64_t a0 = (uint64_t)_mm256_extract_epi64(p0, 0);
-    const uint64_t a1 = (uint64_t)_mm256_extract_epi64(p0, 1);
-    const uint64_t a2 = (uint64_t)_mm256_extract_epi64(p0, 2);
-    const uint64_t a3 = (uint64_t)_mm256_extract_epi64(p0, 3);
-    const uint64_t b0 = (uint64_t)_mm256_extract_epi64(p1, 0);
-    const uint64_t b1 = (uint64_t)_mm256_extract_epi64(p1, 1);
-    const uint64_t b2 = (uint64_t)_mm256_extract_epi64(p1, 2);
-    const uint64_t b3 = (uint64_t)_mm256_extract_epi64(p1, 3);
-    memcpy(dst + 0, &a0, 8);
-    memcpy(dst + 16, &a1, 8);
-    memcpy(dst + 32, &a2, 8);
-    memcpy(dst + 48, &a3, 8);
-    memcpy(dst + stride + 0, &b0, 8);
-    memcpy(dst + stride + 16, &b1, 8);
-    memcpy(dst + stride + 32, &b2, 8);
-    memcpy(dst + stride + 48, &b3, 8);
+    return _mm512_packus_epi16(ra, rb);
+}
+
+static INLINE void xy_y_store_64x2_from_pair_avx512(const __m512i t0, const __m512i t1, uint8_t* const dst,
+                                                    const ptrdiff_t stride) {
+    _mm512_storeu_si512((__m512i*)dst, _mm512_unpacklo_epi64(t0, t1));
+    _mm512_storeu_si512((__m512i*)(dst + stride), _mm512_unpackhi_epi64(t0, t1));
 }
 
 static INLINE void xy_y_round_store_16x2_nornd_avx2(const __m256i r[4], uint8_t* const dst, const ptrdiff_t stride) {
@@ -182,21 +169,38 @@ static void convolve_2d_sr_ver_2tap_vnni(const int16_t* const im_block, const in
             y -= 2;
         } while (y);
     } else {
-        for (int32_t x = 0; x < w; x += 32) {
-            const int16_t* s  = im + x;
-            uint8_t*       d  = dst + (x & ~63) + ((x & 32) >> 2);
-            __m512i        s0 = zz_load_512(s);
-            y                 = h;
+        // w >= 64: run both 32-col halves in registers (only 4 live ZMMs!) -> full 64 B stores.
+        for (int32_t xb = 0; xb < w; xb += 64) {
+            const int16_t* s   = im + xb;
+            uint8_t*       d   = dst + xb;
+            __m512i        s0a = zz_load_512(s);
+            __m512i        s0b = zz_load_512(s + 32);
+            y                  = h;
             do {
-                const __m512i s1 = zz_load_512(s + w);
-                const __m512i s2 = zz_load_512(s + 2 * w);
-                __m512i       r[4];
-                r[0] = convolve16_2tap_vnni(_mm512_unpacklo_epi16(s0, s1), c0, rnd);
-                r[1] = convolve16_2tap_vnni(_mm512_unpackhi_epi16(s0, s1), c0, rnd);
-                r[2] = convolve16_2tap_vnni(_mm512_unpacklo_epi16(s1, s2), c0, rnd);
-                r[3] = convolve16_2tap_vnni(_mm512_unpackhi_epi16(s1, s2), c0, rnd);
-                xy_y_round_store_32x2_evodd_nornd_avx512(r + 0, r + 2, d, dst_stride);
-                s0 = s2;
+                const __m512i s1a = zz_load_512(s + w);
+                const __m512i s2a = zz_load_512(s + 2 * w);
+                __m512i       ra[4];
+                ra[0] = convolve16_2tap_vnni(_mm512_unpacklo_epi16(s0a, s1a), c0, rnd);
+                ra[1] = convolve16_2tap_vnni(_mm512_unpackhi_epi16(s0a, s1a), c0, rnd);
+                ra[2] = convolve16_2tap_vnni(_mm512_unpacklo_epi16(s1a, s2a), c0, rnd);
+                ra[3] = convolve16_2tap_vnni(_mm512_unpackhi_epi16(s1a, s2a), c0, rnd);
+                s0a   = s2a;
+
+                const __m512i s1b = zz_load_512(s + 32 + w);
+                const __m512i s2b = zz_load_512(s + 32 + 2 * w);
+                __m512i       rb[4];
+                rb[0] = convolve16_2tap_vnni(_mm512_unpacklo_epi16(s0b, s1b), c0, rnd);
+                rb[1] = convolve16_2tap_vnni(_mm512_unpackhi_epi16(s0b, s1b), c0, rnd);
+                rb[2] = convolve16_2tap_vnni(_mm512_unpacklo_epi16(s1b, s2b), c0, rnd);
+                rb[3] = convolve16_2tap_vnni(_mm512_unpackhi_epi16(s1b, s2b), c0, rnd);
+                s0b   = s2b;
+
+                const __m512i p0 = _mm512_packs_epi32(_mm512_srai_epi32(ra[0], 11), _mm512_srai_epi32(ra[1], 11));
+                const __m512i p1 = _mm512_packs_epi32(_mm512_srai_epi32(rb[0], 11), _mm512_srai_epi32(rb[1], 11));
+                _mm512_storeu_si512((__m512i*)d, _mm512_packus_epi16(p0, p1));
+                const __m512i q0 = _mm512_packs_epi32(_mm512_srai_epi32(ra[2], 11), _mm512_srai_epi32(ra[3], 11));
+                const __m512i q1 = _mm512_packs_epi32(_mm512_srai_epi32(rb[2], 11), _mm512_srai_epi32(rb[3], 11));
+                _mm512_storeu_si512((__m512i*)(d + dst_stride), _mm512_packus_epi16(q0, q1));
                 s += 2 * w;
                 d += 2 * dst_stride;
                 y -= 2;
@@ -356,73 +360,120 @@ static void convolve_2d_sr_ver_6tap_vnni(const int16_t* const im_block, const in
             } while (y);
         }
     } else {
-        // w >= 64: process in 32-column strips (ZERO ZMM stack spills, down from 40 spills / 776 B!).
-        for (int32_t x = 0; x < w; x += 32) {
-            const int16_t* s_ptr = im + x;
-            uint8_t*       d     = dst + (x & ~63) + ((x & 32) >> 2);
-            __m512i        s[6];
-            s[0] = zz_load_512(s_ptr + 0 * w);
-            s[1] = zz_load_512(s_ptr + 1 * w);
-            s[2] = zz_load_512(s_ptr + 2 * w);
-            s[3] = zz_load_512(s_ptr + 3 * w);
-            s[4] = zz_load_512(s_ptr + 4 * w);
-            y    = h;
-
-            if (subpel_y_q4 != 8) {
-                __m512i ss[6], tt[6], r[4];
-                ss[0] = _mm512_unpacklo_epi16(s[0], s[1]);
-                ss[1] = _mm512_unpacklo_epi16(s[2], s[3]);
-                ss[3] = _mm512_unpackhi_epi16(s[0], s[1]);
-                ss[4] = _mm512_unpackhi_epi16(s[2], s[3]);
-                tt[0] = _mm512_unpacklo_epi16(s[1], s[2]);
-                tt[1] = _mm512_unpacklo_epi16(s[3], s[4]);
-                tt[3] = _mm512_unpackhi_epi16(s[1], s[2]);
-                tt[4] = _mm512_unpackhi_epi16(s[3], s[4]);
+        // w >= 64: zero ZMM spills AND full 64 B stores!
+        // - half_pel (subpel_y_q4 == 8): both 32-col halves fit in 13 live ZMMs -> direct 64 B stores.
+        // - non-half: pass 0 saves packed 2-row pair to 4 KiB L1D buffer; pass 1 unpacks & stores full 64 B rows.
+        DECLARE_ALIGNED(64, uint8_t, tmp[128 * 32]);
+        for (int32_t xb = 0; xb < w; xb += 64) {
+            if (subpel_y_q4 == 8) {
+                const int16_t* s_ptr = im + xb;
+                uint8_t*       d     = dst + xb;
+                __m512i        sa[6], sb[6];
+                sa[0] = zz_load_512(s_ptr + 0 * w);
+                sa[1] = zz_load_512(s_ptr + 1 * w);
+                sa[2] = zz_load_512(s_ptr + 2 * w);
+                sa[3] = zz_load_512(s_ptr + 3 * w);
+                sa[4] = zz_load_512(s_ptr + 4 * w);
+                sb[0] = zz_load_512(s_ptr + 32 + 0 * w);
+                sb[1] = zz_load_512(s_ptr + 32 + 1 * w);
+                sb[2] = zz_load_512(s_ptr + 32 + 2 * w);
+                sb[3] = zz_load_512(s_ptr + 32 + 3 * w);
+                sb[4] = zz_load_512(s_ptr + 32 + 4 * w);
+                y     = h;
                 do {
-                    s[5]  = zz_load_512(s_ptr + 5 * w);
-                    ss[2] = _mm512_unpacklo_epi16(s[4], s[5]);
-                    ss[5] = _mm512_unpackhi_epi16(s[4], s[5]);
-                    s[4]  = zz_load_512(s_ptr + 6 * w);
-                    tt[2] = _mm512_unpacklo_epi16(s[5], s[4]);
-                    tt[5] = _mm512_unpackhi_epi16(s[5], s[4]);
-                    r[0]  = convolve16_6tap_vnni(ss + 0, c, rnd);
-                    r[1]  = convolve16_6tap_vnni(ss + 3, c, rnd);
-                    r[2]  = convolve16_6tap_vnni(tt + 0, c, rnd);
-                    r[3]  = convolve16_6tap_vnni(tt + 3, c, rnd);
-                    xy_y_round_store_32x2_evodd_nornd_avx512(r + 0, r + 2, d, dst_stride);
-                    ss[0] = ss[1]; ss[1] = ss[2]; ss[3] = ss[4]; ss[4] = ss[5];
-                    tt[0] = tt[1]; tt[1] = tt[2]; tt[3] = tt[4]; tt[4] = tt[5];
+                    sa[5]            = zz_load_512(s_ptr + 5 * w);
+                    const __m512i a0 = _mm512_add_epi16(sa[0], sa[5]);
+                    const __m512i a1 = _mm512_add_epi16(sa[1], sa[4]);
+                    const __m512i ra0 = _mm512_dpwssd_epi32(_mm512_dpwssd_epi32(rnd, _mm512_unpacklo_epi16(a0, a1), c[0]),
+                                                            _mm512_unpacklo_epi16(sa[2], sa[3]), c[1]);
+                    const __m512i ra1 = _mm512_dpwssd_epi32(_mm512_dpwssd_epi32(rnd, _mm512_unpackhi_epi16(a0, a1), c[0]),
+                                                            _mm512_unpackhi_epi16(sa[2], sa[3]), c[1]);
+                    const __m512i b1 = _mm512_add_epi16(sa[2], sa[5]);
+                    sa[0]            = sa[2];
+                    sa[2]            = sa[4];
+                    sa[4]            = zz_load_512(s_ptr + 6 * w);
+                    const __m512i b0 = _mm512_add_epi16(sa[1], sa[4]);
+                    sa[1]            = sa[3];
+                    sa[3]            = sa[5];
+                    const __m512i ra2 = _mm512_dpwssd_epi32(_mm512_dpwssd_epi32(rnd, _mm512_unpacklo_epi16(b0, b1), c[0]),
+                                                            _mm512_unpacklo_epi16(sa[1], sa[2]), c[1]);
+                    const __m512i ra3 = _mm512_dpwssd_epi32(_mm512_dpwssd_epi32(rnd, _mm512_unpackhi_epi16(b0, b1), c[0]),
+                                                            _mm512_unpackhi_epi16(sa[1], sa[2]), c[1]);
+
+                    sb[5]             = zz_load_512(s_ptr + 32 + 5 * w);
+                    const __m512i c0b = _mm512_add_epi16(sb[0], sb[5]);
+                    const __m512i c1b = _mm512_add_epi16(sb[1], sb[4]);
+                    const __m512i rb0 = _mm512_dpwssd_epi32(_mm512_dpwssd_epi32(rnd, _mm512_unpacklo_epi16(c0b, c1b), c[0]),
+                                                            _mm512_unpacklo_epi16(sb[2], sb[3]), c[1]);
+                    const __m512i rb1 = _mm512_dpwssd_epi32(_mm512_dpwssd_epi32(rnd, _mm512_unpackhi_epi16(c0b, c1b), c[0]),
+                                                            _mm512_unpackhi_epi16(sb[2], sb[3]), c[1]);
+                    const __m512i d1b = _mm512_add_epi16(sb[2], sb[5]);
+                    sb[0]             = sb[2];
+                    sb[2]             = sb[4];
+                    sb[4]             = zz_load_512(s_ptr + 32 + 6 * w);
+                    const __m512i d0b = _mm512_add_epi16(sb[1], sb[4]);
+                    sb[1]             = sb[3];
+                    sb[3]             = sb[5];
+                    const __m512i rb2 = _mm512_dpwssd_epi32(_mm512_dpwssd_epi32(rnd, _mm512_unpacklo_epi16(d0b, d1b), c[0]),
+                                                            _mm512_unpacklo_epi16(sb[1], sb[2]), c[1]);
+                    const __m512i rb3 = _mm512_dpwssd_epi32(_mm512_dpwssd_epi32(rnd, _mm512_unpackhi_epi16(d0b, d1b), c[0]),
+                                                            _mm512_unpackhi_epi16(sb[1], sb[2]), c[1]);
+
+                    const __m512i p0 = _mm512_packs_epi32(_mm512_srai_epi32(ra0, 11), _mm512_srai_epi32(ra1, 11));
+                    const __m512i p1 = _mm512_packs_epi32(_mm512_srai_epi32(rb0, 11), _mm512_srai_epi32(rb1, 11));
+                    _mm512_storeu_si512((__m512i*)d, _mm512_packus_epi16(p0, p1));
+                    const __m512i q0 = _mm512_packs_epi32(_mm512_srai_epi32(ra2, 11), _mm512_srai_epi32(ra3, 11));
+                    const __m512i q1 = _mm512_packs_epi32(_mm512_srai_epi32(rb2, 11), _mm512_srai_epi32(rb3, 11));
+                    _mm512_storeu_si512((__m512i*)(d + dst_stride), _mm512_packus_epi16(q0, q1));
                     s_ptr += 2 * w;
                     d += 2 * dst_stride;
                     y -= 2;
                 } while (y);
             } else {
-                __m512i r[4];
-                do {
-                    s[5]             = zz_load_512(s_ptr + 5 * w);
-                    const __m512i a0 = _mm512_add_epi16(s[0], s[5]);
-                    const __m512i a1 = _mm512_add_epi16(s[1], s[4]);
-                    r[0] = _mm512_dpwssd_epi32(_mm512_dpwssd_epi32(rnd, _mm512_unpacklo_epi16(a0, a1), c[0]),
-                                               _mm512_unpacklo_epi16(s[2], s[3]), c[1]);
-                    r[1] = _mm512_dpwssd_epi32(_mm512_dpwssd_epi32(rnd, _mm512_unpackhi_epi16(a0, a1), c[0]),
-                                               _mm512_unpackhi_epi16(s[2], s[3]), c[1]);
-
-                    const __m512i b1 = _mm512_add_epi16(s[2], s[5]);
-                    s[0]             = s[2];
-                    s[2]             = s[4];
-                    s[4]             = zz_load_512(s_ptr + 6 * w);
-                    const __m512i b0 = _mm512_add_epi16(s[1], s[4]);
-                    s[1]             = s[3];
-                    s[3]             = s[5];
-                    r[2] = _mm512_dpwssd_epi32(_mm512_dpwssd_epi32(rnd, _mm512_unpacklo_epi16(b0, b1), c[0]),
-                                               _mm512_unpacklo_epi16(s[1], s[2]), c[1]);
-                    r[3] = _mm512_dpwssd_epi32(_mm512_dpwssd_epi32(rnd, _mm512_unpackhi_epi16(b0, b1), c[0]),
-                                               _mm512_unpackhi_epi16(s[1], s[2]), c[1]);
-                    xy_y_round_store_32x2_evodd_nornd_avx512(r + 0, r + 2, d, dst_stride);
-                    s_ptr += 2 * w;
-                    d += 2 * dst_stride;
-                    y -= 2;
-                } while (y);
+                for (int32_t half = 0; half < 2; half++) {
+                    const int16_t* s_ptr = im + xb + half * 32;
+                    uint8_t*       tp    = tmp;
+                    uint8_t*       d     = dst + xb;
+                    __m512i        s[6], ss[6], tt[6], r[4];
+                    s[0]  = zz_load_512(s_ptr + 0 * w);
+                    s[1]  = zz_load_512(s_ptr + 1 * w);
+                    s[2]  = zz_load_512(s_ptr + 2 * w);
+                    s[3]  = zz_load_512(s_ptr + 3 * w);
+                    s[4]  = zz_load_512(s_ptr + 4 * w);
+                    ss[0] = _mm512_unpacklo_epi16(s[0], s[1]);
+                    ss[1] = _mm512_unpacklo_epi16(s[2], s[3]);
+                    ss[3] = _mm512_unpackhi_epi16(s[0], s[1]);
+                    ss[4] = _mm512_unpackhi_epi16(s[2], s[3]);
+                    tt[0] = _mm512_unpacklo_epi16(s[1], s[2]);
+                    tt[1] = _mm512_unpacklo_epi16(s[3], s[4]);
+                    tt[3] = _mm512_unpackhi_epi16(s[1], s[2]);
+                    tt[4] = _mm512_unpackhi_epi16(s[3], s[4]);
+                    y     = h;
+                    do {
+                        s[5]  = zz_load_512(s_ptr + 5 * w);
+                        ss[2] = _mm512_unpacklo_epi16(s[4], s[5]);
+                        ss[5] = _mm512_unpackhi_epi16(s[4], s[5]);
+                        s[4]  = zz_load_512(s_ptr + 6 * w);
+                        tt[2] = _mm512_unpacklo_epi16(s[5], s[4]);
+                        tt[5] = _mm512_unpackhi_epi16(s[5], s[4]);
+                        r[0]  = convolve16_6tap_vnni(ss + 0, c, rnd);
+                        r[1]  = convolve16_6tap_vnni(ss + 3, c, rnd);
+                        r[2]  = convolve16_6tap_vnni(tt + 0, c, rnd);
+                        r[3]  = convolve16_6tap_vnni(tt + 3, c, rnd);
+                        const __m512i t_cur = xy_y_pack_pair_nornd_avx512(r + 0, r + 2);
+                        if (half == 0) {
+                            _mm512_store_si512((__m512i*)tp, t_cur);
+                        } else {
+                            xy_y_store_64x2_from_pair_avx512(_mm512_load_si512((const __m512i*)tp), t_cur, d, dst_stride);
+                            d += 2 * dst_stride;
+                        }
+                        tp += 64;
+                        ss[0] = ss[1]; ss[1] = ss[2]; ss[3] = ss[4]; ss[4] = ss[5];
+                        tt[0] = tt[1]; tt[1] = tt[2]; tt[3] = tt[4]; tt[4] = tt[5];
+                        s_ptr += 2 * w;
+                        y -= 2;
+                    } while (y);
+                }
             }
         }
     }
@@ -506,35 +557,45 @@ static void convolve_2d_sr_ver_8tap_vnni(const int16_t* const im_block, const in
             y -= 2;
         } while (y);
     } else {
-        // w >= 64: 32-column strips (eliminates all 84 ZMM stack spills / 1,992 B!).
-        for (int32_t x = 0; x < w; x += 32) {
-            const int16_t* s_ptr = im + x;
-            uint8_t*       d     = dst + (x & ~63) + ((x & 32) >> 2);
-            __m512i        s[8], ss[8], tt[8], r[4];
-            load_16bit_7rows_avx512(s_ptr, w, s);
-            convolve_8tap_unapck_avx512(s, ss);
-            convolve_8tap_unapck_avx512(s + 1, tt);
-            y = h;
-            do {
-                s[7]  = zz_load_512(s_ptr + 7 * w);
-                ss[3] = _mm512_unpacklo_epi16(s[6], s[7]);
-                ss[7] = _mm512_unpackhi_epi16(s[6], s[7]);
-                s[6]  = zz_load_512(s_ptr + 8 * w);
-                tt[3] = _mm512_unpacklo_epi16(s[7], s[6]);
-                tt[7] = _mm512_unpackhi_epi16(s[7], s[6]);
-                r[0]  = convolve16_8tap_vnni(ss + 0, c, rnd);
-                r[1]  = convolve16_8tap_vnni(ss + 4, c, rnd);
-                r[2]  = convolve16_8tap_vnni(tt + 0, c, rnd);
-                r[3]  = convolve16_8tap_vnni(tt + 4, c, rnd);
-                xy_y_round_store_32x2_evodd_nornd_avx512(r + 0, r + 2, d, dst_stride);
-                ss[0] = ss[1]; ss[1] = ss[2]; ss[2] = ss[3];
-                ss[4] = ss[5]; ss[5] = ss[6]; ss[6] = ss[7];
-                tt[0] = tt[1]; tt[1] = tt[2]; tt[2] = tt[3];
-                tt[4] = tt[5]; tt[5] = tt[6]; tt[6] = tt[7];
-                s_ptr += 2 * w;
-                d += 2 * dst_stride;
-                y -= 2;
-            } while (y);
+        // w >= 64: paired 32-col strips via 4 KiB L1D buffer -> ZERO ZMM spills + full 64 B stores!
+        DECLARE_ALIGNED(64, uint8_t, tmp[128 * 32]);
+        for (int32_t xb = 0; xb < w; xb += 64) {
+            for (int32_t half = 0; half < 2; half++) {
+                const int16_t* s_ptr = im + xb + half * 32;
+                uint8_t*       tp    = tmp;
+                uint8_t*       d     = dst + xb;
+                __m512i        s[8], ss[8], tt[8], r[4];
+                load_16bit_7rows_avx512(s_ptr, w, s);
+                convolve_8tap_unapck_avx512(s, ss);
+                convolve_8tap_unapck_avx512(s + 1, tt);
+                y = h;
+                do {
+                    s[7]  = zz_load_512(s_ptr + 7 * w);
+                    ss[3] = _mm512_unpacklo_epi16(s[6], s[7]);
+                    ss[7] = _mm512_unpackhi_epi16(s[6], s[7]);
+                    s[6]  = zz_load_512(s_ptr + 8 * w);
+                    tt[3] = _mm512_unpacklo_epi16(s[7], s[6]);
+                    tt[7] = _mm512_unpackhi_epi16(s[7], s[6]);
+                    r[0]  = convolve16_8tap_vnni(ss + 0, c, rnd);
+                    r[1]  = convolve16_8tap_vnni(ss + 4, c, rnd);
+                    r[2]  = convolve16_8tap_vnni(tt + 0, c, rnd);
+                    r[3]  = convolve16_8tap_vnni(tt + 4, c, rnd);
+                    const __m512i t_cur = xy_y_pack_pair_nornd_avx512(r + 0, r + 2);
+                    if (half == 0) {
+                        _mm512_store_si512((__m512i*)tp, t_cur);
+                    } else {
+                        xy_y_store_64x2_from_pair_avx512(_mm512_load_si512((const __m512i*)tp), t_cur, d, dst_stride);
+                        d += 2 * dst_stride;
+                    }
+                    tp += 64;
+                    ss[0] = ss[1]; ss[1] = ss[2]; ss[2] = ss[3];
+                    ss[4] = ss[5]; ss[5] = ss[6]; ss[6] = ss[7];
+                    tt[0] = tt[1]; tt[1] = tt[2]; tt[2] = tt[3];
+                    tt[4] = tt[5]; tt[5] = tt[6]; tt[6] = tt[7];
+                    s_ptr += 2 * w;
+                    y -= 2;
+                } while (y);
+            }
         }
     }
 }
