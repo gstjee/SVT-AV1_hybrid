@@ -1,0 +1,6 @@
+*.so
+prof_*.txt
+sym_*.txt
+*.out
+__pycache__/
+*.pyc

@@ -1939,15 +1939,54 @@ All **6/6 SHA-256 PASS** on first compile (`--enable-avx512-tx-opt 1 --enable-cf
 - **User CPU: `71.68 → 64.57s` (90.08%, 11.01% faster; `7.11s` saved — FIRST TIME >11% faster user CPU!)**
 - **Single-run verify peak:** `26.437 fps` (`9.494s`).
 
+## 50. Tooling & Profiler Reference (`h_v2.25`)
 
+### Profiler Metrics: `SIGPROF` `samples` vs Probe `M`
+- **`SIGPROF` `samples`:** `prof_sigprof.c` arms a `1 ms` (`1,000,000 ns`, `1,000 Hz`) `CLOCK_THREAD_CPUTIME_ID` timer per thread and records the executing instruction pointer (`PC`) each tick. **1 sample ≈ 1 ms of CPU time** on one thread (normal run-to-run noise is roughly `10–30` samples per function).
+- **Probe `M`:** Used in earlier inline `RDTSC` cycle-counter probes (e.g., `OB simple = 6,538.1M` = `6,538.1 million` CPU cycles summed across all threads, **not** million calls). Note: earlier `_Atomic` loop probes could inflate inner-loop readings due to contention, which is why we switched to `SIGPROF` sampling.
 
+| Metric | Unit | Approximate Meaning at ~1.9 GHz |
+|---|---|---|
+| `SIGPROF` `samples` | 1 ms CPU ticks | `1,000 samples ≈ 1.0 s` total CPU time (all threads) |
+| Probe `M` | 1,000,000 CPU cycles | `1,900M ≈ 1.0 s` total CPU time (all threads) |
 
+### Build, Verify & Benchmark Tools (`tools/hybrid_bench/`)
+- **`build_hybrid.sh`** — Builds SVT-AV1 Release with `LTO=OFF`, `PGO=OFF` and copies binaries to `HybridBin/`.
+  ```bash
+  ./tools/hybrid_bench/build_hybrid.sh           # clean configure + build
+  ./tools/hybrid_bench/build_hybrid.sh --inc     # fast incremental rebuild
+  ```
+- **`verify_bitexact.sh`** — Verifies bit-exact `.ivf` SHA-256 of `HybridBin` vs `OriginalBin_LTO_PGO_off` on Preset 5.
+  ```bash
+  ./tools/hybrid_bench/verify_bitexact.sh CLIP_H10S
+  ./tools/hybrid_bench/verify_bitexact.sh CLIP_1080P --enable-cdef-hybrid 1
+  ```
+- **`bench_p5_1080p.sh`** — Interleaved Preset 5 benchmark (`OriginalBin_LTO_PGO_off` vs `HybridBin`) logging wall, fps, user/sys CPU, clocks, and max temp to `results.tsv`, plus `Time Taken`. In `Delta`, `wall` uses `-` for faster encoding time and `+` for slower (matching `user CPU`).
+  ```bash
+  WARMUP=2 RUNS=6 CRF=34 PRESET=5 LABEL="h_v2.25" \
+    ./tools/hybrid_bench/bench_p5_1080p.sh CLIP_H10S
+  ```
+- **`clips.conf`** — Clip path registry (`CLIP_H10S`, `CLIP_TESTSRC2`, `CLIP_1080P`, `CLIP_720P`) and default `PRESET`/`CRF`.
+- **`results.tsv`** — Tab-separated log of benchmark runs.
 
-
-
-
-
-
-
-
+### `SIGPROF` Profiler Suite (`tools/hybrid_bench/prof/`)
+- **`prof_sigprof.c`** — Hardened `LD_PRELOAD` 1 kHz `SIGPROF` sampler (`MAX_THREADS 256`, `timer_delete` cleanup, bounds-checked `g_nthreads`). Compiled automatically to `prof_sigprof.so` (gitignored).
+- **`profile_p5_1080p.sh`** — Compiles `prof_sigprof.so` if missing/stale, runs `SvtAv1EncApp` with `LD_PRELOAD` + `PROF_OUT`, symbolizes the output, and prints top 25 + `Time Taken`.
+  ```bash
+  LABEL="h_v225" CRF=34 PRESET=5 TOP_N=60 \
+    ./tools/hybrid_bench/prof/profile_p5_1080p.sh CLIP_H10S
+  ```
+- **`symbolize.py`** — Symbolizes raw `prof_*.txt` samples against `libSvtAv1Enc.so` / main binary (defaults to `HybridBin/SvtAv1EncApp` or `$PROF_MAIN_BIN`).
+  ```bash
+  ./tools/hybrid_bench/prof/symbolize.py <prof_txt> [main_binary_path] [top_n]
+  ```
+- **`prof_diff.py`** — Compares two symbolized `.txt` reports using `% of baseline` and `faster`/`slower` wording (handles `new`/`gone` symbols).
+  ```bash
+  ./tools/hybrid_bench/prof/prof_diff.py <base_sym_txt> <new_sym_txt> [top_n]
+  ```
+- **`prof_disasm.py`** — Annotates `/usr/bin/objdump -d -M intel` disassembly of a symbol with `SIGPROF` hit counts, stack refs, `divs`, `div_hits`, and calls.
+  ```bash
+  ./tools/hybrid_bench/prof/prof_disasm.py <prof_txt> <symbol_name>
+  ```
+- **`.gitignore`** — Ignores `*.so`, `prof_*.txt`, `sym_*.txt`, `*.out`, `__pycache__/`, and `*.pyc`.
 

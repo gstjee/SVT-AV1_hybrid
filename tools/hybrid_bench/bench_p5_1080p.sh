@@ -48,6 +48,7 @@ if [[ -n "$FRAMES" ]]; then COMMON_ARGS+=(--frames "$FRAMES"); fi
 KEYINT_LOG="${KEYINT:-default}"
 CLIP_NAME="$(basename "$CLIP")"
 FLAG_STR="${HYB_FLAGS[*]:-none}"
+BENCH_START_TS="$(date +%s)"
 
 if [[ ! -f "$CLIP" ]]; then
     echo "[bench] ERROR: clip not found: $CLIP" >&2
@@ -204,6 +205,7 @@ IFS='|' read -r BASE_SEC BASE_FPS BASE_USER BASE_CPU BASE_MHZ BASE_MAXC <<< "$(s
 IFS='|' read -r HYB_SEC  HYB_FPS  HYB_USER  HYB_CPU  HYB_MHZ  HYB_MAXC  <<< "$(stats_of HYB_ROWS)"
 
 DELTA_PCT="$(awk -v b="$BASE_SEC" -v h="$HYB_SEC" 'BEGIN { printf "%+.2f", ((b/h) - 1.0) * 100.0 }')"
+WALL_DELTA="$(awk -v b="$BASE_SEC" -v h="$HYB_SEC" 'BEGIN { printf "%+.2f", ((h-b)/b) * 100.0 }')"
 FPS_DELTA="$(awk -v b="$BASE_FPS" -v h="$HYB_FPS" 'BEGIN { printf "%+.2f", ((h/b) - 1.0) * 100.0 }')"
 USER_DELTA="$(awk -v b="$BASE_USER" -v h="$HYB_USER" 'BEGIN { printf "%+.2f", ((h-b)/b) * 100.0 }')"
 MATCH="NO"
@@ -215,13 +217,21 @@ printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%.0f
     "$BASE_FPS" "$HYB_FPS" "$DELTA_PCT" "$BASE_SEC" "$HYB_SEC" "$MATCH" "$HYB_HASH" \
     "$BASE_USER" "$HYB_USER" "$USER_DELTA" "$BASE_CPU" "$HYB_CPU" "$BASE_MHZ" "$HYB_MHZ" "$BASE_MAXC" "$HYB_MAXC" >> "$RESULTS"
 
+BENCH_ELAPSED=$(( $(date +%s) - BENCH_START_TS ))
+if (( BENCH_ELAPSED >= 60 )); then
+    TIME_TAKEN_STR="$((BENCH_ELAPSED / 60))m $((BENCH_ELAPSED % 60))s (${BENCH_ELAPSED}s)"
+else
+    TIME_TAKEN_STR="${BENCH_ELAPSED}s"
+fi
+
 echo "----------------------------------------------------------------"
 printf "  Baseline (n=%d) : %.4fs (%.3f fps) | user=%.2fs cpu=%.0f%% %.0fMHz %.1fC | sha=%s...\n" \
     "${#BASE_ROWS[@]}" "$BASE_SEC" "$BASE_FPS" "$BASE_USER" "$BASE_CPU" "$BASE_MHZ" "$BASE_MAXC" "${BASE_HASH:0:16}"
 printf "  Hybrid   (n=%d) : %.4fs (%.3f fps) | user=%.2fs cpu=%.0f%% %.0fMHz %.1fC | sha=%s...\n" \
     "${#HYB_ROWS[@]}" "$HYB_SEC" "$HYB_FPS" "$HYB_USER" "$HYB_CPU" "$HYB_MHZ" "$HYB_MAXC" "${HYB_HASH:0:16}"
-echo "  Delta          : wall ${DELTA_PCT}% | fps ${FPS_DELTA}% | user CPU ${USER_DELTA}% | Bit-exact: ${MATCH}"
+echo "  Delta          : wall ${WALL_DELTA}% | fps ${FPS_DELTA}% | user CPU ${USER_DELTA}% | Bit-exact: ${MATCH}"
 echo "  Logged         : $RESULTS"
+echo "  Time Taken     : $TIME_TAKEN_STR"
 echo "----------------------------------------------------------------"
 
 rm -rf "$TMP_DIR"
