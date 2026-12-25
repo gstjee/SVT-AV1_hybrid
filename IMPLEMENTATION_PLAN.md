@@ -1337,6 +1337,52 @@ All **6/6 SHA-256 PASS** on first compile (`--enable-avx512-tx-opt 1 --enable-cf
 - **Takeaway:** Strictly **new all-time 12W user CPU record** (`71.29→66.40s`, **93.14%** of baseline, **7.36% faster**, rounds 1–2 hit `10.36s` / `24.443 fps`, 0 outliers, matched temp & clocks). `w=64` dropped **`775.7M` cycles (`27.1% faster`)** vs `h_v2.6`.
 - **Next high-leverage targets:** `tt_itx` (`2,483.6M`, esp. `tx=3`/`tx=2`), `cost_coeffs_txb` full misses (`4,868.2M`, esp. `raster_2d` `2,177.0M` and `nz_map_ctx` `836.7M`), and `jnt_convolve_2d` / `convolve_x_sr` / `convolve_y_sr`.
 
+---
+
+## 33. `h_v2.8` — `inv_txfm_add` Preserved `eob` + Fused DC-Only Fast Path + `nz_map_contexts_2d_rows`
+
+*(Scope: Preset 5 @ 1080p, `LTO=OFF`, `PGO=OFF`, `SVT_AV1_STAGE_PROF=OFF`, `-mno-avx` untouched on `CODEC`, **TDP locked at 12W** via `intel-rapl-mmio:0` PL1/PL2=`12000000` µW, 100% bit-exact. Locked benchmark rule: **`H_10s.y4m` ONLY, Preset 5, CRF 34, `WARMUP=2`, `RUNS=6`**.)*
+
+### 3-Target Audit Findings (`H_10s.y4m`, Preset 5, CRF 34, `h_v2.7`)
+1. **`svt_av1_inv_txfm_add` (`6,141.2M` cycles, `3,864,751` calls):**
+   - `diff_ptr` (`recon_buffer_r != recon_buffer_w`): **`3,720,603 / 3,864,751` (`96.3%`!)**; `eob <= 16`: `2,293,383` (`61.6%` of `diff_ptr`).
+   - `inv_transforms.c:3156-3161` forced `txfm_param.eob = av1_get_max_eob(txsize)` whenever `recon_buffer_r != recon_buffer_w`, **even though `svt_dav1d_inv_txfm_add_avx2` already copies `dst_r → dst_w` before calling `dav1d`**!
+   - `eob == 1` `DCT_DCT` hits: **`405,281` square blocks** (`4×4`: `97,647`, `8×8`: `101,885`, `16×16`: `192,984`, `32×32`: `10,268`, `64×64`: `1,497`). `dav1d`'s ported DC-only paths were completely unused (`av1_inv_txfm_avx2.c:2716`).
+2. **`rd_cost.c`:** `raster_2d`: `2,016.9M` (`n=1,220,591`), `nz_map_ctx`: `1,307.9M` (`n=1,337,992`) — called full `svt_av1_get_nz_map_contexts` for all `height` rows even when `nz_rows < height` (`56.3%` of calls).
+3. **`jnt_convolve_2d_avx512.c`:** `objdump` flagged `265` ZMM spills in `jnt_convolve_2d_ver_8tap_avx512` (`2,440 B`) and `128` ZMM spills in `jnt_convolve_2d_ver_6tap_avx512` (`1,352 B`), plus `28` in `jnt_convolve_y_8tap_avx512` — compound prediction is inactive (`comp=0`) in Preset 5 CRF 34 probe, so left untouched.
+
+### Changes Completed in `h_v2.8` (Gated under `svt_aom_use_avx512`)
+1. **`Source/Lib/Codec/inv_transforms.c`:** preserve `txfm_param.eob` when `recon_buffer_r != recon_buffer_w` on large transforms (`TX_32X32`, `TX_64X64`, `TX_16X32`, `TX_32X16`, `TX_32X64`, `TX_64X32`) and on `eob == 1 && DCT_DCT` (keeping `max_eob` on `4×4`/`8×8`/`16×16` non-DC where `dav1d` was faster).
+2. **`Source/Lib/ASM_AVX2/av1_inv_txfm_avx2.c` (`dav1d_inv_txfm_dc_only_dct_avx2`):** bit-exact fused copy+saturating-add DC-only (`eob == 1`, `DCT_DCT`) fast path for `4×4`, `8×8`, `16×16`, `32×32`, and `64×64`, skipping separate `dst_r → dst_w` copy, `svt_pack_and_transpose_*`, and full `dav1d` transform.
+3. **`Source/Lib/Codec/rd_cost.c`:** use `svt_av1_get_nz_map_contexts_2d_rows` (`56.3%` hit rate) for `TX_CLASS_2D` non-CDF-update `16`/`32`-wide blocks, setting `coeff_contexts[last_pos]` to `1`/`2`/`3`.
+4. Bumped `SVT_AV1_HYBRID_VERSION` to `"h_v2.8"`; rebuilt `HybridBin/` (`lto_priv=0`, `vk_stage_prof=0`).
+
+### Bit-Exact Verification & Kernel Cycle Probe (`H_10s.y4m`, Preset 5, CRF 34)
+- **6/6 SHA-256 PASS** (`H_10s` CRF 12/34/55 and `testsrc2` CRF 18/34/50).
+- **`INV_TXFM_ADD` per-`tx_size` probe (`h_v2.7` → `h_v2.8`):**
+
+| Transform | `h_v2.7` | `h_v2.8` | % of `h_v2.7` | Speed Result |
+|---|---:|---:|---:|---|
+| **`tx=0` (`4×4`)** | `175.5M` | **`156.9M`** | **89.4%** | **11.9% faster** (`18.6M` saved) |
+| **`tx=1` (`8×8`)** | `564.7M` | **`480.5M`** | **85.1%** | **17.5% faster** (`84.2M` saved) |
+| **`tx=2` (`16×16`)** | `2,536.3M` | **`2,339.7M`** | **92.2%** | **8.4% faster** (`196.6M` saved) |
+| **`tx=3` (`32×32`)** | `1,424.9M` | **`1,083.1M`** | **76.0%** | **31.6% faster** (`341.8M` saved!) |
+| **`tx=4` (`64×64`)** | `660.0M` | **`518.8M`** | **78.6%** | **27.2% faster** (`141.2M` saved!) |
+| **`tx=9` (`16×32`)** | `164.1M` | **`150.2M`** | **91.5%** | **9.3% faster** (`13.9M` saved) |
+| **`tx=10` (`32×16`)** | `189.7M` | **`170.9M`** | **90.1%** | **11.0% faster** (`18.8M` saved) |
+| **`INV_TXFM_ADD` TOTAL** | `6,141.2M` | **`5,313.8M`** | **86.5%** | **15.6% faster** (**`827.4M` cycles saved!**) |
+
+### Verified 12W Interleaved Benchmark (`H_10s.y4m` only, Preset 5, CRF 34, `WARMUP=2`, `RUNS=6`)
+*(Format: new value as % of baseline, with explicit faster/slower wording.)*
+
+| Variant | Wall Time (Base → Hyb) | FPS (Base → Hyb) | User CPU (Base → Hyb) | Clocks / Temp |
+|---|---:|---:|---:|---|
+| **`h_v2.8`** | `11.1800→10.4800s` (**93.74%**, **6.68% faster**) | `22.642→24.169` (**106.74%**, **6.74% faster**) | **`71.41→66.32s` (92.87%, 7.67% faster)** | `1890→1902 MHz`, `65.2→65.2°C` |
+
+- **Takeaway:** Strictly **new all-time 12W user CPU record** (`71.41→66.32s`, **92.87%** of baseline, **7.67% faster**, **`5.09s` saved!**; every commit from `h_v2.2` → `h_v2.8` has monotonically beaten the previous 12W user CPU record!).
+- **Remaining major untouched areas:** `TX_16X16` `dav1d` inverse transform (`2,339.7M`), `cost_coeffs_mid_raster_2d` (`2,016.9M`), `TX_64X64` forward transform (`8,002.1M`), `convolve_2d_sr` (`8,694.4M`, esp. `hor tap=6` `2,864.9M` and `w=16` `2,373.9M`), and `src_var` (`4,454.8M`).
+
+
 
 
 

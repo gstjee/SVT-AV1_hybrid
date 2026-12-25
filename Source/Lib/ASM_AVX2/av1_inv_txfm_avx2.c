@@ -11,6 +11,7 @@
 
 #include "definitions.h"
 #include "common_dsp_rtcd.h"
+#include "aom_dsp_rtcd.h"
 
 #include "av1_inv_txfm_avx2.h"
 #include "av1_inv_txfm_ssse3.h"
@@ -2760,6 +2761,121 @@ static void inv_txf_add_16x16_dav1d(int16_t* dqcoeff, uint8_t* dst_r, int32_t st
 //    New inverse transform implementation derived from dav1d(assembler),
 //    This function relaces "old" implementation svt_av1_inv_txfm_add_avx2() that is written using intrinsics,
 //    Let's keep both implementation in case of undetected bug in dav1d code
+// h_v2.8: Bit-exact DC-only (eob == 1, DCT_DCT) fused copy+add fast path for 8-bit square transforms.
+// Skips the separate dst_r->dst_w copy, svt_pack_and_transpose_*, and full dav1d transform.
+static INLINE bool dav1d_inv_txfm_dc_only_dct_avx2(const TranLow dc_in, uint8_t* dst_r, int32_t stride_r,
+                                                   uint8_t* dst_w, int32_t stride_w, TxSize tx_size) {
+    int32_t shift0;
+    switch (tx_size) {
+    case TX_4X4:
+        shift0 = 0;
+        break;
+    case TX_8X8:
+        shift0 = 1;
+        break;
+    case TX_16X16:
+    case TX_32X32:
+    case TX_64X64:
+        shift0 = 2;
+        break;
+    default:
+        return false;
+    }
+
+    int32_t t = (int32_t)(((int64_t)dc_in * 2896 + 2048) >> 12);
+    if (shift0) {
+        t = (t + (1 << (shift0 - 1))) >> shift0;
+    }
+    if (t < -32768 || t > 32767) {
+        return false;
+    }
+    // Check stage_range clamping: 16-bit intermediate fits safely without saturation.
+    const int32_t v = (int32_t)((((int64_t)t * 2896 + 2048) >> 12) + 8) >> 4;
+    if (v < -255 || v > 255) {
+        return false;
+    }
+
+    const int32_t h = tx_size_high[tx_size];
+    if (v == 0 && dst_r == dst_w) {
+        return true;
+    }
+
+    if (v >= 0) {
+        const uint8_t d8 = (uint8_t)v;
+        if (tx_size == TX_4X4) {
+            const __m128i dv = _mm_set1_epi8((char)d8);
+            for (int32_t i = 0; i < 4; i++) {
+                const __m128i p = _mm_adds_epu8(_mm_cvtsi32_si128(*(const int32_t*)(dst_r + i * stride_r)), dv);
+                *(int32_t*)(dst_w + i * stride_w) = _mm_cvtsi128_si32(p);
+            }
+        } else if (tx_size == TX_8X8) {
+            const __m128i dv = _mm_set1_epi8((char)d8);
+            for (int32_t i = 0; i < 8; i++) {
+                const __m128i p = _mm_adds_epu8(_mm_loadl_epi64((const __m128i*)(dst_r + i * stride_r)), dv);
+                _mm_storel_epi64((__m128i*)(dst_w + i * stride_w), p);
+            }
+        } else if (tx_size == TX_16X16) {
+            const __m128i dv = _mm_set1_epi8((char)d8);
+            for (int32_t i = 0; i < 16; i++) {
+                const __m128i p = _mm_adds_epu8(_mm_loadu_si128((const __m128i*)(dst_r + i * stride_r)), dv);
+                _mm_storeu_si128((__m128i*)(dst_w + i * stride_w), p);
+            }
+        } else if (tx_size == TX_32X32) {
+            const __m256i dv = _mm256_set1_epi8((char)d8);
+            for (int32_t i = 0; i < 32; i++) {
+                const __m256i p = _mm256_adds_epu8(_mm256_loadu_si256((const __m256i*)(dst_r + i * stride_r)), dv);
+                _mm256_storeu_si256((__m256i*)(dst_w + i * stride_w), p);
+            }
+        } else {
+            const __m256i dv = _mm256_set1_epi8((char)d8);
+            for (int32_t i = 0; i < h; i++) {
+                const uint8_t* sr = dst_r + i * stride_r;
+                uint8_t*       sw = dst_w + i * stride_w;
+                _mm256_storeu_si256((__m256i*)sw, _mm256_adds_epu8(_mm256_loadu_si256((const __m256i*)sr), dv));
+                _mm256_storeu_si256((__m256i*)(sw + 32),
+                                    _mm256_adds_epu8(_mm256_loadu_si256((const __m256i*)(sr + 32)), dv));
+            }
+        }
+    } else {
+        const uint8_t d8 = (uint8_t)(-v);
+        if (tx_size == TX_4X4) {
+            const __m128i dv = _mm_set1_epi8((char)d8);
+            for (int32_t i = 0; i < 4; i++) {
+                const __m128i p = _mm_subs_epu8(_mm_cvtsi32_si128(*(const int32_t*)(dst_r + i * stride_r)), dv);
+                *(int32_t*)(dst_w + i * stride_w) = _mm_cvtsi128_si32(p);
+            }
+        } else if (tx_size == TX_8X8) {
+            const __m128i dv = _mm_set1_epi8((char)d8);
+            for (int32_t i = 0; i < 8; i++) {
+                const __m128i p = _mm_subs_epu8(_mm_loadl_epi64((const __m128i*)(dst_r + i * stride_r)), dv);
+                _mm_storel_epi64((__m128i*)(dst_w + i * stride_w), p);
+            }
+        } else if (tx_size == TX_16X16) {
+            const __m128i dv = _mm_set1_epi8((char)d8);
+            for (int32_t i = 0; i < 16; i++) {
+                const __m128i p = _mm_subs_epu8(_mm_loadu_si128((const __m128i*)(dst_r + i * stride_r)), dv);
+                _mm_storeu_si128((__m128i*)(dst_w + i * stride_w), p);
+            }
+        } else if (tx_size == TX_32X32) {
+            const __m256i dv = _mm256_set1_epi8((char)d8);
+            for (int32_t i = 0; i < 32; i++) {
+                const __m256i p = _mm256_subs_epu8(_mm256_loadu_si256((const __m256i*)(dst_r + i * stride_r)), dv);
+                _mm256_storeu_si256((__m256i*)(dst_w + i * stride_w), p);
+            }
+        } else {
+            const __m256i dv = _mm256_set1_epi8((char)d8);
+            for (int32_t i = 0; i < h; i++) {
+                const uint8_t* sr = dst_r + i * stride_r;
+                uint8_t*       sw = dst_w + i * stride_w;
+                _mm256_storeu_si256((__m256i*)sw, _mm256_subs_epu8(_mm256_loadu_si256((const __m256i*)sr), dv));
+                _mm256_storeu_si256((__m256i*)(sw + 32),
+                                    _mm256_subs_epu8(_mm256_loadu_si256((const __m256i*)(sr + 32)), dv));
+            }
+        }
+    }
+    return true;
+}
+
 void svt_dav1d_inv_txfm_add_avx2(const TranLow* dqcoeff, uint8_t* dst_r, int32_t stride_r, uint8_t* dst_w,
                                  int32_t stride_w, const TxfmParam* txfm_param) {
     if (txfm_param->lossless) {
@@ -2768,6 +2884,10 @@ void svt_dav1d_inv_txfm_add_avx2(const TranLow* dqcoeff, uint8_t* dst_r, int32_t
     }
 
     const TxSize tx_size = txfm_param->tx_size;
+    if (svt_aom_use_avx512 && txfm_param->eob == 1 && txfm_param->tx_type == DCT_DCT &&
+        dav1d_inv_txfm_dc_only_dct_avx2(dqcoeff[0], dst_r, stride_r, dst_w, stride_w, tx_size)) {
+        return;
+    }
     DECLARE_ALIGNED(32, int16_t, dqcoeff_16[MAX_TX_SQUARE]);
 
     if (dst_r != dst_w) {

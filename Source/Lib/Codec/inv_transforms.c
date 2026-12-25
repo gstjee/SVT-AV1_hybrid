@@ -14,6 +14,7 @@
 #include "inv_transforms.h"
 #include "EbConfigMacros.h" // CONFIG_ENABLE_HIGH_BIT_DEPTH
 #include "common_dsp_rtcd.h"
+#include "aom_dsp_rtcd.h"
 
 static const int8_t inv_shift_4x4[2]   = {0, -4};
 static const int8_t inv_shift_8x8[2]   = {-1, -4};
@@ -3154,10 +3155,17 @@ EbErrorType svt_aom_inv_transform_recon8bit(int32_t* coeff_buffer, //1D buffer
     // The aarch64 kernels (C and dav1d NEON) copy the whole read block to the write block before
     // adding the residual, so there the eob keeps bounding the transform work.
     if (recon_buffer_r != recon_buffer_w) {
-        /* When output pointers to read and write are differents,
-         * then kernel copy also all buffer from read to write,
-         * and cannot be limited by End Of Buffer calculations. */
-        txfm_param.eob = av1_get_max_eob(txsize);
+        // h_v2.8: svt_dav1d_inv_txfm_add_avx2 already copies dst_r -> dst_w before calling dav1d,
+        // so preserve eob on large transforms (32x32/64x64/16x32/32x16/32x64/64x32) and on eob==1 DCT_DCT.
+        const bool keep_eob = svt_aom_use_avx512 &&
+            (txsize == TX_32X32 || txsize == TX_64X64 || txsize == TX_16X32 || txsize == TX_32X16 ||
+             txsize == TX_32X64 || txsize == TX_64X32 || (eob == 1 && transform_type == DCT_DCT));
+        if (!keep_eob) {
+            /* When output pointers to read and write are differents,
+             * then kernel copy also all buffer from read to write,
+             * and cannot be limited by End Of Buffer calculations. */
+            txfm_param.eob = av1_get_max_eob(txsize);
+        }
     }
 #endif
 

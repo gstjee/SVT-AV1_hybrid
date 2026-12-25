@@ -549,12 +549,26 @@ uint64_t svt_av1_cost_coeffs_txb(ModeDecisionContext* ctx, uint8_t allow_update_
         update_eob_context(eob, transform_size, tx_class, plane_type, ec_ctx);
     }
     // Transform non-zero coeff bit estimation
-    svt_av1_get_nz_map_contexts(levels,
-                                scan,
-                                eob,
-                                transform_size,
-                                tx_class,
-                                coeff_contexts); // NM - Assembly version is available in AOM
+    if (svt_aom_use_avx512 && tx_class == TX_CLASS_2D && !allow_update_cdf && eob > 1 && (width == 16 || width == 32)) {
+        const int32_t last_idx = eob - 1;
+        const int32_t last_pos = scan[last_idx];
+        const int32_t nz_rows  = AOMMIN(height, ((last_pos >> bwl) + (last_pos & (width - 1)) + 2) & ~1);
+        if (nz_rows < height) {
+            svt_av1_get_nz_map_contexts_2d_rows(levels, transform_size, nz_rows, coeff_contexts);
+            coeff_contexts[last_pos] = (last_idx <= (height << bwl) / 8) ? 1
+                : (last_idx <= (height << bwl) / 4)                      ? 2
+                                                                         : 3;
+        } else {
+            svt_av1_get_nz_map_contexts(levels, scan, eob, transform_size, tx_class, coeff_contexts);
+        }
+    } else {
+        svt_av1_get_nz_map_contexts(levels,
+                                    scan,
+                                    eob,
+                                    transform_size,
+                                    tx_class,
+                                    coeff_contexts); // NM - Assembly version is available in AOM
+    }
     assert(eob <= width * height);
     if (allow_update_cdf) {
         for (int c = eob - 1; c >= 0; --c) {
