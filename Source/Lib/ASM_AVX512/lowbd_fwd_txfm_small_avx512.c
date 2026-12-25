@@ -634,7 +634,7 @@ static INLINE void fdct8_x32_bit(const __m512i* in, __m512i* out, const int16_t*
     btf_x32_s(w5, w6, wp512(cospi, 12, 13), wp512(cospi, 15, 12), &out[5], &out[3]);
 }
 
-static INLINE void fdct16_x16_bit(const __m256i* input, __m256i* output, const int16_t* cospi) {
+static AOM_FORCE_INLINE void fdct16_x16_bit(const __m256i* input, __m256i* output, const int16_t* cospi) {
     const __m256i  w32 = _mm256_set1_epi16((int16_t)(cospi[0] * 4));
     const int16_t *c32 = cospi + 4 * 0, *c16 = cospi + 4 * 1;
     const int16_t *c8 = cospi + 4 * 2, *c24 = cospi + 4 * 3;
@@ -1590,6 +1590,40 @@ void svt_av1_fwd_txfm2d_16x8_all_avx512(int16_t* input, int32_t* output, uint32_
     transpose_8x8_epi16(rout + 8, c1);
     store_8x8_s32(c0, output, 16);
     store_8x8_s32(c1, output + 8, 16);
+}
+
+// Zero-spill AVX-512 pack (int32 -> int16 saturating) + 16x16 transpose helpers for dav1d_inv_txfm_add.
+static INLINE void pack_transpose_16x16_block_avx512(const int32_t* src, uint32_t src_stride, int16_t* dst,
+                                                     uint32_t dst_stride) {
+    __m256i tmp[16];
+    for (int i = 0; i < 16; i++) {
+        tmp[i] = _mm512_cvtsepi32_epi16(_mm512_loadu_si512((const __m512i*)(src + i * src_stride)));
+    }
+    transpose_16x16_s16_avx512(tmp);
+    for (int i = 0; i < 16; i++) {
+        _mm256_storeu_si256((__m256i*)(dst + i * dst_stride), tmp[i]);
+    }
+}
+
+void svt_pack_and_transpose_16x16_avx512(const int32_t* dqcoeff_32, int16_t* dqcoeff_16) {
+    pack_transpose_16x16_block_avx512(dqcoeff_32, 16, dqcoeff_16, 16);
+}
+
+void svt_pack_and_transpose_32x32_avx512(const int32_t* dqcoeff_32, int16_t* dqcoeff_16) {
+    pack_transpose_16x16_block_avx512(dqcoeff_32, 32, dqcoeff_16, 32);
+    pack_transpose_16x16_block_avx512(dqcoeff_32 + 16, 32, dqcoeff_16 + 16 * 32, 32);
+    pack_transpose_16x16_block_avx512(dqcoeff_32 + 16 * 32, 32, dqcoeff_16 + 16, 32);
+    pack_transpose_16x16_block_avx512(dqcoeff_32 + 16 * 32 + 16, 32, dqcoeff_16 + 16 * 32 + 16, 32);
+}
+
+void svt_pack_and_transpose_16x32_avx512(const int32_t* dqcoeff_32, int16_t* dqcoeff_16) {
+    pack_transpose_16x16_block_avx512(dqcoeff_32, 16, dqcoeff_16, 32);
+    pack_transpose_16x16_block_avx512(dqcoeff_32 + 16 * 16, 16, dqcoeff_16 + 16, 32);
+}
+
+void svt_pack_and_transpose_32x16_avx512(const int32_t* dqcoeff_32, int16_t* dqcoeff_16) {
+    pack_transpose_16x16_block_avx512(dqcoeff_32, 32, dqcoeff_16, 16);
+    pack_transpose_16x16_block_avx512(dqcoeff_32 + 16, 32, dqcoeff_16 + 16 * 16, 16);
 }
 
 #endif // EN_AVX512_SUPPORT

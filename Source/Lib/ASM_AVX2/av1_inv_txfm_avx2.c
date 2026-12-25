@@ -1949,7 +1949,20 @@ static void svt_pack_and_transpose_4x8(const TranLow* dqcoeff_32, int16_t* dqcoe
     transpose_16bit_4x8(tmp, (__m128i*)dqcoeff_16);
 }
 
+#if EN_AVX512_SUPPORT
+void svt_pack_and_transpose_16x16_avx512(const int32_t* dqcoeff_32, int16_t* dqcoeff_16);
+void svt_pack_and_transpose_32x32_avx512(const int32_t* dqcoeff_32, int16_t* dqcoeff_16);
+void svt_pack_and_transpose_16x32_avx512(const int32_t* dqcoeff_32, int16_t* dqcoeff_16);
+void svt_pack_and_transpose_32x16_avx512(const int32_t* dqcoeff_32, int16_t* dqcoeff_16);
+#endif
+
 static void svt_pack_and_transpose_16x16(const TranLow* dqcoeff_32, int16_t* dqcoeff_16) {
+#if EN_AVX512_SUPPORT
+    if (svt_aom_use_avx512) {
+        svt_pack_and_transpose_16x16_avx512(dqcoeff_32, dqcoeff_16);
+        return;
+    }
+#endif
     __m256i tmp[16];
     load_buffer_32bit_to_16bit_w16_avx2(dqcoeff_32, 16, tmp, 16);
     transpose_16bit_16x16_avx2(tmp, (__m256i*)dqcoeff_16);
@@ -1993,6 +2006,12 @@ static void svt_transpose_16b_16x16_stride(const __m256i* const in, __m256i* out
 }
 
 static void svt_pack_and_transpose_32x32(const TranLow* dqcoeff_32, int16_t* dqcoeff_16) {
+#if EN_AVX512_SUPPORT
+    if (svt_aom_use_avx512) {
+        svt_pack_and_transpose_32x32_avx512(dqcoeff_32, dqcoeff_16);
+        return;
+    }
+#endif
     __m256i tmp[16];
 
     //1st quater
@@ -2018,6 +2037,12 @@ static void svt_pack_and_transpose_32x32(const TranLow* dqcoeff_32, int16_t* dqc
 }
 
 static void svt_pack_and_transpose_16x32(const TranLow* dqcoeff_32, int16_t* dqcoeff_16) {
+#if EN_AVX512_SUPPORT
+    if (svt_aom_use_avx512) {
+        svt_pack_and_transpose_16x32_avx512(dqcoeff_32, dqcoeff_16);
+        return;
+    }
+#endif
     __m256i tmp[16];
 
     for (int i = 0; i < 16; ++i) {
@@ -2031,6 +2056,12 @@ static void svt_pack_and_transpose_16x32(const TranLow* dqcoeff_32, int16_t* dqc
 }
 
 static void svt_pack_and_transpose_32x16(const TranLow* dqcoeff_32, int16_t* dqcoeff_16) {
+#if EN_AVX512_SUPPORT
+    if (svt_aom_use_avx512) {
+        svt_pack_and_transpose_32x16_avx512(dqcoeff_32, dqcoeff_16);
+        return;
+    }
+#endif
     __m256i tmp[16];
 
     for (int i = 0; i < 16; ++i) {

@@ -1865,6 +1865,31 @@ All **6/6 SHA-256 PASS** on first compile (`--enable-avx512-tx-opt 1 --enable-cf
 - User CPU: `71.78 → 64.89s` (**90.40%**, **10.62% faster**; `6.89s` saved)
 - **New all-time % records vs baseline on wall, FPS, and user CPU.**
 
+## 47. `h_v2.22` — Always-Inline `fdct16_x16_bit` + Zero-Spill AVX-512 `pack_and_transpose`
+
+### Changes
+1. **`Source/Lib/ASM_AVX512/lowbd_fwd_txfm_small_avx512.c`:**
+   - Changed `fdct16_x16_bit` to `static AOM_FORCE_INLINE`, eliminating **64 redundant 32B stack writes/reads and 2 calls** in `svt_lbd_fwd_txfm2d_16x16_dct_avx512` (`15` stack refs, `0` calls).
+   - Added zero-spill AVX-512 `svt_pack_and_transpose_{16x16,32x32,16x32,32x16}_avx512` using `_mm512_cvtsepi32_epi16` + `transpose_16x16_s16_avx512` (`0` stack refs).
+2. **`Source/Lib/ASM_AVX2/av1_inv_txfm_avx2.c`:**
+   - Dispatched `svt_pack_and_transpose_{16x16,32x32,16x32,32x16}` to the AVX-512 helpers when `svt_aom_use_avx512`, eliminating the SSE2 stack-spilling transpose inside `svt_dav1d_inv_txfm_add_avx2`.
+3. **Reverted / kept untouched:**
+   - Experimental `svt_lbd_fwd_txfm2d_{16x32,32x16}_dct_avx512` (`58`/`49` stack refs, `214 → 235` samples) reverted cleanly back to baseline AVX2.
+   - `svt_dav1d_idct_16x16_internal_8bpc_avx2.main` (`335` samples, flat hand-written dav1d asm, peak PC `2.6%`) left untouched.
+4. **`Source/API/EbSvtAv1Enc.h`:** bumped `SVT_AV1_HYBRID_VERSION` to `h_v2.22`.
+
+### Bit-Exact Verification & `SIGPROF` Proof (`H_10s.y4m`, Preset 5, CRF 34)
+- **6/6 SHA-256 PASS** (`H_10s` CRF 12/34/55 + `testsrc2` CRF 18/34/50 in `h_v2.22`; `H_10s` CRF 34 re-verified after reverting `16x32`/`32x16`).
+- `lto_priv=0`, `vk_stage_prof=0`; **first `SIGPROF` under 61,000 (`61,424 → 60,968`, `456` dropped, `drops=0`)**:
+  - `svt_lbd_fwd_txfm2d_16x16_dct_avx512`: `489 → 410` (**83.8%**, **19.3% faster**, `79` dropped).
+  - `svt_dav1d_inv_txfm_add_avx2`: `358 → 287` (**80.2%**, **24.7% faster**, `71` dropped).
+
+### Verified 12W Benchmark (`H_10s.y4m` only, Preset 5, CRF 34, `WARMUP=2`, `RUNS=6`, `0` outliers)
+- PL1=PL2=`12000000` µW, `1919 → 1886 MHz`, `66.8 → 66.8°C`
+- Wall: `11.1100 → 10.1750s` (**91.58%**, **9.19% faster**; best rounds `10.07s` / `10.08s`)
+- FPS: `22.800 → 24.916` (**109.28%**, **9.28% faster**; peak round `25.154 fps`)
+- User CPU: `71.49 → 64.78s` (**90.61%**, **10.36% faster**; `6.71s` saved; best round `64.68s`)
+
 
 
 
