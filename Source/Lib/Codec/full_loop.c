@@ -782,35 +782,58 @@ static INLINE int get_dqv(const int16_t* dequant, int coeff_idx, const QmVal* iq
     return dqv;
 }
 
+static AOM_FORCE_INLINE int8_t nz_ctx_2d_fast(int mag, int idx, const int8_t* off_tbl) {
+    if (idx == 0) {
+        return 0;
+    }
+    int ctx = (mag + 1) >> 1;
+    if (ctx > 4) {
+        ctx = 4;
+    }
+    return (int8_t)(ctx + off_tbl[idx]);
+}
+
 // nz_ctx holds the TX_CLASS_2D contexts of the positions still to be visited; after levels[ci] is set to level, refresh
 // the positions whose context reads it. level is passed in rather than reloaded: a wider load spanning the byte just
 // stored stalls on store forwarding.
+// h_v2.26: Skip when level >= 3 (all callers only decrement/zero, so old & new both clamp to 3),
+// hoist off_tbl once, and cache shared neighbor loads across the 5 refresh positions.
 static __attribute__((noinline)) void refresh_nz_ctx_2d(int8_t* nz_ctx, const uint8_t* levels, int ci, int level, int bwl,
                                                         TxSize tx_size) {
-    const int            w   = 1 << bwl;
-    const int            s   = w + TX_PAD_HOR;
-    const int            col = ci & (w - 1);
-    const uint8_t* const c   = levels + get_padded_idx(ci, bwl);
-    const int            m0  = AOMMIN(level, 3);
+    if (level >= 3) {
+        return;
+    }
+    const int            w       = 1 << bwl;
+    const int            s       = w + TX_PAD_HOR;
+    const int            col     = ci & (w - 1);
+    const uint8_t* const c       = levels + get_padded_idx(ci, bwl);
+    const int8_t* const  off_tbl = eb_av1_nz_map_ctx_offset[tx_size];
+    const int            m0      = level;
 #define L3(o) AOMMIN((int)c[o], 3)
+    const int l_1 = L3(1);
+    const int l_s = L3(s);
     if (col >= 1) {
-        const int mag  = m0 + L3(s - 1) + L3(s) + L3(1) + L3(2 * s - 1);
-        nz_ctx[ci - 1] = get_nz_map_ctx_from_stats(mag, ci - 1, bwl, tx_size, TX_CLASS_2D);
+        const int l_sm1 = L3(s - 1);
+        nz_ctx[ci - 1]  = nz_ctx_2d_fast(m0 + l_sm1 + l_s + l_1 + L3(2 * s - 1), ci - 1, off_tbl);
+        const int l_m1  = L3(-1);
         if (col >= 2) {
-            const int mag2 = L3(-1) + L3(s - 2) + L3(s - 1) + m0 + L3(2 * s - 2);
-            nz_ctx[ci - 2] = get_nz_map_ctx_from_stats(mag2, ci - 2, bwl, tx_size, TX_CLASS_2D);
+            nz_ctx[ci - 2] = nz_ctx_2d_fast(l_m1 + L3(s - 2) + l_sm1 + m0 + L3(2 * s - 2), ci - 2, off_tbl);
         }
         if (ci >= w) {
-            const int mag3     = L3(-s) + L3(-1) + m0 + L3(1 - s) + L3(s - 1);
-            nz_ctx[ci - w - 1] = get_nz_map_ctx_from_stats(mag3, ci - w - 1, bwl, tx_size, TX_CLASS_2D);
+            const int l_ms     = L3(-s);
+            const int l_1ms    = L3(1 - s);
+            nz_ctx[ci - w - 1] = nz_ctx_2d_fast(l_ms + l_m1 + m0 + l_1ms + l_sm1, ci - w - 1, off_tbl);
+            nz_ctx[ci - w]     = nz_ctx_2d_fast(l_1ms + m0 + l_1 + L3(2 - s) + l_s, ci - w, off_tbl);
+            if (ci >= 2 * w) {
+                nz_ctx[ci - 2 * w] = nz_ctx_2d_fast(L3(1 - 2 * s) + l_ms + l_1ms + L3(2 - 2 * s) + m0, ci - 2 * w, off_tbl);
+            }
         }
-    }
-    if (ci >= w) {
-        const int mag  = L3(1 - s) + m0 + L3(1) + L3(2 - s) + L3(s);
-        nz_ctx[ci - w] = get_nz_map_ctx_from_stats(mag, ci - w, bwl, tx_size, TX_CLASS_2D);
+    } else if (ci >= w) {
+        const int l_ms  = L3(-s);
+        const int l_1ms = L3(1 - s);
+        nz_ctx[ci - w]  = nz_ctx_2d_fast(l_1ms + m0 + l_1 + L3(2 - s) + l_s, ci - w, off_tbl);
         if (ci >= 2 * w) {
-            const int mag2     = L3(1 - 2 * s) + L3(-s) + L3(1 - s) + L3(2 - 2 * s) + m0;
-            nz_ctx[ci - 2 * w] = get_nz_map_ctx_from_stats(mag2, ci - 2 * w, bwl, tx_size, TX_CLASS_2D);
+            nz_ctx[ci - 2 * w] = nz_ctx_2d_fast(L3(1 - 2 * s) + l_ms + l_1ms + L3(2 - 2 * s) + m0, ci - 2 * w, off_tbl);
         }
     }
 #undef L3
@@ -1625,7 +1648,7 @@ static AOM_FORCE_INLINE void update_coeff_eob_fast_rdoq(int* accu_rate, int64_t*
         qcoeff[ci]                      = qc_low;
         dqcoeff[ci]                     = dqc_low;
         levels[get_padded_idx(ci, bwl)] = lvl;
-        if (nz_ctx) {
+        if (nz_ctx && lvl < 3) {
             refresh_nz_ctx_2d(nz_ctx, levels, ci, lvl, bwl, tx_size);
         }
     }
@@ -1687,7 +1710,7 @@ static INLINE void update_coeff_general_fast(int* accu_rate, int64_t* accu_dist,
         qcoeff[ci]                      = qc_low;
         dqcoeff[ci]                     = dqc_low;
         levels[get_padded_idx(ci, bwl)] = lvl;
-        if (nz_ctx) {
+        if (nz_ctx && lvl < 3) {
             refresh_nz_ctx_2d(nz_ctx, levels, ci, lvl, bwl, tx_size);
         }
         *accu_rate += rate_low;
@@ -1775,6 +1798,22 @@ static AOM_FORCE_INLINE void update_coeff_simple_fast(int* accu_rate, int si, Tx
                         nz_ctx);
 }
 
+typedef struct OptBSimpleNoqmCtx {
+    TxSize                tx_size;
+    int                   bwl;
+    int                   shift;
+    int32_t               dqv;
+    int32_t               d1;
+    int64_t               rdmult;
+    const int16_t*        scan;
+    const LvMapCoeffCost* txb_costs;
+    const TranLow*        coeff_ptr;
+    TranLow*              qcoeff_ptr;
+    TranLow*              dqcoeff_ptr;
+    uint8_t*              levels;
+    int8_t*               nz_ctx;
+} OptBSimpleNoqmCtx;
+
 // h_v2.20: Outlined, iqm_ptr==NULL specialized TX_CLASS_2D+nz_ctx loops so each hot loop fits
 // cleanly in L1I with register-resident pointers and far fewer stack spills than the monolithic function.
 static __attribute__((noinline)) void update_coeff_eob_loop_2d_nz_noqm(
@@ -1849,54 +1888,64 @@ static __attribute__((noinline)) void update_coeff_eob_loop_2d_nz_noqm(
 }
 
 static __attribute__((noinline)) int update_coeff_simple_ge2_noqm(
-    int ci, TranLow qc, int coeff_ctx, TxSize tx_size, int bwl, int64_t rdmult, int shift, int32_t dqv,
-    const LvMapCoeffCost* txb_costs, const TranLow* coeff_ptr, TranLow* qcoeff_ptr, TranLow* dqcoeff_ptr,
-    uint8_t* levels, int8_t* nz_ctx) {
+    const OptBSimpleNoqmCtx* c, int ci, TranLow qc, int coeff_ctx) {
     const TranLow abs_qc  = abs(qc);
-    const TranLow abs_tqc = abs(coeff_ptr[ci]);
-    const TranLow abs_dqc = abs(dqcoeff_ptr[ci]);
+    const TranLow abs_tqc = abs(c->coeff_ptr[ci]);
+    const TranLow abs_dqc = abs(c->dqcoeff_ptr[ci]);
     int           rate_low = 0;
     const int     rate =
-        get_two_coeff_cost_simple(ci, abs_qc, coeff_ctx, txb_costs, bwl, TX_CLASS_2D, levels, &rate_low);
+        get_two_coeff_cost_simple(ci, abs_qc, coeff_ctx, c->txb_costs, c->bwl, TX_CLASS_2D, c->levels, &rate_low);
     if (abs_dqc < abs_tqc) {
         return rate;
     }
     const TranLow abs_qc_low  = abs_qc - 1;
-    const TranLow abs_dqc_low = (abs_qc_low * dqv) >> shift;
-    const int64_t dist        = get_coeff_dist_diff0(abs_tqc, abs_dqc, shift);
-    const int64_t dist_low    = get_coeff_dist_diff0(abs_tqc, abs_dqc_low, shift);
-    const int64_t rd          = RDCOST(rdmult, rate, dist);
-    const int64_t rd_low      = RDCOST(rdmult, rate_low, dist_low);
+    const TranLow abs_dqc_low = (abs_qc_low * c->dqv) >> c->shift;
+    const int64_t dist        = get_coeff_dist_diff0(abs_tqc, abs_dqc, c->shift);
+    const int64_t dist_low    = get_coeff_dist_diff0(abs_tqc, abs_dqc_low, c->shift);
+    const int64_t rd          = RDCOST(c->rdmult, rate, dist);
+    const int64_t rd_low      = RDCOST(c->rdmult, rate_low, dist_low);
     if (rd_low < rd) {
-        const int     sign              = (qc < 0) ? 1 : 0;
-        const uint8_t lvl               = (uint8_t)AOMMIN(abs_qc_low, INT8_MAX);
-        qcoeff_ptr[ci]                  = (-sign ^ abs_qc_low) + sign;
-        dqcoeff_ptr[ci]                 = (-sign ^ abs_dqc_low) + sign;
-        levels[get_padded_idx(ci, bwl)] = lvl;
-        refresh_nz_ctx_2d(nz_ctx, levels, ci, lvl, bwl, tx_size);
+        const int     sign                 = (qc < 0) ? 1 : 0;
+        const uint8_t lvl                  = (uint8_t)AOMMIN(abs_qc_low, INT8_MAX);
+        c->qcoeff_ptr[ci]                  = (-sign ^ abs_qc_low) + sign;
+        c->dqcoeff_ptr[ci]                 = (-sign ^ abs_dqc_low) + sign;
+        c->levels[get_padded_idx(ci, c->bwl)] = lvl;
+        if (lvl < 3) {
+            refresh_nz_ctx_2d(c->nz_ctx, c->levels, ci, lvl, c->bwl, c->tx_size);
+        }
         return rate_low;
     }
     return rate;
 }
 
 static __attribute__((noinline)) int update_coeff_simple_loop_2d_nz_noqm(
-    int accu_rate, int si, int si_end, TxSize tx_size, int bwl, int64_t rdmult, int shift, int32_t dqv,
-    const int16_t* scan, const LvMapCoeffCost* txb_costs, const TranLow* coeff_ptr, TranLow* qcoeff_ptr,
-    TranLow* dqcoeff_ptr, uint8_t* levels, int8_t* nz_ctx) {
-    const int32_t  d1        = dqv >> shift;
-    const int64_t  d1_sq_sh  = ((int64_t)d1 * d1) << (2 * shift);
-    const int64_t  two_d1_sh = ((int64_t)d1 << (2 * shift + 1));
-    const int16_t* sp        = scan + si;
-    const int16_t* sp_end    = scan + si_end;
+    int accu_rate, int si, int si_end, const OptBSimpleNoqmCtx* c) {
+    const int32_t         d1          = c->d1;
+    const int             shift2      = 2 * c->shift;
+    const int16_t* const  scan        = c->scan;
+    const int16_t*        sp          = scan + si;
+    const int16_t* const  sp_end      = scan + si_end;
+    const TranLow* const  coeff_ptr   = c->coeff_ptr;
+    TranLow* const        qcoeff_ptr  = c->qcoeff_ptr;
+    int8_t* const         nz_ctx      = c->nz_ctx;
+    const LvMapCoeffCost* txb_costs   = c->txb_costs;
 
     if (txb_costs->base_cost16_ok) {
         const int16_t* const bc0_16 = txb_costs->base_cost16[0];
         for (; sp >= sp_end; --sp) {
-            const int     ci = *sp;
-            const TranLow qc = qcoeff_ptr[ci];
-            if (qc == 0) {
+            int     ci;
+            TranLow qc;
+            // Tight zero-skip inner loop: only sp, sp_end, qcoeff_ptr, nz_ctx, bc0_16, accu_rate live.
+            while (1) {
+                ci = *sp;
+                qc = qcoeff_ptr[ci];
+                if (qc != 0) {
+                    break;
+                }
                 accu_rate += bc0_16[nz_ctx[ci]];
-                continue;
+                if (--sp < sp_end) {
+                    return accu_rate;
+                }
             }
             const int coeff_ctx = nz_ctx[ci];
             if (qc == 1 || qc == -1) {
@@ -1905,14 +1954,14 @@ static __attribute__((noinline)) int update_coeff_simple_loop_2d_nz_noqm(
                 const TranLow        abs_tqc   = abs(coeff_ptr[ci]);
                 if (d1 >= abs_tqc) {
                     const int     rate_low = rate - base_cost[5];
-                    const int64_t dist1    = d1_sq_sh - two_d1_sh * (int64_t)abs_tqc;
-                    const int64_t rd       = RDCOST(rdmult, rate, dist1);
-                    const int64_t rd_low   = RDCOST(rdmult, rate_low, 0);
+                    const int64_t dist1    = ((int64_t)d1 * ((int64_t)d1 - 2 * (int64_t)abs_tqc)) << shift2;
+                    const int64_t rd       = RDCOST(c->rdmult, rate, dist1);
+                    const int64_t rd_low   = RDCOST(c->rdmult, rate_low, 0);
                     if (rd_low < rd) {
-                        qcoeff_ptr[ci]                  = 0;
-                        dqcoeff_ptr[ci]                 = 0;
-                        levels[get_padded_idx(ci, bwl)] = 0;
-                        refresh_nz_ctx_2d(nz_ctx, levels, ci, 0, bwl, tx_size);
+                        qcoeff_ptr[ci]                     = 0;
+                        c->dqcoeff_ptr[ci]                 = 0;
+                        c->levels[get_padded_idx(ci, c->bwl)] = 0;
+                        refresh_nz_ctx_2d(nz_ctx, c->levels, ci, 0, c->bwl, c->tx_size);
                         accu_rate += rate_low;
                         continue;
                     }
@@ -1920,9 +1969,7 @@ static __attribute__((noinline)) int update_coeff_simple_loop_2d_nz_noqm(
                 accu_rate += rate;
                 continue;
             }
-            accu_rate += update_coeff_simple_ge2_noqm(
-                ci, qc, coeff_ctx, tx_size, bwl, rdmult, shift, dqv, txb_costs, coeff_ptr, qcoeff_ptr, dqcoeff_ptr,
-                levels, nz_ctx);
+            accu_rate += update_coeff_simple_ge2_noqm(c, ci, qc, coeff_ctx);
         }
         return accu_rate;
     }
@@ -1941,14 +1988,14 @@ static __attribute__((noinline)) int update_coeff_simple_loop_2d_nz_noqm(
             const TranLow        abs_tqc   = abs(coeff_ptr[ci]);
             if (d1 >= abs_tqc) {
                 const int     rate_low = rate - base_cost[5];
-                const int64_t dist1    = d1_sq_sh - two_d1_sh * (int64_t)abs_tqc;
-                const int64_t rd       = RDCOST(rdmult, rate, dist1);
-                const int64_t rd_low   = RDCOST(rdmult, rate_low, 0);
+                const int64_t dist1    = ((int64_t)d1 * ((int64_t)d1 - 2 * (int64_t)abs_tqc)) << shift2;
+                const int64_t rd       = RDCOST(c->rdmult, rate, dist1);
+                const int64_t rd_low   = RDCOST(c->rdmult, rate_low, 0);
                 if (rd_low < rd) {
-                    qcoeff_ptr[ci]                  = 0;
-                    dqcoeff_ptr[ci]                 = 0;
-                    levels[get_padded_idx(ci, bwl)] = 0;
-                    refresh_nz_ctx_2d(nz_ctx, levels, ci, 0, bwl, tx_size);
+                    qcoeff_ptr[ci]                     = 0;
+                    c->dqcoeff_ptr[ci]                 = 0;
+                    c->levels[get_padded_idx(ci, c->bwl)] = 0;
+                    refresh_nz_ctx_2d(nz_ctx, c->levels, ci, 0, c->bwl, c->tx_size);
                     accu_rate += rate_low;
                     continue;
                 }
@@ -1956,14 +2003,12 @@ static __attribute__((noinline)) int update_coeff_simple_loop_2d_nz_noqm(
             accu_rate += rate;
             continue;
         }
-        accu_rate += update_coeff_simple_ge2_noqm(
-            ci, qc, coeff_ctx, tx_size, bwl, rdmult, shift, dqv, txb_costs, coeff_ptr, qcoeff_ptr, dqcoeff_ptr, levels,
-            nz_ctx);
+        accu_rate += update_coeff_simple_ge2_noqm(c, ci, qc, coeff_ctx);
     }
     return accu_rate;
 }
 
-static void svt_av1_optimize_b_fast(PictureControlSet* pcs, ModeDecisionContext* ctx, int16_t txb_skip_context,
+static __attribute__((noinline)) void svt_av1_optimize_b_fast(PictureControlSet* pcs, ModeDecisionContext* ctx, int16_t txb_skip_context,
                                     int16_t dc_sign_context, const TranLow* coeff_ptr, const MacroblockPlane* p,
                                     TranLow* qcoeff_ptr, TranLow* dqcoeff_ptr, uint16_t* eob, const QuantParam* qparam,
                                     TxSize tx_size, TxType tx_type, bool is_inter, uint8_t use_sharpness,
@@ -2242,21 +2287,22 @@ static void svt_av1_optimize_b_fast(PictureControlSet* pcs, ModeDecisionContext*
             if (nz_ctx) {
                 if (!qparam->iqmatrix) {
                     if (si >= si_end) {
-                        accu_rate = update_coeff_simple_loop_2d_nz_noqm(accu_rate,
-                                                                        si,
-                                                                        si_end,
-                                                                        tx_size,
-                                                                        bwl,
-                                                                        rdmult,
-                                                                        shift,
-                                                                        (int32_t)p->dequant_qtx[1],
-                                                                        scan,
-                                                                        txb_costs,
-                                                                        coeff_ptr,
-                                                                        qcoeff_ptr,
-                                                                        dqcoeff_ptr,
-                                                                        levels,
-                                                                        nz_ctx);
+                        const OptBSimpleNoqmCtx sctx = {
+                            .tx_size     = tx_size,
+                            .bwl         = bwl,
+                            .shift       = shift,
+                            .dqv         = (int32_t)p->dequant_qtx[1],
+                            .d1          = d1,
+                            .rdmult      = rdmult,
+                            .scan        = scan,
+                            .txb_costs   = txb_costs,
+                            .coeff_ptr   = coeff_ptr,
+                            .qcoeff_ptr  = qcoeff_ptr,
+                            .dqcoeff_ptr = dqcoeff_ptr,
+                            .levels      = levels,
+                            .nz_ctx      = nz_ctx,
+                        };
+                        accu_rate = update_coeff_simple_loop_2d_nz_noqm(accu_rate, si, si_end, &sctx);
                         si        = si_end - 1;
                     }
                 } else {

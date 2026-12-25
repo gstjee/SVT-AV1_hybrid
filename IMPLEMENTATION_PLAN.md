@@ -1990,3 +1990,28 @@ All **6/6 SHA-256 PASS** on first compile (`--enable-avx512-tx-opt 1 --enable-cf
   ```
 - **`.gitignore`** — Ignores `*.so`, `prof_*.txt`, `sym_*.txt`, `*.out`, `__pycache__/`, and `*.pyc`.
 
+## 51. `h_v2.26` — `optb` De-Inlining, `OptBSimpleNoqmCtx`, & Fast `refresh_nz_ctx_2d`
+
+### Changes
+1. **`Source/Lib/Codec/full_loop.c`:**
+   - Marked `svt_av1_optimize_b_fast` `__attribute__((noinline))` — shrank `svt_aom_quantize_inv_quantize` from **`30,744 B → 4,195 B`** (eliminating 7.5× bloat and stack-spill pressure across the quantize wrapper).
+   - Added `OptBSimpleNoqmCtx` to pass immutable args in registers to `update_coeff_simple_loop_2d_nz_noqm` and `update_coeff_simple_ge2_noqm` (removing 8 stack pushes per `ge2` call), replaced `d1_sq_sh`/`two_d1_sh` live constants with `((int64_t)d1 * ((int64_t)d1 - 2 * (int64_t)abs_tqc)) << shift2`, and used a register-clean nested zero-skip `while` loop so `bc0_16` stays in `r10` (`stack_refs`: `60 → 27`, size `976 B → 880 B`).
+   - Rewrote `refresh_nz_ctx_2d` with early exit `if (level >= 3) return;` (all callers only decrement/zero, so old & new both clamp to 3), hoisted `eb_av1_nz_map_ctx_offset[tx_size]` once, cached shared neighbor `L3(...)` loads, and added `lvl < 3` guards at the non-zero `refresh_nz_ctx_2d` call sites.
+   - Kept original parameter list for `update_coeff_eob_loop_2d_nz_noqm` after measuring that packing it grew it from `2,640 B → 3,648 B`.
+2. **`Source/API/EbSvtAv1Enc.h`:** bumped `SVT_AV1_HYBRID_VERSION` to `h_v2.26`.
+
+### Bit-Exact Verification & `SIGPROF` Proof (`H_10s.y4m`, Preset 5, CRF 34)
+- **6/6 SHA-256 PASS** (`H_10s` CRF 12/34/55 + `testsrc2` CRF 18/34/50).
+- `lto_priv=0`, `vk_stage_prof=0`; `SIGPROF` (`60,901` total, `drops=0`):
+  - `optb+qiq+upd_coeff` family: `4,836 → 4,595` (**95.02%** of `h_v2.24`, **5.24% faster**, `241` dropped; **95.41%** of Base, **4.81% faster**).
+  - `svt_aom_quantize_inv_quantize`: `1,545 → 561` (`30,744 B → 4,195 B`), `svt_av1_optimize_b_fast.isra.0`: `956`.
+  - `refresh_nz_ctx_2d`: `636 → 485` (**76.3%**, **31.1% faster**).
+  - `update_coeff_simple_loop_2d_nz_noqm`: `827 → 733` (**88.6%**, **12.8% faster**).
+
+### Verified 12W Benchmark (`H_10s.y4m` only, Preset 5, CRF 34, `WARMUP=2`, `RUNS=6`)
+- PL1=PL2=`12000000` µW, `1892 → 1875 MHz`, `67.2 → 66.9°C` (`base r1` outlier dropped)
+- **Wall: `11.0100 → 10.0050s` (90.87%, 10.04% faster — 3 rounds sub-10s: `9.97s`, `9.97s`, `9.98s`!)**
+- **FPS: `22.986 → 25.354` (110.30%, 10.30% faster — FIRST >10% faster FPS median! Peak `25.433 fps`!)**
+- **User CPU: `71.51 → 64.57s` (90.30%, 10.75% faster; best round `64.21s`!)**
+
+
