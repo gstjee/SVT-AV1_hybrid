@@ -2387,6 +2387,7 @@ void svt_aom_enable_common_avx512_tx_opt(EbCpuFlags flags) {
     }
     if (flags & EB_CPU_FLAGS_AVX512ICL) {
         svt_av1_convolve_2d_sr = svt_av1_convolve_2d_sr_avx512vnni;
+        svt_av1_jnt_convolve_2d = svt_av1_jnt_convolve_2d_avx512vnni;
     }
     svt_release_mutex(common_rtcd_init_mutex);
 #else

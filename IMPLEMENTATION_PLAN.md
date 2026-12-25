@@ -1427,6 +1427,52 @@ All **6/6 SHA-256 PASS** on first compile (`--enable-avx512-tx-opt 1 --enable-cf
 - **Direct 4-round head-to-head (`h_v2.8` → `h_v2.9`, 12W):** wall median `10.32s → 10.305s` (**99.85%**, **0.15% faster**), FPS `24.486 → 24.555` (**100.28%**, **0.28% faster**), user CPU `66.395s → 66.525s` (**100.20%**, **0.20% slower** — essentially flat within thermal noise).
 - **Takeaway:** `svt_av1_optimize_b_fast` is `6.21%` of total CPU and dominated by irregular scalar gather/branch latency, so a `6.0%` kernel win translates to ~`0.2%–0.4%` whole-encoder upside. The higher-leverage remaining wins are compute-bound SIMD kernels: **`jnt_convolve_2d` AVX-512VL-VNNI (`2.29%` 6-tap + `0.73%` 8-tap)**, **`svt_av1_fwd_txfm2d_16x16_N4_sub_dct_avx512` (`1.74%`)**, and **CDEF 8-bit AVX-512 (`2.07%`)**.
 
+---
+
+## 35. `h_v2.10` — AVX-512VL-VNNI `jnt_convolve_2d` (Zero ZMM Spills + Full 64B Stores)
+
+*(Scope: Preset 5 @ 1080p, `LTO=OFF`, `PGO=OFF`, `SVT_AV1_STAGE_PROF=OFF`, `-mno-avx` untouched on `CODEC`, **TDP locked at 12W** via `intel-rapl-mmio:0` PL1/PL2=`12000000` µW, 100% bit-exact. Locked benchmark rule: **`H_10s.y4m` ONLY, Preset 5, CRF 34, `WARMUP=2`, `RUNS=6`**.)*
+
+### Pre-Change Probe Findings (`h_v2.9`, `H_10s.y4m` P5 CRF 34)
+- `jnt_convolve_2d`: `8,814.3M` total (`hor=3,910.7M`, `ver=4,903.6M` — bigger than `convolve_2d_sr` before `h_v2.6`!).
+- `ver` breakdown: `tap=6` `3,726.8M` (`n=2,220,172`), `tap=8` `1,173.1M` (`n=572,753`), `tap=4` `3.7M`; `w=64` **`2,539.5M`** (`51.8%` of `ver`!), `w=32` `1,432.3M`, `w=16` `802.2M`, `w<=8` `129.6M`.
+- `ver_half`: `1,479.7M` (`30.2%`), `ver_nhalf`: `3,423.8M` (`69.8%`); `no_avg`: `2,338.3M` (`47.7%`), `avg`: `2,565.2M` (`52.3%`), `dist_wtd`: `0.0M` (`0` calls).
+- Root cause: `jnt_convolve_2d_ver_6tap_avx512` held `44` live ZMMs (`56` ZMM stack ops) and `ver_8tap` held `56` live ZMMs (`124` ZMM stack ops) on a 32-ZMM CPU.
+
+### Changes Completed in `h_v2.10` (`--enable-avx512-tx-opt` + `EB_CPU_FLAGS_AVX512ICL`)
+1. **New `Source/Lib/ASM_AVX512/jnt_convolve_2d_avx512icl.c` (`-mavx512vnni`):**
+   - `svt_av1_jnt_convolve_2d_avx512vnni` mirrors `convolve_2d_avx512icl.c` (`h_v2.6` + `h_v2.7`).
+   - Fused `vpdpwssd` seeded directly with `offset_avg` / `offset_no_avg` (`6→3` ops on 6-tap, `6→2` on symmetric half-pel `subpel_y_q4 == 8`, `8→4` on 8-tap; **288 `vpdpwssd` ops** total).
+   - Paired 32-column strips (`half=0, half=1`) on `w >= 64` via L1D staging (`tmp8[128*32]`, `tmp16[128*64]`) with **full 64 B `_mm512_storeu_si512` stores** → **`zmm_stack_ops = 0`** (eliminated all `56 + 124 = 180` ZMM stack ops!).
+   - 256-bit AVX-512VL-VNNI (`_mm256_dpwssd_epi32`) on `w == 16`.
+   - Reuses `svt_av1_convolve_2d_sr_hor_{2,6,8}tap_avx512`; falls back cleanly to `svt_av1_jnt_convolve_2d_avx512` for `w <= 8`, `tap == 4`, `tap == 2`, or `use_jnt_comp_avg != 0`.
+2. Wired in `Source/Lib/ASM_AVX512/CMakeLists.txt`, `Source/Lib/Codec/common_dsp_rtcd.{h,c}`, and bumped `SVT_AV1_HYBRID_VERSION` to `"h_v2.10"`. Rebuilt `HybridBin/` (`lto_priv=0`, `vk_stage_prof=0`).
+
+### Bit-Exact Verification & Kernel Cycle Probe (`H_10s.y4m`, Preset 5, CRF 34)
+- **6/6 SHA-256 PASS** (`H_10s` CRF 12/34/55 + `testsrc2` CRF 18/34/50).
+- **Vertical `jnt_convolve_2d` cycles (`h_v2.9` → `h_v2.10`, `w=16/32/64`):**
+
+| Slice | `h_v2.9` | `h_v2.10` | % of `h_v2.9` | Speed Result |
+|---|---:|---:|---:|---|
+| **`w=64` ver** | `2,539.5M` | **`2,109.3M`** | **83.1%** | **20.4% faster** (`430.2M` saved!) |
+| **`ver8` avg cyc/call** | `2,048.1` | **`1,748.3`** | **85.4%** | **17.1% faster** |
+| **`no_avg` ver** | `2,338.3M` | **`2,111.4M`** | **90.3%** | **10.7% faster** (`226.9M` saved) |
+| **`avg` ver** | `2,565.2M` | **`2,309.1M`** | **90.0%** | **11.1% faster** (`256.1M` saved) |
+| **`ver` (`w=16/32/64`)** | `4,774.0M` | **`4,420.4M`** | **92.6%** | **8.0% faster** (`353.6M` saved!) |
+
+- **`SIGPROF` check:** `jnt_convolve_2d` vertical dropped `1,066` (`1.72%`, `h_v2.8`) → `945` (`1.48%`, `h_v2.10`, plus `36` fallback = `981` samples). Shared `svt_av1_convolve_2d_sr_hor_6tap_avx512` is now **`1.83%`** (serves both `convolve_2d_sr` and `jnt_convolve_2d`!).
+
+### Verified 12W Interleaved Benchmark (`H_10s.y4m` only, Preset 5, CRF 34, `WARMUP=2`, `RUNS=6`)
+*(Format: new value as % of baseline, with explicit faster/slower wording.)*
+
+| Variant | Wall Time (Base → Hyb) | FPS (Base → Hyb) | User CPU (Base → Hyb) | Clocks / Temp |
+|---|---:|---:|---:|---|
+| **`h_v2.10`** | `11.3500→10.6350s` (**93.70%**, **6.72% faster**) | `22.281→23.805` (**106.84%**, **6.84% faster**) | **`71.91→66.48s` (92.44%, 8.18% faster)** | `1896→1888 MHz`, `67.7→67.7°C` |
+
+- **Takeaway:** Strictly **new all-time 12W user CPU record** (**`92.44%` of baseline, `8.18% faster`, `5.435s` saved**) and **new all-time `h_v2.x` FPS % record** (**`106.84%`, `6.84% faster`**) at exact matched temperature (`67.7 → 67.7°C`).
+- **Next top SIMD targets:** **`svt_av1_convolve_2d_sr_hor_6tap_avx512` (`1.83%` — now shared by BOTH `convolve_2d_sr` & `jnt_convolve_2d`, `vpdpbusd` untried!)**, **`svt_av1_fwd_txfm2d_16x16_N4_sub_dct_avx512` (`1.74%`, stuck on AVX2)**, and **CDEF 8-bit AVX-512 (`2.07%`, stuck on AVX2)**.
+
+
 
 
 
