@@ -473,31 +473,15 @@ uint64_t svt_av1_cost_coeffs_txb(ModeDecisionContext* ctx, uint8_t allow_update_
     //Note: there is a different version of this function in AOM that seems to be efficient as its name is:
     //warehouse_efficients_txb
 
-    const TxSize  txs_ctx  = get_txsize_entropy_ctx(transform_size);
-    const TxClass tx_class = tx_type_to_class[transform_type];
-    int32_t       cost;
-    const int32_t bwl    = get_txb_bwl(transform_size);
-    const int32_t width  = get_txb_wide(transform_size);
-    const int32_t height = get_txb_high(transform_size);
-
-    const ScanOrder* const scan_order     = get_scan_order(transform_size, transform_type);
-    const int16_t* const   scan           = scan_order->scan;
-    uint8_t* const         levels         = set_levels(ctx->md_levels_buf, width, height);
-    int8_t* const          coeff_contexts = ctx->md_coeff_contexts;
+    const TxSize txs_ctx = get_txsize_entropy_ctx(transform_size);
     assert(txs_ctx < TX_SIZES);
     const LvMapCoeffCost* const coeff_costs = &ctx->md_rate_est_ctx->coeff_fac_bits[txs_ctx][plane_type];
-
-    const int32_t             eob_multi_size = txsize_log2_minus4[transform_size];
-    const LvMapEobCost* const eob_bits       = &ctx->md_rate_est_ctx->eob_frac_bits[eob_multi_size][plane_type];
     // eob must be greater than 0 here.
     assert(eob > 0);
-    cost = coeff_costs->txb_skip_cost[txb_skip_ctx][0];
+    int32_t cost = coeff_costs->txb_skip_cost[txb_skip_ctx][0];
 
-    if (allow_update_cdf) {
-        update_cdf(ec_ctx->txb_skip_cdf[txs_ctx][txb_skip_ctx], eob == 0, 2);
-    }
-
-    // RDOQ already counted the eob, level and sign bits of these coefficients
+    // RDOQ already counted the eob, level and sign bits of these coefficients.
+    // Hoisted ahead of scan_order / set_levels / eob_bits setup (65%+ hit rate).
     const uint32_t rdoq_rate_key = get_rdoq_rate_key(
         transform_size, transform_type, plane_type, txb_skip_ctx, dc_sign_ctx);
     const bool reuse_last_rdoq_rate = !allow_update_cdf && qcoeff == ctx->rdoq_rate_qcoeff &&
@@ -507,10 +491,46 @@ uint64_t svt_av1_cost_coeffs_txb(ModeDecisionContext* ctx, uint8_t allow_update_
         ctx->rdoq_rate_prev_key == rdoq_rate_key;
     const bool    reuse_rdoq_rate = reuse_last_rdoq_rate || reuse_prev_rdoq_rate;
     const int32_t rdoq_rate       = reuse_prev_rdoq_rate ? ctx->rdoq_rate_prev : ctx->rdoq_rate;
+    const bool    is_inter        = is_inter_mode(cand_bf->cand->block_mi.mode);
+
+    if (reuse_rdoq_rate && !CHECK_RDOQ_RATE_REUSE) {
+        if (plane_type == PLANE_TYPE_Y) {
+            cost += av1_transform_type_rate_estimation(
+                ctx, 0, ec_ctx, cand_bf, is_inter, transform_size, transform_type, reduced_transform_set_flag);
+        }
+        return cost + rdoq_rate;
+    }
+
+    const TxClass              tx_class       = tx_type_to_class[transform_type];
+    const int32_t              bwl            = get_txb_bwl(transform_size);
+    const int32_t              width          = get_txb_wide(transform_size);
+    const int32_t              height         = get_txb_high(transform_size);
+    const ScanOrder* const     scan_order     = get_scan_order(transform_size, transform_type);
+    const int16_t* const       scan           = scan_order->scan;
+    const int32_t              eob_multi_size = txsize_log2_minus4[transform_size];
+    const LvMapEobCost* const  eob_bits       = &ctx->md_rate_est_ctx->eob_frac_bits[eob_multi_size][plane_type];
+
+    if (allow_update_cdf) {
+        update_cdf(ec_ctx->txb_skip_cdf[txs_ctx][txb_skip_ctx], eob == 0, 2);
+    }
+
+    // Fast path for eob == 1 without CDF update: skips set_levels, txb_init_levels, and get_nz_map_contexts.
+    if (eob == 1 && !allow_update_cdf) {
+        if (plane_type == PLANE_TYPE_Y) {
+            cost += av1_transform_type_rate_estimation(
+                ctx, 0, ec_ctx, cand_bf, is_inter, transform_size, transform_type, reduced_transform_set_flag);
+        }
+        cost += get_eob_cost(1, eob_bits, coeff_costs, tx_class);
+        int8_t zero_ctx = 0;
+        cost += av1_cost_coeffs_txb_loop_cost_one_eob(qcoeff, &zero_ctx, coeff_costs, dc_sign_ctx);
+        return cost;
+    }
+
+    uint8_t* const levels         = set_levels(ctx->md_levels_buf, width, height);
+    int8_t* const  coeff_contexts = ctx->md_coeff_contexts;
     if (eob > 1 && (!reuse_rdoq_rate || CHECK_RDOQ_RATE_REUSE)) {
         svt_av1_txb_init_levels(qcoeff, width, get_levels_rows(scan, eob, bwl, height, tx_class), levels);
     }
-    const bool is_inter = is_inter_mode(cand_bf->cand->block_mi.mode);
     // Transform type bit estimation
     cost += plane_type > PLANE_TYPE_Y ? 0
                                       : av1_transform_type_rate_estimation(ctx,
@@ -521,9 +541,6 @@ uint64_t svt_av1_cost_coeffs_txb(ModeDecisionContext* ctx, uint8_t allow_update_
                                                                            transform_size,
                                                                            transform_type,
                                                                            reduced_transform_set_flag);
-    if (reuse_rdoq_rate && !CHECK_RDOQ_RATE_REUSE) {
-        return cost + rdoq_rate;
-    }
     const int32_t cost_before_coeffs = cost;
 
     // Transform eob bit estimation

@@ -1174,3 +1174,47 @@ All **6/6 SHA-256 PASS** on first compile (`--enable-avx512-tx-opt 1 --enable-cf
 
 - **Takeaway:** Strictly **new all-time 12W record** — user CPU dropped another **`0.89s`** from `h_v2.2` (`68.18→67.29s`), hitting **94.59% of baseline (5.72% faster)** with zero outliers (6/6 rounds faster).
 - **Next high-leverage follow-up (`h_v2.4`):** Dynamic-range `int16` 64×64 row pass (for blocks whose `max |col16|` stays inside exact `int16` bounds — 2× wider `32` cols/ZMM using `madd_epi16` instead of `4× vpmulld` could slash `row64` from `5,055M` to `~1,800M`!), plus `dd_rate` (`4,609M`) and `src_var` (`4,455M`).
+
+---
+
+## 29. `h_v2.4` — Dynamic-Range `int16` `TX_64X64` Row Pass + Full-64B `transpose32` + `cost_coeffs_txb` Fast Paths
+
+*(Scope: Preset 5 @ 1080p, `LTO=OFF`, `PGO=OFF`, `SVT_AV1_STAGE_PROF=OFF`, `-mno-avx` untouched on `CODEC`, **TDP locked at 12W** via `intel-rapl-mmio:0` PL1/PL2=`12000000` µW, 100% bit-exact. Locked benchmark rule: **`H_10s.y4m` ONLY, Preset 5, CRF 34, `WARMUP=2`, `RUNS=6`**.)*
+
+### Changes Evaluated in `h_v2.4`
+1. **Option 1 — KEPT (`Source/Lib/ASM_AVX512/lowbd_fwd_txfm2d_avx512.c`, gated under `--enable-avx512-tx-opt`):**
+   - **Unsigned `max |row16|` tracking in `col64`:** `rmax = _mm512_max_epu16(rmax, _mm512_abs_epi16(v))` (handles `-32768` safely because unsigned `32768 > 384`).
+   - **Bit-exact dynamic-range `int16` 64×64 row pass:** when `_mm512_cmple_epu16_mask(rmax, _mm512_set1_epi16(384)) == 0xffffffffu` (worst-case 64-pt DCT intermediate amplification ≤ `67.95×`, so `|row16| ≤ 384` keeps peak ≤ `26,093 << 32,767`; hits **`274,370 / 276,017 = 99.4%`** of `TX_64X64` blocks on `H_10s`), runs `fdct64_x32_eo_avx512(rin, rout, 10)` in 2×32-col chunks and accumulates discarded-quadrant energy with `_mm512_madd_epi16(v, v)` into `es0`/`es1` (widened via `_mm512_cvtepu32_epi64`). Rare `|row16| > 384` blocks (`0.6%`) fall back to `int32` `fdct64_row_energy_x16_avx512`.
+   - **`TRANSPOSE_16X16_S2_FULL64`:** replaces partial `16 B`/`32 B` stores in `transpose32` with full `64 B` `_mm512_storeu_si512` stores to eliminate cold-line partial-store penalties exposed in `h_v2.3`.
+2. **Option 2A — KEPT (`Source/Lib/Codec/rd_cost.c`):**
+   - Hoisted `reuse_rdoq_rate` check ahead of `get_scan_order`, `set_levels`, `txsize_log2_minus4`, and `eob_bits` setup (`2,781,047 / 4,253,106 = 65.4%` hit rate).
+   - Added `eob == 1 && !allow_update_cdf` fast path skipping `set_levels`, `svt_av1_txb_init_levels`, and `svt_av1_get_nz_map_contexts` (`134,067` hits after `reuse_rdoq_rate`).
+3. **Option 2B — REVERTED (`cost_coeffs_mid_raster_2d`):**
+   - Guarding inner updates with `if (nz_m)` / `if (m1)` / `if (m2)` / `if (big)` regressed `cost_coeffs_mid_raster_2d` from `2,177.0M → 2,468.0M` (**113.4%** of before, **13.4% slower**) due to branch mispredicts; reverted to original branchless loop.
+4. **Option 3 — REVERTED (`Source/Lib/ASM_AVX512/variance_window_avx512icl.c`):**
+   - Specializing `bw=64/32/16` + 2×256b load + 2× unroll regressed `src_var` from `4,454.8M (489.2/call) → 4,795.3M (526.5/call)` (**107.6%** of before, **7.6% slower**); reverted cleanly.
+5. Bumped `SVT_AV1_HYBRID_VERSION` to `"h_v2.4"`; rebuilt `HybridBin/` (`lto_priv=0`, `vk_stage_prof=0`).
+
+### Per-Option Cycle Probes (`H_10s.y4m`, Preset 5, CRF 34)
+| Kernel / Stage | Before | After (`h_v2.4_clean`) | % of Before | Speedup / Outcome |
+|---|---:|---:|---:|---|
+| **`TX_64X64` `col64+tr16`** (`n=276,017`) | `3,784.8M` (`h_v2.3`) / `6,655.7M` (`h_v2.2`) | `4,220.2M` | **111.5%** vs `h_v2.3` / **63.4%** vs `h_v2.2` | **11.5% slower** vs `h_v2.3` (rmax tracking) / **57.7% faster** vs `h_v2.2` |
+| **`TX_64X64` `row64+energy`** | `5,054.6M` (`h_v2.3`) / `5,745.3M` (`h_v2.2`) | `3,444.5M` | **68.1%** vs `h_v2.3` / **60.0%** vs `h_v2.2` | **46.7% faster** vs `h_v2.3` / **66.8% faster** vs `h_v2.2` |
+| **`TX_64X64` `transpose32`** | `734.1M` (`h_v2.3`) | `337.4M` | **46.0%** vs `h_v2.3` | **117.6% faster** (**2.18×**) |
+| **`TX_64X64` TOTAL (`64×64_energy`)** | `9,573.5M` (`h_v2.3`) / `12,717.2M` (`h_v2.2`) | **`8,002.1M`** (`28,991`/call) | **83.6%** vs `h_v2.3` / **62.9%** vs `h_v2.2` | **19.6% faster** vs `h_v2.3` / **58.9% faster** vs `h_v2.2` (**`4,715.1M` saved**) |
+| **`cost_coeffs_txb`** (`n=4,253,106`) | `6,910.9M` | **`5,961.3M`** | **86.3%** | **15.9% faster** (**`949.6M` saved**) |
+| **`reuse_hit`** (`2,781,047`, `65.4%`) | `1,158.0M` | `993.6M` | **85.8%** | **16.5% faster** |
+| **`cost_coeffs_mid_raster_2d`** *(reverted)* | `2,177.0M` | `2,468.0M` | **113.4%** | **13.4% slower — REVERTED** |
+| **`src_var`** *(reverted)* | `4,454.8M` | `4,795.3M` | **107.6%** | **7.6% slower — REVERTED** |
+
+### Verified 12W Interleaved Benchmark (`H_10s.y4m` only, Preset 5, CRF 34, `WARMUP=2`, `RUNS=6`)
+*(Format: new value as % of baseline, with explicit faster/slower wording.)*
+
+| Variant | Wall Time (Base → Hyb) | FPS (Base → Hyb) | User CPU (Base → Hyb) | Clocks / Temp |
+|---|---:|---:|---:|---|
+| `h_v2.4` *(pre-revert, w/ 2B+3)* | `11.2100→10.6650s` (**95.14%**, **5.11% faster**) | `22.568→23.755` (**105.26%**, **5.26% faster**) | `71.47→67.09s` (**93.87%**, **6.53% faster**) | `1894→1902 MHz`, `63.8→64.0°C` |
+| **`h_v2.4_clean` *(Option 1 + 2A only)*** | **`11.1950→10.6650s` (95.27%, 4.97% faster)** | **`22.606→23.753` (105.08%, 5.08% faster)** | **`71.46→67.11s` (93.91%, 6.48% faster)** | `1929→1912 MHz`, `63.9→63.9°C` |
+
+- **Takeaway:** Strictly **new all-time 12W user CPU record** (`71.46→67.11s`, **93.91%** of baseline, **6.48% faster**) and **new all-time 12W FPS/wall gain** (**105.08%** FPS / **5.08% faster**, **95.27%** wall / **4.97% faster**; 0 outliers, matched `63.9°C`, SHA-256 `be178d39abd6ba73...`).
+- **Remaining untouched high-leverage targets:** `dd_quant + tt_quant` (`17,848.1M` combined, `svt_av1_optimize_b`), `TX_64X64` (`8,002.1M`), `cost_coeffs_txb` full misses (`4,868.2M`, esp. `raster_2d` `2,177.0M` and `nz_map_ctx` `836.7M`), `2D_UNI` convolve (`3,377.8M`), `dd_d32` (`2,952.4M`), and `tt_itx` (`2,483.6M`, esp. `tx=3`/`tx=2`).
+
