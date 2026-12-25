@@ -982,13 +982,13 @@ static void fdct64_x32_eo_avx512(const __m512i* in, __m512i* output, int cos_bit
 
     // --- EVEN HALF: outputs 0, 2, ..., 62 ---
     {
-        __m512i x1[32], x2[32], x3[24];
-        for (int i = 0; i < 32; i++) {
-            x1[i] = A16(in[i], in[63 - i]);
-        }
+        __m512i x1[28], x2[32], x3[24];
+        // Fuse x1[i] = in[i] + in[63-i] directly into x2 (eliminates 2 KiB stack write + read).
         for (int i = 0; i < 16; i++) {
-            x2[i]      = A16(x1[i], x1[31 - i]);
-            x2[31 - i] = S16(x1[i], x1[31 - i]);
+            const __m512i a = A16(in[i], in[63 - i]);
+            const __m512i b = A16(in[31 - i], in[32 + i]);
+            x2[i]           = A16(a, b);
+            x2[31 - i]      = S16(a, b);
         }
         for (int i = 0; i < 8; i++) {
             x3[i]      = A16(x2[i], x2[15 - i]);
@@ -1099,11 +1099,15 @@ static void fdct64_x32_eo_avx512(const __m512i* in, __m512i* output, int cos_bit
     // --- ODD HALF: outputs 1, 3, ..., 63 ---
     {
         __m512i o1[32], o2[16], o3[32], t1[32], t2[32];
-        for (int i = 0; i < 32; i++) {
+        // Fuse o1[8..23] directly into o2 (cuts o1 stack writes/reads in half).
+        for (int i = 0; i < 8; i++) {
             o1[31 - i] = S16(in[i], in[63 - i]);
+            o1[i]      = S16(in[31 - i], in[32 + i]);
         }
         for (int i = 0; i < 8; i++) {
-            btf_c32_x32(w32, o1[8 + i], o1[23 - i], &o2[i], &o2[15 - i]);
+            const __m512i a = S16(in[23 - i], in[40 + i]);
+            const __m512i b = S16(in[8 + i], in[55 - i]);
+            btf_c32_x32(w32, a, b, &o2[i], &o2[15 - i]);
         }
         for (int i = 0; i < 8; i++) {
             o3[8 + i]  = A16(o1[i], o2[7 - i]);

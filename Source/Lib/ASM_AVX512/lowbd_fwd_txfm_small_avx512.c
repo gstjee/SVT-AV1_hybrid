@@ -1284,6 +1284,44 @@ void svt_av1_fwd_txfm2d_16x16_N4_sub_dct_avx512(const uint8_t* src, uint32_t src
                         _mm512_zextsi128_si512(_mm_cvtepi16_epi32(_mm_srli_si128(u1, 8))));
 }
 
+static INLINE void transpose_16x16_s16_avx512(__m256i buf[16]) {
+    __m128i tl[8], tr[8], bl[8], br[8];
+    __m128i tlo[8], tro[8], blo[8], bro[8];
+    for (int i = 0; i < 8; i++) {
+        tl[i] = _mm256_castsi256_si128(buf[i]);
+        tr[i] = _mm256_extracti128_si256(buf[i], 1);
+        bl[i] = _mm256_castsi256_si128(buf[i + 8]);
+        br[i] = _mm256_extracti128_si256(buf[i + 8], 1);
+    }
+    transpose_8x8_epi16(tl, tlo);
+    transpose_8x8_epi16(tr, tro);
+    transpose_8x8_epi16(bl, blo);
+    transpose_8x8_epi16(br, bro);
+    for (int i = 0; i < 8; i++) {
+        buf[i]     = _mm256_inserti128_si256(_mm256_castsi128_si256(tlo[i]), blo[i], 1);
+        buf[i + 8] = _mm256_inserti128_si256(_mm256_castsi128_si256(tro[i]), bro[i], 1);
+    }
+}
+
+// Replaces AVX2 svt_lbd_fwd_txfm2d_16x16_dct_avx2 (499 SIGPROF samples, 37 stack spills).
+void svt_lbd_fwd_txfm2d_16x16_dct_avx512(int16_t* input, int32_t* coeff, uint32_t stride) {
+    __m256i       buf[16];
+    const __m256i r2 = _mm256_set1_epi16(2);
+    for (int r = 0; r < 16; r++) {
+        buf[r] = _mm256_slli_epi16(_mm256_loadu_si256((const __m256i*)(input + r * stride)), 2);
+    }
+    fdct16_x16_bit(buf, buf, cospi13_q13);
+    for (int r = 0; r < 16; r++) {
+        buf[r] = _mm256_srai_epi16(_mm256_add_epi16(buf[r], r2), 2);
+    }
+    transpose_16x16_s16_avx512(buf);
+    fdct16_x16_bit(buf, buf, cospi12_q13);
+    transpose_16x16_s16_avx512(buf);
+    for (int r = 0; r < 16; r++) {
+        _mm512_storeu_si512((__m512i*)(coeff + r * 16), _mm512_cvtepi16_epi32(buf[r]));
+    }
+}
+
 void svt_av1_fwd_txfm2d_16x16_N4_avx512(int16_t* input, int32_t* coeff, uint32_t stride, TxType tx_type, uint8_t bd) {
     if (bd != EB_EIGHT_BIT || tx_type != DCT_DCT) {
         svt_av1_fwd_txfm2d_16x16_N4_avx2(input, coeff, stride, tx_type, bd);

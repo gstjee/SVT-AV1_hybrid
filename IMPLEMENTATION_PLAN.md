@@ -1793,6 +1793,38 @@ All **6/6 SHA-256 PASS** on first compile (`--enable-avx512-tx-opt 1 --enable-cf
   4. `fdct64_x32_eo_avx512` (`1.76%`, `1,077` samples)
   5. `svt_aom_variance{64x64,32x32}_avx512` (`0.62%+0.46%` = `1.08%`) & `svt_lbd_fwd_txfm2d_16x16_dct_avx2` (`fdct16_x16_avx2`, ~`0.54%`)
 
+---
+
+## 44. `h_v2.19` — All-5 Audit (`src_var` `idiv=0`, `fdct64_x32_eo` Fusion, AVX-512 `16×16` DCT)
+
+*(Scope: Preset 5 @ 1080p, `LTO=OFF`, `PGO=OFF`, `SVT_AV1_STAGE_PROF=OFF`, `-mno-avx` untouched on `CODEC`, **TDP locked at 12W** via `intel-rapl-mmio:0` PL1/PL2=`12000000` µW, 100% bit-exact. Locked benchmark rule: **`H_10s.y4m` ONLY, Preset 5, CRF 34, `WARMUP=2`, `RUNS=6`**.)*
+
+### Audit Outcomes Across All 5 Targets (`h_v2.18` `SIGPROF` = `61,168` samples)
+1. **KEPT — `svt_aom_src_var_avx512icl` (`1,119` → `1,090`, 97.4%, 2.7% faster):**
+   - `objdump` caught **2 hardware `idiv` instructions** (`49 + 67 = 116` samples / 10.4% of `src_var`) from `rows = 64 / bw; steps = bh / rows;`. Replaced with power-of-2 ternaries/shifts in both `prep_src` (`115 → 103`) and `var_vs_prepped` (`src_var_idiv=0`).
+2. **KEPT — `fdct64_x32_eo_avx512` (`1,077` → `1,012`, 94.0%, 6.4% faster, `65` dropped):**
+   - Fused `x1[32]` directly into `x2` (even half, eliminating 2 KiB stack write + read) and `o1[8..23]` directly into `o2` (odd half) in `lowbd_fwd_txfm2d_avx512.c`.
+3. **KEPT — `svt_lbd_fwd_txfm2d_16x16_dct_avx512` (`499` → `433`, 86.8%, 15.2% faster, `66` dropped):**
+   - Replaced the AVX2 `16×16` DCT call (`highbd_fwd_txfm_AVX512.c:563`, `333 + 166 = 499` samples, 37 stack spills) with AVX-512VL `fdct16_x16_bit` (**0 stack spills**) + `transpose_16x16_s16_avx512` in `lowbd_fwd_txfm_small_avx512.c`. Note `74` samples remain in `fdct16_x16_avx2` from other callers.
+4. **REVERTED / KEPT UNTOUCHED:**
+   - `svt_aom_variance{128,64,32}x*` `_avx512vnni` bindings: `377 + 297 = 674` → `388 + 290 = 678` (flat) — reverted cleanly from `variance_avx512icl.c` and `aom_dsp_rtcd.{h,c}`.
+   - `svt_av1_convolve_2d_sr_hor_6tap_avx512vnni` (`1,092`) and `svt_sad_loop_16xh_sea_avx512` (`1,092`): confirmed hot loops are already tight and ALU/memory bound after `h_v2.14` and `h_v2.17`; left untouched.
+
+### Bit-Exact Verification & `SIGPROF` Proof (`H_10s.y4m`, Preset 5, CRF 34)
+- **6/6 SHA-256 PASS** (`H_10s` CRF 12/34/55 + `testsrc2` CRF 18/34/50; `H_10s` CRF 34 `be178d39abd6ba73498c3a24dfc5362c57c0b8a63fb73b833a148030c3440343`).
+- `lto_priv=0`, `vk_stage_prof=0`, `src_var_idiv=0`; total `SIGPROF` `61,168` → **`61,117`** (`drops=0`).
+
+### Verified 12W Benchmarks (`H_10s.y4m` only, Preset 5, CRF 34, `WARMUP=2`, `RUNS=6`)
+*(Format: new value as % of baseline, with explicit faster/slower wording.)*
+
+| Comparison | Wall Time | FPS | User CPU | Clocks / Temp |
+|---|---:|---:|---:|---|
+| **`h_v2.19_clean` vs Baseline** *(hotter run)* | `11.2250→10.3400s` (**92.12%**, **8.56% faster**) | `22.556→24.510` (**108.67%**, **8.67% faster**) | `71.75→65.06s` (**90.68%**, **9.32% faster**) | `1900→1896 MHz`, `66.6→66.4°C` |
+| **Direct H2H: `h_v2.19_clean` vs `h_v2.18`** | `10.1394→10.1390s` (**100.00%**, tie; best `10.06s`) | — | **`65.2030→65.0115s` (99.71%, 0.29% faster; won 5/6 rounds)** | PL1=PL2=`12000000` µW |
+
+- **Takeaway:** The direct 12W head-to-head proved the thermal skew in the baseline run (`66.6°C` vs `64.8°C` in `h_v2.18`) — **`h_v2.19_clean` beat `h_v2.18` on 5/6 rounds in user CPU (`99.71%`, `0.29% faster`, `0.19s` saved)** and hit **`10.06s`** best wall round (tie at `10.139s` median). All three kept changes are clean, minimal, and 100% bit-exact.
+
+
 
 
 

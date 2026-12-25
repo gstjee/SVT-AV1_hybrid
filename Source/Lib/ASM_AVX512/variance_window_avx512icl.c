@@ -107,8 +107,8 @@ static INLINE void prep_src(const uint8_t* src, int src_stride, int bw, int bh, 
                             int64_t* ss2) {
     const __m512i k80   = _mm512_set1_epi8((char)0x80);
     const __m512i zero  = _mm512_setzero_si512();
-    const int     rows  = 64 / bw;
-    const int     steps = bh / rows;
+    const int     rows  = (bw == 64) ? 1 : (bw == 32) ? 2 : 4;
+    const int     steps = (bw == 64) ? bh : (bw == 32) ? (bh >> 1) : (bh >> 2);
     __m512i       s1 = zero, s2 = zero;
     for (int i = 0; i < steps; i++) {
         const __m512i v  = load_rows64(src + i * rows * src_stride, src_stride, bw);
@@ -129,8 +129,8 @@ static INLINE uint32_t var_vs_prepped(const uint8_t* sx, int64_t ss, int64_t ss2
                                       int bw, int bh) {
     const __m512i k80   = _mm512_set1_epi8((char)0x80);
     const __m512i zero  = _mm512_setzero_si512();
-    const int     rows  = 64 / bw;
-    const int     steps = bh / rows;
+    const int     rows  = (bw == 64) ? 1 : (bw == 32) ? 2 : 4;
+    const int     steps = (bw == 64) ? bh : (bw == 32) ? (bh >> 1) : (bh >> 2);
     const int     rstep = rows * r_stride;
     __m512i       c0 = zero, r20 = zero, sr0 = zero;
     __m512i       c1 = zero, r21 = zero, sr1 = zero;

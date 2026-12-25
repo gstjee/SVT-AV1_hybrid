@@ -558,9 +558,11 @@ static void fdct16x16_avx512(const __m512i* in, __m512i* out, const int8_t bit, 
     }
 }
 
+void svt_lbd_fwd_txfm2d_16x16_dct_avx512(int16_t* input, int32_t* coeff, uint32_t stride);
+
 void svt_av1_fwd_txfm2d_16x16_avx512(int16_t* input, int32_t* coeff, uint32_t stride, TxType tx_type, uint8_t bd) {
     if (bd == EB_EIGHT_BIT && tx_type == DCT_DCT) {
-        svt_lbd_fwd_txfm2d_16x16_dct_avx2(input, coeff, stride);
+        svt_lbd_fwd_txfm2d_16x16_dct_avx512(input, coeff, stride);
         return;
     }
     __m512i       in[16], out[16];
