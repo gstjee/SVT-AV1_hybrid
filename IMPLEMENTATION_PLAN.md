@@ -1748,6 +1748,52 @@ All **6/6 SHA-256 PASS** on first compile (`--enable-avx512-tx-opt 1 --enable-cf
   4. `svt_aom_sub_pixel_variance64xh_avx512` (`1.67%`, `1,022` samples)
   5. `svt_lbd_fwd_txfm2d_16x16_dct_avx2` (`fdct16_x16_avx2`, ~`0.54%`, `37` stack spills)
 
+---
+
+## 43. `h_v2.18` — AVX-512VL-VNNI `sub_pixel_variance` + `cross_half` (`vpdpwssd` + Row Reuse)
+
+*(Scope: Preset 5 @ 1080p, `LTO=OFF`, `PGO=OFF`, `SVT_AV1_STAGE_PROF=OFF`, `-mno-avx` untouched on `CODEC`, **TDP locked at 12W** via `intel-rapl-mmio:0` PL1/PL2=`12000000` µW, 100% bit-exact. Locked benchmark rule: **`H_10s.y4m` ONLY, Preset 5, CRF 34, `WARMUP=2`, `RUNS=6`**.)*
+
+### Root-Cause Diagnostics & Warmed Tiger Lake Microbenchmarks
+- `h_v2.17` `SIGPROF` showed `variance_avx512.c` `sub_pixel_variance` kernels totaled **`2,876` samples (`4.70%`)**: `64xh` (`1,022`), `32x32` (`773`), `cross_half` (`639`), `16x16` (`442`).
+- Every loop used `2× vpmaddwd + 2× vpaddd` + redundant `vmovdqa64` copy, and `cross_half` / `16xh` / `64xh` reloaded overlapping rows every iteration.
+- Microbenchmarks (all `match=1`):
+  - **`xh64` (`cross_half` `w=64`):** `1117.5` (`cur`) → `1037.3` (`vnni_madd`) → **`898.8 cyc` (`vnni_sub` + row reuse, 80.4%, 24.3% faster)**.
+  - **`spv64_bb` (`64xh` bilin+bilin):** `774.1` (`cur`) → `798.1` (2-acc `vpdpwssd`, slower due to ZMM pressure) → **`678.5 cyc` (1-acc inline `vpdpwssd`, 87.7%, 14.1% faster)**.
+
+### Changes Completed in `h_v2.18` (`--enable-avx512-tx-opt` + `EB_CPU_FLAGS_AVX512ICL`)
+1. **New `Source/Lib/ASM_AVX512/variance_avx512icl.c`** (compiled with `-mavx512vnni`):
+   - `svt_aom_sub_pixel_variance_cross_half_avx512vnni`: shared unpacked `src`, vertical row reuse (`w=64` and `w=32`), and inline `vpdpwssd`.
+   - `svt_aom_sub_pixel_variance{64,32,16}xh_avx512vnni` (15 RTCD bindings from `128x128` down to `16x4`): 1-accumulator inline `vpdpwssd` plus vertical row reuse on `64xh`, `32xh`, and `16xh` (replaces redundant 3-row reload/refilter via `valignd`).
+2. **`Source/Lib/ASM_AVX512/CMakeLists.txt`:** added `variance_avx512icl.c` with `-mavx512vnni`.
+3. **`Source/Lib/Codec/aom_dsp_rtcd.{h,c}` & `mcomp.c`:** added `svt_aom_sub_pixel_variance_cross_half` RTCD pointer (defaults to `avx512` under `EN_AVX512_SUPPORT`) and bound all 16 `_avx512vnni` kernels inside `svt_aom_enable_avx512_tx_opt()` under `EB_CPU_FLAGS_AVX512ICL`.
+4. **`Source/API/EbSvtAv1Enc.h`:** bumped `SVT_AV1_HYBRID_VERSION` to `"h_v2.18"`; rebuilt `HybridBin/` (`lto_priv=0`, `vk_stage_prof=0`).
+
+### Bit-Exact Verification & `SIGPROF` Proof (`H_10s.y4m`, Preset 5, CRF 34)
+- **6/6 SHA-256 PASS** (`H_10s` CRF 12/34/55 + `testsrc2` CRF 18/34/50; `H_10s` CRF 34 `be178d39abd6ba73498c3a24dfc5362c57c0b8a63fb73b833a148030c3440343`).
+- **`SIGPROF` (`h_v2.17` `61,196` → `h_v2.18` `61,168` total, `drops=0`):**
+  - `sub_pixel_variance64xh`: `1,022` (`1.67%`) → **`944` (`1.54%`)** (**92.4%**, **8.3% faster**).
+  - `sub_pixel_variance32x32`: `773` (`1.26%`) → **`700` (`1.14%`)** (**90.6%**, **10.4% faster**).
+  - `sub_pixel_variance_cross_half`: `639` (`1.04%`) → **`568` (`0.93%`)** (**88.9%**, **12.5% faster**).
+  - `sub_pixel_variance16x16`: `442` (`0.72%`) → **`435` (`0.71%`)** (**98.4%**, **1.6% faster**).
+  - **Combined (`sub_pixel_variance` top 4):** `2,876` → **`2,647`** (**92.0%**, **8.7% faster**, **`229` samples dropped**).
+
+### Verified 12W Interleaved Benchmark (`H_10s.y4m` only, Preset 5, CRF 34, `WARMUP=2`, `RUNS=6`)
+*(Format: new value as % of baseline, with explicit faster/slower wording.)*
+
+| Variant | Wall Time (Base → Hyb) | FPS (Base → Hyb) | User CPU (Base → Hyb) | Clocks / Temp |
+|---|---:|---:|---:|---|
+| **`h_v2.18`** | **`11.1100→10.1450s` (91.31%, 9.51% faster)** | **`22.790→24.970` (109.57%, 9.57% faster)** | **`71.32→64.62s` (90.61%, 10.37% faster)** | `1922→1904 MHz`, `64.8→65.0°C` |
+
+- **Takeaway:** Strictly **new all-time 12W records across *every* metric (both absolute `HYB` AND % vs baseline!)** — wall **`91.31%` (`9.51% faster`, `10.12s` best round)**, FPS **`109.57%` (`9.57% faster`, `25.001 fps` best round!)**, and user CPU **`90.61%` (`10.37% faster`, `6.70s` saved; first time over `10.0%` faster at 12W, `LTO=OFF`, `PGO=OFF`, 100% bit-exact!; `64.30s` best round)**. `h_v2.18` vs `h_v2.17`: wall `10.2900→10.1450s` (**98.59%**, **1.43% faster**), FPS `24.607→24.970` (**101.48%**, **1.48% faster**), user CPU `65.07→64.62s` (**99.31%**, **0.70% faster**). One outlier rerun (`hyb r1` `10.98s → 10.12s`) handled automatically by `bench_p5_1080p.sh`.
+- **Next top targets (`h_v2.18` `SIGPROF`):**
+  1. `svt_aom_src_var_avx512icl` (`1.83%`, `1,119` samples)
+  2. `svt_sad_loop_16xh_sea_avx512` (`1.79%`, `1,092` samples)
+  3. `svt_av1_convolve_2d_sr_hor_6tap_avx512vnni` (`1.79%`, `1,092` samples)
+  4. `fdct64_x32_eo_avx512` (`1.76%`, `1,077` samples)
+  5. `svt_aom_variance{64x64,32x32}_avx512` (`0.62%+0.46%` = `1.08%`) & `svt_lbd_fwd_txfm2d_16x16_dct_avx2` (`fdct16_x16_avx2`, ~`0.54%`)
+
+
 
 
 

@@ -278,7 +278,7 @@ static AOM_FORCE_INLINE Mv first_level_check_fast(const Mv this_mv, Mv* best_mv,
         svt_av1_is_subpelmv_in_range(mv_limits, bottom_mv)) {
         const MSBuffers* ms_buffers = &var_params->ms_buffers;
         uint32_t         var[4], sse[4];
-        svt_aom_sub_pixel_variance_cross_half_avx512(svt_get_buf_from_mv(ms_buffers->ref, this_mv),
+        svt_aom_sub_pixel_variance_cross_half(svt_get_buf_from_mv(ms_buffers->ref, this_mv),
                                                      ms_buffers->ref->stride,
                                                      ms_buffers->src->buf,
                                                      ms_buffers->src->stride,

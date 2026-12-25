@@ -289,6 +289,24 @@ void svt_aom_enable_avx512_tx_opt(EbCpuFlags flags) {
         svt_aom_sad32x16x4d                            = svt_aom_sad32x16x4d_avx512;
         svt_aom_sad32x8x4d                             = svt_aom_sad32x8x4d_avx512;
     }
+    if (flags & EB_CPU_FLAGS_AVX512ICL) {
+        svt_aom_sub_pixel_variance128x128   = svt_aom_sub_pixel_variance128x128_avx512vnni;
+        svt_aom_sub_pixel_variance128x64    = svt_aom_sub_pixel_variance128x64_avx512vnni;
+        svt_aom_sub_pixel_variance64x128    = svt_aom_sub_pixel_variance64x128_avx512vnni;
+        svt_aom_sub_pixel_variance64x64     = svt_aom_sub_pixel_variance64x64_avx512vnni;
+        svt_aom_sub_pixel_variance64x32     = svt_aom_sub_pixel_variance64x32_avx512vnni;
+        svt_aom_sub_pixel_variance64x16     = svt_aom_sub_pixel_variance64x16_avx512vnni;
+        svt_aom_sub_pixel_variance32x64     = svt_aom_sub_pixel_variance32x64_avx512vnni;
+        svt_aom_sub_pixel_variance32x32     = svt_aom_sub_pixel_variance32x32_avx512vnni;
+        svt_aom_sub_pixel_variance32x16     = svt_aom_sub_pixel_variance32x16_avx512vnni;
+        svt_aom_sub_pixel_variance32x8      = svt_aom_sub_pixel_variance32x8_avx512vnni;
+        svt_aom_sub_pixel_variance16x64     = svt_aom_sub_pixel_variance16x64_avx512vnni;
+        svt_aom_sub_pixel_variance16x32     = svt_aom_sub_pixel_variance16x32_avx512vnni;
+        svt_aom_sub_pixel_variance16x16     = svt_aom_sub_pixel_variance16x16_avx512vnni;
+        svt_aom_sub_pixel_variance16x8      = svt_aom_sub_pixel_variance16x8_avx512vnni;
+        svt_aom_sub_pixel_variance16x4      = svt_aom_sub_pixel_variance16x4_avx512vnni;
+        svt_aom_sub_pixel_variance_cross_half = svt_aom_sub_pixel_variance_cross_half_avx512vnni;
+    }
     svt_release_mutex(rtcd_init_mutex);
 #else
     (void)flags;
@@ -560,6 +578,9 @@ void svt_aom_setup_rtcd_internal(EbCpuFlags flags) {
     SET_SSE2_SSSE3(svt_aom_sub_pixel_variance4x4, svt_aom_sub_pixel_variance4x4_c, svt_aom_sub_pixel_variance4x4_sse2, svt_aom_sub_pixel_variance4x4_ssse3);
     SET_SSE2_SSSE3(svt_aom_sub_pixel_variance4x8, svt_aom_sub_pixel_variance4x8_c, svt_aom_sub_pixel_variance4x8_sse2, svt_aom_sub_pixel_variance4x8_ssse3);
     SET_SSE2_SSSE3_AVX2_AVX512(svt_aom_sub_pixel_variance64x128, svt_aom_sub_pixel_variance64x128_c, svt_aom_sub_pixel_variance64x128_sse2, svt_aom_sub_pixel_variance64x128_ssse3, svt_aom_sub_pixel_variance64x128_avx2, svt_aom_sub_pixel_variance64x128_avx512);
+#if EN_AVX512_SUPPORT
+    svt_aom_sub_pixel_variance_cross_half = svt_aom_sub_pixel_variance_cross_half_avx512;
+#endif
     SET_SSE2_SSSE3(svt_aom_sub_pixel_variance64x16, svt_aom_sub_pixel_variance64x16_c, svt_aom_sub_pixel_variance64x16_sse2, svt_aom_sub_pixel_variance64x16_ssse3);
     SET_SSE2_SSSE3_AVX2_AVX512(svt_aom_sub_pixel_variance64x32, svt_aom_sub_pixel_variance64x32_c, svt_aom_sub_pixel_variance64x32_sse2, svt_aom_sub_pixel_variance64x32_ssse3, svt_aom_sub_pixel_variance64x32_avx2, svt_aom_sub_pixel_variance64x32_avx512);
     SET_SSE2_SSSE3_AVX2_AVX512(svt_aom_sub_pixel_variance64x64, svt_aom_sub_pixel_variance64x64_c, svt_aom_sub_pixel_variance64x64_sse2, svt_aom_sub_pixel_variance64x64_ssse3, svt_aom_sub_pixel_variance64x64_avx2, svt_aom_sub_pixel_variance64x64_avx512);
