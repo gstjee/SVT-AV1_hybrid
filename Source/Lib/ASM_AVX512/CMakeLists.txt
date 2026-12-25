@@ -66,6 +66,7 @@ set(all_files
     jnt_convolve_avx512.c
     pickrst_avx512.c
     pic_operators_intrin_avx512.c
+    spatial_dist_avx512icl.c
     synonyms_avx512.h
     temporal_filtering_avx512.c
     transpose_avx512.h
@@ -76,7 +77,7 @@ set(all_files
     )
 
 if(NOT MSVC OR CMAKE_C_COMPILER_ID STREQUAL "Clang")
-    set_source_files_properties(variance_window_avx512icl.c filterintra_avx512icl.c convolve_2d_avx512icl.c jnt_convolve_2d_avx512icl.c PROPERTIES COMPILE_OPTIONS "-mavx512vnni")
+    set_source_files_properties(variance_window_avx512icl.c filterintra_avx512icl.c convolve_2d_avx512icl.c jnt_convolve_2d_avx512icl.c spatial_dist_avx512icl.c PROPERTIES COMPILE_OPTIONS "-mavx512vnni")
 endif()
 
 add_library(ASM_AVX512 OBJECT ${all_files})

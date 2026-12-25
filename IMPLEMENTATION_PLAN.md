@@ -1672,6 +1672,45 @@ All **6/6 SHA-256 PASS** on first compile (`--enable-avx512-tx-opt 1 --enable-cf
   4. `svt_spatial_full_distortion_kernel_avx512` (`1.74%`, `1,069` samples — currently 256-bit `ymm` `vpmovzxbw`+`vpmaddwd`)
   5. `svt_lbd_fwd_txfm2d_16x16_dct_avx2` (`fdct16_x16_avx2`, `~0.54%`, `37` stack spills)
 
+---
+
+## 41. `h_v2.16` — AVX-512VL-VNNI `svt_spatial_full_distortion_kernel_avx512vnni` (`vpdpwssd`)
+
+*(Scope: Preset 5 @ 1080p, `LTO=OFF`, `PGO=OFF`, `SVT_AV1_STAGE_PROF=OFF`, `-mno-avx` untouched on `CODEC`, **TDP locked at 12W** via `intel-rapl-mmio:0` PL1/PL2=`12000000` µW, 100% bit-exact. Locked benchmark rule: **`H_10s.y4m` ONLY, Preset 5, CRF 34, `WARMUP=2`, `RUNS=6`**.)*
+
+### Root-Cause Diagnostics & Warmed Tiger Lake Microbenchmarks
+- `h_v2.15` `SIGPROF` showed `svt_spatial_full_distortion_kernel_avx512` at **`1,069` samples (`1.74%`)**:
+  - `w=32` (`286`, `26.8%`): used 256-bit `ymm` (`vpmaxub/minub/subb/unpacklo/unpackhi/2×vpmaddwd/2×vpaddd`, 9 insns/row).
+  - `w=16` (`198`, `18.5%`): used 256-bit `ymm` 1 row/iter with a redundant `vmovdqa ymm2, ymm0`.
+  - `w=64` (`199`, `18.6%`): used `zmm` with `2×vpmaddwd + 2×vpaddd` (10 insns/row).
+- Microbenchmarks (all `match=1`, inline `vpdpwssd` avoiding GCC's redundant `vmovdqa32` copies):
+  - **`w=64×64`:** `290.2 → 248.9 cyc` (**85.8%**, **16.6% faster** with `max/min/sub/unpack` + 2× unroll; beat `cvtepu8` `281.0 cyc`).
+  - **`w=32×32`:** `102.1 → 73.2 cyc` (**71.7%**, **39.5% faster** with `zmm` `cvtepu8` 2× unroll; beat `mm` `95.9 cyc`).
+  - **`w=16×16`:** `39.1 → 28.0 cyc` (**71.6%**, **39.6% faster** with `zmm` `cvtepu8` 2 rows/iter).
+
+### Changes Completed in `h_v2.16` (`--enable-avx512-tx-opt` + `EB_CPU_FLAGS_AVX512ICL`)
+1. **New `Source/Lib/ASM_AVX512/spatial_dist_avx512icl.c`** (compiled with `-mavx512vnni`):
+   - `svt_spatial_full_distortion_kernel_avx512vnni`: handles `w=64, 32, 16, 128, 96, 8` with inline `vpdpwssd` (exact, overflow-free for `area_width <= 128`, `area_height <= 128`, max lane `33.3M << INT32_MAX`); falls back cleanly to `svt_spatial_full_distortion_kernel_avx512` for rare leftover widths (`12/20/24/28`) or `w > 128` / `h > 128`.
+2. **`Source/Lib/ASM_AVX512/CMakeLists.txt`:** added `spatial_dist_avx512icl.c` with `-mavx512vnni`.
+3. **`Source/Lib/Codec/common_dsp_rtcd.{h,c}`:** declared and bound `svt_spatial_full_distortion_kernel = svt_spatial_full_distortion_kernel_avx512vnni` inside `svt_aom_enable_common_avx512_tx_opt()` under `EB_CPU_FLAGS_AVX512ICL`.
+4. **`Source/API/EbSvtAv1Enc.h`:** bumped `SVT_AV1_HYBRID_VERSION` to `"h_v2.16"`; rebuilt `HybridBin/` (`lto_priv=0`, `vk_stage_prof=0`).
+
+### Bit-Exact Verification & `SIGPROF` Proof (`H_10s.y4m`, Preset 5, CRF 34)
+- **6/6 SHA-256 PASS** (`H_10s` CRF 12/34/55 + `testsrc2` CRF 18/34/50; `H_10s` CRF 34 `be178d39abd6ba73498c3a24dfc5362c57c0b8a63fb73b833a148030c3440343`).
+- **`SIGPROF` (`h_v2.15` `61,475` → `h_v2.16` `61,383` total, `drops=0`, `92` fewer total):**
+  - `svt_spatial_full_distortion_kernel`: `1,069` (`1.74%`, #4) → **`853` (`1.39%`, #11)** (**79.8%** of prior, **25.3% faster**, **`216` samples dropped**; `avx512` fallback dropped out of top 60).
+
+### Verified 12W Interleaved Benchmark (`H_10s.y4m` only, Preset 5, CRF 34, `WARMUP=2`, `RUNS=6`)
+*(Format: new value as % of baseline, with explicit faster/slower wording.)*
+
+| Variant | Wall Time (Base → Hyb) | FPS (Base → Hyb) | User CPU (Base → Hyb) | Clocks / Temp |
+|---|---:|---:|---:|---|
+| **`h_v2.16`** | **`11.0450→10.2250s` (92.58%, 8.02% faster)** | **`22.905→24.794` (108.25%, 8.25% faster)** | **`71.18→65.04s` (91.37%, 9.44% faster)** | `1892→1900 MHz`, `64.6→64.5°C` |
+
+- **Takeaway:** Strictly **new all-time fastest absolute 12W `HYB` medians across every metric** AND **new all-time best user CPU % vs baseline (`91.37%`, `9.44% faster`, `6.14s` saved, beating `h_v2.13`'s `91.45%`)** — best round hit **`10.13s` / `24.972 fps` / `64.83s` user CPU** (first time under `65.0s`!). `h_v2.16` vs `h_v2.15`: wall `10.3300→10.2250s` (**98.98%**, **1.03% faster**), FPS `24.590→24.794` (**100.83%**, **0.83% faster**), user CPU `65.39→65.04s` (**99.46%**, **0.54% faster**). Zero outliers across all 6 rounds.
+- **Next top target (`h_v2.17`):** `svt_sad_loop_16xh_sea_avx512` (`1.94%`, `1,190` samples, #3 overall) — `objdump` already caught GCC scalar byte-packing for `sums[4]` (`~155` samples, trivially replaced with `_mm_sad_epu8`) plus 2 redundant `vmovdqa64` copies in `sad_16_pre_avx512` / `sad_16_sw8_avx512`.
+
+
 
 
 

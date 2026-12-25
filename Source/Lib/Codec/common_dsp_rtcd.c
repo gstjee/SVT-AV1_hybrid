@@ -2391,6 +2391,7 @@ void svt_aom_enable_common_avx512_tx_opt(EbCpuFlags flags) {
         svt_av1_jnt_convolve_2d = svt_av1_jnt_convolve_2d_avx512vnni;
         svt_av1_convolve_x_sr = svt_av1_convolve_x_sr_avx512vnni;
         svt_av1_jnt_convolve_x = svt_av1_jnt_convolve_x_avx512vnni;
+        svt_spatial_full_distortion_kernel = svt_spatial_full_distortion_kernel_avx512vnni;
     }
     svt_release_mutex(common_rtcd_init_mutex);
 #else
