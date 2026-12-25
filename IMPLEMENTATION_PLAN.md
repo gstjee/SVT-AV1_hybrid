@@ -1710,6 +1710,45 @@ All **6/6 SHA-256 PASS** on first compile (`--enable-avx512-tx-opt 1 --enable-cf
 - **Takeaway:** Strictly **new all-time fastest absolute 12W `HYB` medians across every metric** AND **new all-time best user CPU % vs baseline (`91.37%`, `9.44% faster`, `6.14s` saved, beating `h_v2.13`'s `91.45%`)** — best round hit **`10.13s` / `24.972 fps` / `64.83s` user CPU** (first time under `65.0s`!). `h_v2.16` vs `h_v2.15`: wall `10.3300→10.2250s` (**98.98%**, **1.03% faster**), FPS `24.590→24.794` (**100.83%**, **0.83% faster**), user CPU `65.39→65.04s` (**99.46%**, **0.54% faster**). Zero outliers across all 6 rounds.
 - **Next top target (`h_v2.17`):** `svt_sad_loop_16xh_sea_avx512` (`1.94%`, `1,190` samples, #3 overall) — `objdump` already caught GCC scalar byte-packing for `sums[4]` (`~155` samples, trivially replaced with `_mm_sad_epu8`) plus 2 redundant `vmovdqa64` copies in `sad_16_pre_avx512` / `sad_16_sw8_avx512`.
 
+---
+
+## 42. `h_v2.17` — `svt_sad_loop_16xh_sea_avx512` (`_mm_sad_epu8` Sub-Block Sums + Split Accumulators)
+
+*(Scope: Preset 5 @ 1080p, `LTO=OFF`, `PGO=OFF`, `SVT_AV1_STAGE_PROF=OFF`, `-mno-avx` untouched on `CODEC`, **TDP locked at 12W** via `intel-rapl-mmio:0` PL1/PL2=`12000000` µW, 100% bit-exact. Locked benchmark rule: **`H_10s.y4m` ONLY, Preset 5, CRF 34, `WARMUP=2`, `RUNS=6`**.)*
+
+### Root-Cause Diagnostics
+- `h_v2.16` `SIGPROF` showed `svt_sad_loop_16xh_sea_avx512` at **`1,190` samples (`1.94%`, #3 overall)**:
+  - `objdump` revealed GCC mis-vectorized the `sums[4]` scalar nested loop (`compute_sad_intrin_avx512.c:2036-2041`) into 16 scalar byte loads (`mov al`, `mov ah`), 8 `vmovd`, 8 `vpmovzxbd`, 8 `vpaddd`, and a stack round-trip per row (`155` samples).
+  - `sad_16_pre_avx512` and `sad_16_sw8_avx512` had single serial accumulator chains with redundant `vmovdqa64` copies (`30` and `28` samples).
+
+### Changes Completed in `h_v2.17` (`Source/Lib/ASM_AVX512/compute_sad_intrin_avx512.c`)
+1. **`svt_sad_loop_16xh_sea_avx512` `sums[4]`:** replaced scalar nested loop with `_mm_sad_epu8` + `_mm_add_epi64` (`top`/`bot`, 2 instructions/row, zero `sums[4]` stack array).
+2. **`sad_16_pre_avx512`:** split into two independent accumulators (`s0`, `s1`) with inline `vpaddusw` (exact, non-saturating for `height <= 16`).
+3. **`sad_16_sw8_avx512`:** 2×-unrolled loop with two independent accumulators (`a0`, `a1`) and inline `vpaddw` (verified zero redundant `vmovdqa64` copies in `objdump`).
+4. **`Source/API/EbSvtAv1Enc.h`:** bumped `SVT_AV1_HYBRID_VERSION` to `"h_v2.17"`; rebuilt `HybridBin/` (`lto_priv=0`, `vk_stage_prof=0`).
+
+### Bit-Exact Verification & `SIGPROF` Proof (`H_10s.y4m`, Preset 5, CRF 34)
+- **6/6 SHA-256 PASS** (`H_10s` CRF 12/34/55 + `testsrc2` CRF 18/34/50; `H_10s` CRF 34 `be178d39abd6ba73498c3a24dfc5362c57c0b8a63fb73b833a148030c3440343`).
+- **`SIGPROF` (`h_v2.16` `61,383` → `h_v2.17` `61,196` total, `drops=0`, `187` fewer total):**
+  - `svt_sad_loop_16xh_sea_avx512`: `1,190` (`1.94%`) → **`1,121` (`1.83%`)** (**94.2%** of prior, **6.2% faster**, `69` samples dropped).
+  - `sums[4]` region alone: `155` → **`34`** (**21.9%** of prior, **4.56× faster**, `121` samples dropped).
+
+### Verified 12W Interleaved Benchmark (`H_10s.y4m` only, Preset 5, CRF 34, `WARMUP=2`, `RUNS=6`)
+*(Format: new value as % of baseline, with explicit faster/slower wording.)*
+
+| Variant | Wall Time (Base → Hyb) | FPS (Base → Hyb) | User CPU (Base → Hyb) | Clocks / Temp |
+|---|---:|---:|---:|---|
+| **`h_v2.17`** | **`11.2450→10.2900s` (91.51%, 9.28% faster)** | **`22.530→24.607` (109.22%, 9.22% faster)** | **`71.54→65.07s` (90.96%, 9.94% faster)** | `1895→1917 MHz`, `64.9→64.8°C` |
+
+- **Takeaway:** Strictly **new all-time 12W % records vs baseline on every single metric** — wall **`91.51%` (`9.28% faster`)**, FPS **`109.22%` (`9.22% faster`)**, and user CPU **`90.96%` (`9.94% faster`, `6.47s` saved; first time below `91.0%` of baseline!)**; best round user CPU **`64.67s`**. Zero outliers across all 6 rounds (`64.9→64.8°C`).
+- **Next top targets (`h_v2.17` `SIGPROF`):**
+  1. `svt_av1_convolve_2d_sr_hor_6tap_avx512vnni` (`1.81%`, `1,110` samples)
+  2. `svt_aom_src_var_avx512icl` (`1.81%`, `1,108` samples)
+  3. `fdct64_x32_eo_avx512` (`1.79%`, `1,098` samples)
+  4. `svt_aom_sub_pixel_variance64xh_avx512` (`1.67%`, `1,022` samples)
+  5. `svt_lbd_fwd_txfm2d_16x16_dct_avx2` (`fdct16_x16_avx2`, ~`0.54%`, `37` stack spills)
+
+
 
 
 

@@ -805,18 +805,25 @@ static INLINE void prep_src_16_avx512(const uint8_t* src, const uint32_t src_str
 // sad_loop_kernel_16_avx512() over a whole block with prepared source rows (height <= 16).
 static INLINE __m512i sad_16_pre_avx512(const __m512i ss[8][4], const uint8_t* src_last, const uint8_t* ref,
                                         const uint32_t ref_stride, const uint32_t height) {
-    __m512i sum = _mm512_setzero_si512();
+    __m512i s0 = _mm512_setzero_si512(), s1 = _mm512_setzero_si512();
     for (uint32_t i = 0; i < height / 2; i++, ref += 2 * ref_stride) {
         const __m256i r0  = _mm256_loadu_si256((__m256i*)ref);
         const __m256i r1  = _mm256_loadu_si256((__m256i*)(ref + ref_stride));
         const __m512i r   = _mm512_inserti64x4(_mm512_castsi256_si512(r0), r1, 1);
         const __m512i rr0 = _mm512_permutexvar_epi64(_mm512_setr_epi64(0, 1, 1, 2, 4, 5, 5, 6), r);
         const __m512i rr1 = _mm512_permutexvar_epi64(_mm512_setr_epi64(1, 2, 2, 3, 5, 6, 6, 7), r);
-        sum               = _mm512_adds_epu16(sum, _mm512_dbsad_epu8(ss[i][0], rr0, 0x94));
-        sum               = _mm512_adds_epu16(sum, _mm512_dbsad_epu8(ss[i][1], rr0, 0xE9));
-        sum               = _mm512_adds_epu16(sum, _mm512_dbsad_epu8(ss[i][2], rr1, 0x94));
-        sum               = _mm512_adds_epu16(sum, _mm512_dbsad_epu8(ss[i][3], rr1, 0xE9));
+        const __m512i d0  = _mm512_dbsad_epu8(ss[i][0], rr0, 0x94);
+        const __m512i d1  = _mm512_dbsad_epu8(ss[i][1], rr0, 0xE9);
+        const __m512i d2  = _mm512_dbsad_epu8(ss[i][2], rr1, 0x94);
+        const __m512i d3  = _mm512_dbsad_epu8(ss[i][3], rr1, 0xE9);
+        __asm__("vpaddusw %[d0], %[s0], %[s0]\n\t"
+                "vpaddusw %[d1], %[s1], %[s1]\n\t"
+                "vpaddusw %[d2], %[s0], %[s0]\n\t"
+                "vpaddusw %[d3], %[s1], %[s1]"
+                : [s0] "+v"(s0), [s1] "+v"(s1)
+                : [d0] "v"(d0), [d1] "v"(d1), [d2] "v"(d2), [d3] "v"(d3));
     }
+    __m512i sum = _mm512_adds_epu16(s0, s1);
     if (height & 1) {
         sad_loop_kernel_16_oneline_avx512(src_last, ref, &sum);
     }
@@ -1995,11 +2002,23 @@ static INLINE void prep_src_16_sw8_avx512(const uint8_t* src, const uint32_t src
 static INLINE __m128i sad_16_sw8_avx512(const __m512i ss[16], const uint8_t* ref, const uint32_t ref_stride,
                                         const uint32_t height) {
     const __m512i idx = _mm512_setr_epi32(0, 1, 2, 2, 1, 2, 3, 3, 2, 3, 4, 4, 3, 4, 5, 5);
-    __m512i       a   = _mm512_setzero_si512();
-    for (uint32_t i = 0; i < height; i++, ref += ref_stride) {
-        const __m512i r = _mm512_castsi256_si512(_mm256_maskz_loadu_epi32(0x3F, ref));
-        a               = _mm512_add_epi16(a, _mm512_dbsad_epu8(ss[i], _mm512_permutexvar_epi32(idx, r), 0x94));
+    __m512i       a0 = _mm512_setzero_si512(), a1 = _mm512_setzero_si512();
+    uint32_t      i = 0;
+    for (; i + 1 < height; i += 2, ref += 2 * ref_stride) {
+        const __m512i r0 = _mm512_castsi256_si512(_mm256_maskz_loadu_epi32(0x3F, ref));
+        const __m512i r1 = _mm512_castsi256_si512(_mm256_maskz_loadu_epi32(0x3F, ref + ref_stride));
+        const __m512i d0 = _mm512_dbsad_epu8(ss[i], _mm512_permutexvar_epi32(idx, r0), 0x94);
+        const __m512i d1 = _mm512_dbsad_epu8(ss[i + 1], _mm512_permutexvar_epi32(idx, r1), 0x94);
+        __asm__("vpaddw %[d0], %[a0], %[a0]\n\t"
+                "vpaddw %[d1], %[a1], %[a1]"
+                : [a0] "+v"(a0), [a1] "+v"(a1)
+                : [d0] "v"(d0), [d1] "v"(d1));
     }
+    if (i < height) {
+        const __m512i r = _mm512_castsi256_si512(_mm256_maskz_loadu_epi32(0x3F, ref));
+        a0              = _mm512_add_epi16(a0, _mm512_dbsad_epu8(ss[i], _mm512_permutexvar_epi32(idx, r), 0x94));
+    }
+    const __m512i a = _mm512_add_epi16(a0, a1);
     const __m256i t = _mm256_add_epi16(_mm512_castsi512_si256(a), _mm512_extracti64x4_epi64(a, 1));
     return _mm_add_epi16(_mm256_castsi256_si128(t), _mm256_extracti128_si256(t, 1));
 }
@@ -2033,17 +2052,22 @@ void svt_sad_loop_16xh_sea_avx512(const uint8_t* src, uint32_t src_stride, const
                                   uint32_t height, const uint16_t* sea, uint32_t sea_bl, uint64_t* best_sad,
                                   int16_t* x_search_center, int16_t* y_search_center, uint32_t src_stride_raw,
                                   uint8_t skip_search_line, int16_t search_area_width, int16_t search_area_height) {
-    int sums[4] = {0};
-    for (uint32_t r = 0; r < height; r++) {
-        for (int c = 0; c < 16; c++) {
-            sums[(r >= height / 2) * 2 + (c >= 8)] += src[r * src_stride + c];
-        }
+    // 2x2 sub-block sums via vpsadbw (eliminates GCC's 16-byte scalar packing loop & sums[4] stack array/canary).
+    const __m128i  z128 = _mm_setzero_si128();
+    const uint32_t h2   = height / 2;
+    const uint8_t* sp0  = src;
+    __m128i        top = z128, bot = z128;
+    for (uint32_t r = 0; r < h2; r++, sp0 += src_stride) {
+        top = _mm_add_epi64(top, _mm_sad_epu8(_mm_loadu_si128((const __m128i*)sp0), z128));
+    }
+    for (uint32_t r = h2; r < height; r++, sp0 += src_stride) {
+        bot = _mm_add_epi64(bot, _mm_sad_epu8(_mm_loadu_si128((const __m128i*)sp0), z128));
     }
     const __m256i s[4] = {
-        _mm256_set1_epi16((short)sums[0]),
-        _mm256_set1_epi16((short)sums[1]),
-        _mm256_set1_epi16((short)sums[2]),
-        _mm256_set1_epi16((short)sums[3]),
+        _mm256_set1_epi16((short)_mm_extract_epi16(top, 0)),
+        _mm256_set1_epi16((short)_mm_extract_epi16(top, 4)),
+        _mm256_set1_epi16((short)_mm_extract_epi16(bot, 0)),
+        _mm256_set1_epi16((short)_mm_extract_epi16(bot, 4)),
     };
     uint32_t best_s = 0xffffff;
     int32_t  best_x = *x_search_center, best_y = *y_search_center;
