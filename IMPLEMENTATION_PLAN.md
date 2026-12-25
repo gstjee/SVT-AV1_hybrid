@@ -1513,6 +1513,36 @@ All **6/6 SHA-256 PASS** on first compile (`--enable-avx512-tx-opt 1 --enable-cf
 - **Takeaway:** Strictly **new all-time 12W records across the board** — user CPU **`92.27%` (`8.37% faster`, `5.55s` saved)**, FPS **`107.39%` (`7.39% faster`)**, wall **`93.24%` (`7.25% faster`)**.
 - **Next top untouched AVX2 → AVX-512 targets (`h_v2.11` `SIGPROF`):** **`svt_av1_fwd_txfm2d_16x16_N4_sub_dct_avx2` (`1.77%`, #5 overall!)** and **`cdef_8xn_native_s1` (`1.52%`, #9 overall, + `4xn_8_native_avx2` `0.55%` = `2.07%`)**.
 
+---
+
+## 37. `h_v2.12` — Pruned AVX-512 `svt_av1_fwd_txfm2d_16x16_N4_sub_dct` & `16x16_N4`
+
+*(Scope: Preset 5 @ 1080p, `LTO=OFF`, `PGO=OFF`, `SVT_AV1_STAGE_PROF=OFF`, `-mno-avx` untouched on `CODEC`, **TDP locked at 12W** via `intel-rapl-mmio:0` PL1/PL2=`12000000` µW, 100% bit-exact. Locked benchmark rule: **`H_10s.y4m` ONLY, Preset 5, CRF 34, `WARMUP=2`, `RUNS=6`**.)*
+
+### Changes Completed in `h_v2.12` (`--enable-avx512-tx-opt`)
+1. **`Source/Lib/ASM_AVX512/lowbd_fwd_txfm_small_avx512.c`:**
+   - Added pruned `fdct16_x16_n4_bit` (fixed missing `x3[10]`/`x3[13]` butterfly inputs before build verification) and `fdct16_x8_n4_bit` computing only outputs `0..3`.
+   - Added 4-lane (low 64-bit) row-pass butterflies `btf_x4_both` and `btf_x4_one` (dropping unused lanes `4..7` and discarded outputs: `vpmaddwd` `32 → 24`, `vpunpckhwd` `16 → 10`, `rsp_refs = 0`, function size `0x8b7 → 0x78f` B vs AVX2's `0x9df` B / `27` `vpmulld` / `34` `rsp_refs`).
+   - Added `transpose_4x8_to_8x4_epi16` and `svt_av1_fwd_txfm2d_16x16_N4_sub_dct_avx512` (pointer-increment `src`/`pred` row loads, residual formed in registers as `int16_t << 2`, single 64 B `_mm512_storeu_si512(_mm512_zextsi128_si512(...))` per row for rows `0..3`, leaving rows `4..15` untouched per caller contract).
+   - Upgraded existing `svt_av1_fwd_txfm2d_16x16_N4_avx512` to reuse the pruned `fdct16_x16_n4_bit`, `fdct16_x8_n4_bit`, `transpose_4x8_to_8x4_epi16`, and single 64 B stores.
+2. **`Source/Lib/Codec/aom_dsp_rtcd.{h,c}`:** declared and bound `svt_av1_fwd_txfm2d_16x16_N4_sub_dct = svt_av1_fwd_txfm2d_16x16_N4_sub_dct_avx512` inside `svt_aom_enable_avx512_tx_opt()`.
+3. **`Source/API/EbSvtAv1Enc.h`:** bumped `SVT_AV1_HYBRID_VERSION` to `"h_v2.12"`; rebuilt `HybridBin/` (`lto_priv=0`, `vk_stage_prof=0`).
+
+### Bit-Exact Verification & `SIGPROF` Proof (`H_10s.y4m`, Preset 5, CRF 34)
+- **6/6 SHA-256 PASS** (`H_10s` CRF 12/34/55 + `testsrc2` CRF 18/34/50; `H_10s` CRF 34 default keyint `be178d39abd6ba73498c3a24dfc5362c57c0b8a63fb73b833a148030c3440343`).
+- **`SIGPROF` (`h_v2.11` `63,561` → `h_v2.12` v1 `63,086` → `h_v2.12` v2 `62,319` samples):**
+  - `svt_av1_fwd_txfm2d_16x16_N4_sub_dct`: `1,128` (`1.77%`, `avx2`) → `1,022` (`1.62%`, v1, **90.6%** of prior, **10.4% faster**) → **`912` (`1.46%`, v2, 80.9% of prior, 23.7% faster, `216` samples dropped)**.
+
+### Verified 12W Interleaved Benchmark (`H_10s.y4m` only, Preset 5, CRF 34, `WARMUP=2`, `RUNS=6`)
+*(Format: new value as % of baseline, with explicit faster/slower wording.)*
+
+| Variant | Wall Time (Base → Hyb) | FPS (Base → Hyb) | User CPU (Base → Hyb) | Clocks / Temp |
+|---|---:|---:|---:|---|
+| **`h_v2.12`** | **`11.3100→10.4500s` (92.40%, 8.23% faster)** | **`22.397→24.222` (108.15%, 8.15% faster)** | **`71.88→66.07s` (91.91%, 8.80% faster)** | `1889→1900 MHz`, `67.7→67.8°C` |
+
+- **Takeaway:** Strictly **new all-time 12W records across every metric** — wall **`92.40%` (`8.23% faster`, `0.860s` saved)**, FPS **`108.15%` (`8.15% faster`)**, user CPU **`91.91%` (`8.80% faster`, `5.815s` saved; first time below `92%` of baseline!)**, 6/6 rounds faster, 0 outliers, matched clocks & temp.
+- **Next top untouched AVX2 → AVX-512 target (`h_v2.12` `SIGPROF`):** **CDEF 8-bit (`cdef_8xn_native_s1` `1.51%`, `942` samples + `svt_av1_cdef_filter_block_4xn_8_native_avx2` `0.56%`, `346` samples = `2.07%`, completely untouched in `cdef_filter_block_avx2.c`)** — maps cleanly to a loop-free single-ZMM (`64 B` = full 8×8 block) AVX-512BW kernel.
+
 
 
 
