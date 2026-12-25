@@ -1618,6 +1618,15 @@ All **6/6 SHA-256 PASS** on first compile (`--enable-avx512-tx-opt 1 --enable-cf
 | **`h_v2.14`** | `11.1150→10.3650s` (**93.25%**, **7.24% faster**) | `22.757→24.467` (**107.51%**, **7.51% faster**) | `71.55→65.55s` (**91.61%**, **9.15% faster**) | `1885→1880 MHz`, `65.6→65.4°C` |
 
 - **Takeaway:** **New all-time fastest absolute 12W `HYB` medians** — **`10.3650s` wall (`10.25s` best round!)**, **`24.467 fps` (`24.730 fps` best round!)**, **`65.55s` user CPU** (down `0.10s` below `h_v2.13`'s `65.65s`, **`6.00s` saved** vs baseline). Baseline ran cooler (`65.6°C` vs `66.6°C` in `h_v2.13`), yielding a lower baseline median (`11.1150s` vs `11.3700s`). One outlier rerun (`base r4` `12.24s → 11.44s`) handled automatically by `bench_p5_1080p.sh`.
+
+### Wrapper/Canary Cleanup Follow-Up (Direct 12W Head-to-Head vs `h_v2.13`)
+- Found `h_v2.14` initial wrapper triggered a stack canary (`fs:0x28`, `ConvolveParams cp = *conv_params;`) and callee-saved pushes (`89` `SIGPROF` samples combined). Moving `y==2` tails inline removed the canary (`canary=0`), but GCC still emitted 106 B stack-arg self-copies.
+- Replaced both top-level dispatchers in `convolve_2d_avx512icl.c` with **28 B, 7-instruction asm tail-call trampolines** (`0` push, `0` stack, `0` canary, direct `jmp`) forwarding to `static __attribute__((noinline, noclone, used))` 11-arg helpers. **6/6 SHA-256 PASS.**
+- Wrapper `SIGPROF` samples dropped **`89 → 39` (`43.8%` of prior, `128.2%` faster)**: `convolve_x_sr_avx512vnni` `62 → 26`, `jnt_convolve_x_avx512vnni` `27 → 13`. Total `SIGPROF`: `62,107` (`h_v2.13`) → `61,752` (`99.43%`, `355` fewer); `hor_6tap` `1,101 → 1,054` (**95.7%**, **4.5% faster**).
+- Direct 12W head-to-head (`H_10s.y4m` P5 CRF 34, `WARMUP=2`, `RUNS=6`, PL1=PL2=`12000000` µW):
+  - Initial `h_v2.14` vs `h_v2.13`: wall `10.1050 → 10.0550s` (**99.51%**, **0.50% faster**), user CPU `65.005 → 65.095s` (**100.14%**, **0.14% slower**).
+  - Canary-free C wrapper (`h_v2.14c`) vs `h_v2.13`: wall `10.1550 → 10.1250s` (**99.70%**, **0.30% faster**), FPS `24.910 → 25.003` (**100.38%**, **0.38% faster**), user CPU `65.230 → 65.230s` (**100.00%**, tie).
+  - **28 B asm trampoline (`h_v2.14t`) vs `h_v2.13`:** wall `10.1900 → 10.2200s` (**100.29%**, **0.29% slower**), FPS `24.831 → 24.758` (**99.70%**, **0.30% slower**), **user CPU `65.595 → 65.450s` (99.78%, 0.22% faster; beat `h_v2.13` on 4/6 rounds)**.
 - **Next top targets:** `svt_lbd_fwd_txfm2d_16x16_dct_avx2` (`fdct16_x16_avx2`, `37` stack spills, `0.54%`), `svt_aom_src_var_avx512icl` (`2.03%`), `svt_sad_loop_16xh_sea_avx512` (`1.93%`), `fdct64_x32_eo_avx512` (`1.75%`), `svt_spatial_full_distortion_kernel_avx512` (`1.67%`).
 
 
