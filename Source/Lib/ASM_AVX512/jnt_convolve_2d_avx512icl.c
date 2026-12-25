@@ -34,12 +34,12 @@
 void svt_av1_convolve_2d_sr_hor_2tap_avx512(const uint8_t* const src, const int32_t src_stride, const int32_t w,
                                             const int32_t h, const InterpFilterParams* const filter_params_x,
                                             const int32_t subpel_x_q4, int16_t* const im_block);
-void svt_av1_convolve_2d_sr_hor_6tap_avx512(const uint8_t* const src, const int32_t src_stride, const int32_t w,
-                                            const int32_t h, const InterpFilterParams* const filter_params_x,
-                                            const int32_t subpel_x_q4, int16_t* const im_block);
-void svt_av1_convolve_2d_sr_hor_8tap_avx512(const uint8_t* const src, const int32_t src_stride, const int32_t w,
-                                            const int32_t h, const InterpFilterParams* const filter_params_x,
-                                            const int32_t subpel_x_q4, int16_t* const im_block);
+void svt_av1_convolve_2d_sr_hor_6tap_avx512vnni(const uint8_t* const src, const int32_t src_stride, const int32_t w,
+                                                const int32_t h, const InterpFilterParams* const filter_params_x,
+                                                const int32_t subpel_x_q4, int16_t* const im_block);
+void svt_av1_convolve_2d_sr_hor_8tap_avx512vnni(const uint8_t* const src, const int32_t src_stride, const int32_t w,
+                                                const int32_t h, const InterpFilterParams* const filter_params_x,
+                                                const int32_t subpel_x_q4, int16_t* const im_block);
 
 static INLINE __m512i jnt_conv16_6tap_vnni(const __m512i ss[3], const __m512i c[3], const __m512i rnd) {
     __m512i acc = _mm512_dpwssd_epi32(rnd, ss[0], c[0]);
@@ -645,9 +645,9 @@ void svt_av1_jnt_convolve_2d_avx512vnni(const uint8_t* src, int32_t src_stride, 
 
     const int32_t hh = h + tap_y - (w >= 64);
     if (tap_x == 6) {
-        svt_av1_convolve_2d_sr_hor_6tap_avx512(src_ptr, src_stride, w, hh, filter_params_x, subpel_x_q4, im_block);
+        svt_av1_convolve_2d_sr_hor_6tap_avx512vnni(src_ptr, src_stride, w, hh, filter_params_x, subpel_x_q4, im_block);
     } else if (tap_x == 8) {
-        svt_av1_convolve_2d_sr_hor_8tap_avx512(src_ptr, src_stride, w, hh, filter_params_x, subpel_x_q4, im_block);
+        svt_av1_convolve_2d_sr_hor_8tap_avx512vnni(src_ptr, src_stride, w, hh, filter_params_x, subpel_x_q4, im_block);
     } else {
         svt_av1_convolve_2d_sr_hor_2tap_avx512(src_ptr, src_stride, w, hh, filter_params_x, subpel_x_q4, im_block);
     }

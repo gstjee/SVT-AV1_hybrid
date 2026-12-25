@@ -1472,6 +1472,48 @@ All **6/6 SHA-256 PASS** on first compile (`--enable-avx512-tx-opt 1 --enable-cf
 - **Takeaway:** Strictly **new all-time 12W user CPU record** (**`92.44%` of baseline, `8.18% faster`, `5.435s` saved**) and **new all-time `h_v2.x` FPS % record** (**`106.84%`, `6.84% faster`**) at exact matched temperature (`67.7 → 67.7°C`).
 - **Next top SIMD targets:** **`svt_av1_convolve_2d_sr_hor_6tap_avx512` (`1.83%` — now shared by BOTH `convolve_2d_sr` & `jnt_convolve_2d`, `vpdpbusd` untried!)**, **`svt_av1_fwd_txfm2d_16x16_N4_sub_dct_avx512` (`1.74%`, stuck on AVX2)**, and **CDEF 8-bit AVX-512 (`2.07%`, stuck on AVX2)**.
 
+---
+
+## 36. `h_v2.11` — Shared Horizontal 6/8-tap 512-bit & Zero-Shuffle `vpdpbusd` Kernels
+
+*(Scope: Preset 5 @ 1080p, `LTO=OFF`, `PGO=OFF`, `SVT_AV1_STAGE_PROF=OFF`, `-mno-avx` untouched on `CODEC`, **TDP locked at 12W** via `intel-rapl-mmio:0` PL1/PL2=`12000000` µW, 100% bit-exact. Locked benchmark rule: **`H_10s.y4m` ONLY, Preset 5, CRF 34, `WARMUP=2`, `RUNS=6`**.)*
+
+### Pre-Change Probe & Microbenchmark Findings (`h_v2.10`, `H_10s.y4m` P5 CRF 34)
+- Shared `hor_6` + `hor_8` + `hor_2` = **`8,579.6M` cycles**:
+  - `hor_6`: **`6,321.5M`** (`w=64`: `2,443.8M`, `w=16`: `1,943.6M` AVX2, `w=32`: `1,827.2M`, `w=8`: `107.0M`).
+  - `hor_8`: **`1,475.6M`** (`w=16`: `515.3M` AVX2, `w=32`: `471.4M`, `w=64`: `376.6M`, `w=8`: `112.2M`).
+  - `hor_2`: `782.5M` (`w=64`: `419.0M`, `w=32`: `363.5M`).
+- Tiger Lake standalone microbenchmarks (all `match=1` bit-exact):
+  - `hor6_w16_zmm` (2 rows in 1 ZMM): `140.7 → 95.8 cyc` (**68.1%**, **46.9% faster**) — halves Port-5 `vpshufb`, `vpmaddubsw`, `vpaddw`, `vpsraw`, drops both `vperm2i128` shuffles.
+  - `hor8_w16_zmm` (2 rows in 1 ZMM): `415.6 → 293.3 cyc` (**70.6%**, **41.7% faster**).
+  - `hor6_w8_zmm` (4 rows in 1 ZMM): `75.9 → 60.8 cyc` (**80.1%**, **24.8% faster**).
+  - `hor8_w64_vnni` (zero-shuffle `vpdpbusd` on `src+0..7`): `879.5 → 768.2 cyc` (**87.3%**, **14.5% faster**).
+  - `hor6_w64_u2` (2-row unroll): `797.7 → 736.1 cyc` (**92.3%**, **8.4% faster**).
+- **Dropped microbench variants:** `hor6_w64_vnni` (`803.2 vs 669.3 cyc`, **120.0%**, **20.0% slower**), `hor6_w16_vnni4` (`171.1 vs 140.7 cyc`, **121.6%**, **21.6% slower**), `hor8_w16_vnni` (`470.8 vs 415.6 cyc`, **113.3%**, **13.3% slower**), `hor8_w32_vnni` (`530.2 vs 396.8 cyc`, **133.6%**, **33.6% slower**).
+
+### Changes Completed in `h_v2.11` (`--enable-avx512-tx-opt` + `EB_CPU_FLAGS_AVX512ICL`)
+1. **`Source/Lib/ASM_AVX512/convolve_2d_avx512icl.c`:** added `svt_av1_convolve_2d_sr_hor_6tap_avx512vnni` (`w=16` 2-row ZMM, `w=8` 4-row ZMM, `w=64` 2-row unroll; `zmm_stack_ops=0`) and `svt_av1_convolve_2d_sr_hor_8tap_avx512vnni` (`w=16` 2-row ZMM, `w>=64` zero-shuffle `vpdpbusd` with `24` `vpdpbusd` ops; `zmm_stack_ops=0`).
+2. **`Source/Lib/ASM_AVX512/jnt_convolve_2d_avx512icl.c`:** switched `hor` dispatch to the new shared `svt_av1_convolve_2d_sr_hor_{6,8}tap_avx512vnni`.
+3. Bumped `SVT_AV1_HYBRID_VERSION` to `"h_v2.11"`; rebuilt `HybridBin/` (`lto_priv=0`, `vk_stage_prof=0`).
+
+### Bit-Exact Verification & `SIGPROF` Proof (`H_10s.y4m`, Preset 5, CRF 34)
+- **6/6 SHA-256 PASS** on first build (`H_10s` CRF 12/34/55 + `testsrc2` CRF 18/34/50).
+- **`SIGPROF` (`h_v2.10` `63,893` → `h_v2.11` `63,561` samples):**
+  - `hor_6tap` total: `1,191` (`1.86%`) → **`1,030` (`1.62%`, 86.5% of prior, 15.6% faster, `161` samples dropped)**
+  - `hor_8tap` total: `365` (`0.57%`) → **`307` (`0.48%`, 84.1% of prior, 18.9% faster, `58` samples dropped)**
+  - Combined `hor_6tap + hor_8tap`: `1,556 → 1,337` (**85.9% of prior, 16.4% faster, `219` samples dropped** — dropped out of Top 10 overall!).
+
+### Verified 12W Interleaved Benchmark (`H_10s.y4m` only, Preset 5, CRF 34, `WARMUP=2`, `RUNS=6`)
+*(Format: new value as % of baseline, with explicit faster/slower wording.)*
+
+| Variant | Wall Time (Base → Hyb) | FPS (Base → Hyb) | User CPU (Base → Hyb) | Clocks / Temp |
+|---|---:|---:|---:|---|
+| **`h_v2.11`** | `11.3150→10.5500s` (**93.24%**, **7.25% faster**) | `22.352→24.004` (**107.39%**, **7.39% faster**) | **`71.83→66.28s` (92.27%, 8.37% faster)** | `1882→1906 MHz`, `67.1→66.9°C` |
+
+- **Takeaway:** Strictly **new all-time 12W records across the board** — user CPU **`92.27%` (`8.37% faster`, `5.55s` saved)**, FPS **`107.39%` (`7.39% faster`)**, wall **`93.24%` (`7.25% faster`)**.
+- **Next top untouched AVX2 → AVX-512 targets (`h_v2.11` `SIGPROF`):** **`svt_av1_fwd_txfm2d_16x16_N4_sub_dct_avx2` (`1.77%`, #5 overall!)** and **`cdef_8xn_native_s1` (`1.52%`, #9 overall, + `4xn_8_native_avx2` `0.55%` = `2.07%`)**.
+
+
 
 
 
