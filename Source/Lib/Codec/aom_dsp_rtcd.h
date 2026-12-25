@@ -1842,6 +1842,8 @@ unsigned int svt_aom_sub_pixel_variance16x32_avx512vnni(const uint8_t *src, int 
 unsigned int svt_aom_sub_pixel_variance16x16_avx512vnni(const uint8_t *src, int src_stride, int x_offset, int y_offset, const uint8_t *dst, int dst_stride, unsigned int *sse_ptr);
 unsigned int svt_aom_sub_pixel_variance16x8_avx512vnni(const uint8_t *src, int src_stride, int x_offset, int y_offset, const uint8_t *dst, int dst_stride, unsigned int *sse_ptr);
 unsigned int svt_aom_sub_pixel_variance16x4_avx512vnni(const uint8_t *src, int src_stride, int x_offset, int y_offset, const uint8_t *dst, int dst_stride, unsigned int *sse_ptr);
+uint32_t svt_aom_mse16x16_avx512vnni(const uint8_t *src, int32_t src_stride, const uint8_t *ref, int32_t ref_stride);
+int32_t svt_av1_compute_cul_level_avx512(const int16_t* const scan, const int32_t* const quant_coeff, int32_t eob, int32_t n_coeffs);
 void svt_aom_sub_pixel_variance_cross_half_avx512(const uint8_t *ref, int ref_stride, const uint8_t *src, int src_stride, int w, int h, uint32_t var[4], uint32_t sse[4]);
 void svt_aom_sub_pixel_variance_cross_half_avx512vnni(const uint8_t *ref, int ref_stride, const uint8_t *src, int src_stride, int w, int h, uint32_t var[4], uint32_t sse[4]);
 RTCD_EXTERN void (*svt_aom_sub_pixel_variance_cross_half)(const uint8_t *ref, int ref_stride, const uint8_t *src, int src_stride, int w, int h, uint32_t var[4], uint32_t sse[4]);

@@ -2014,4 +2014,32 @@ All **6/6 SHA-256 PASS** on first compile (`--enable-avx512-tx-opt 1 --enable-cf
 - **FPS: `22.986 → 25.354` (110.30%, 10.30% faster — FIRST >10% faster FPS median! Peak `25.433 fps`!)**
 - **User CPU: `71.51 → 64.57s` (90.30%, 10.75% faster; best round `64.21s`!)**
 
+## 52. `h_v2.27` — AVX-512 `compute_cul_level` & VNNI `mse16x16`
+
+### Changes
+1. **`Source/Lib/ASM_AVX512/av1_quantize_avx512.c`:**
+   - Added `svt_av1_compute_cul_level_avx512` (16-wide sparse gather when `eob * 12 < n_coeffs`; 32-wide linear `vpabsd`/`vpaddd` otherwise), wired inside `svt_aom_enable_avx512_tx_opt()` (`EB_CPU_FLAGS_AVX512BW | EB_CPU_FLAGS_AVX512VL`).
+2. **`Source/Lib/ASM_AVX512/variance_avx512icl.c`:**
+   - Added `svt_aom_mse16x16_avx512vnni` (2 rows / 32 pixels per ZMM via `vpmovzxbw` + `vpsubw` + `vpdpwssd`, 8 iterations total), wired inside `svt_aom_enable_avx512_tx_opt()` (`EB_CPU_FLAGS_AVX512ICL`).
+3. **`Source/Lib/Codec/aom_dsp_rtcd.h` & `aom_dsp_rtcd.c`:** declared and dispatched both under `--enable-avx512-tx-opt 1` (OFF mode preserves 1:1 baseline parity).
+4. **Reverted after measurement (do NOT repeat):**
+   - Branchless `quantize_b_16_epi32`: `743 → 1,114` samples (**149.9%**, **49.9% slower** — CRF 34 `keep == 0` branch is predictably taken on all-zero chunks).
+   - 4-acc `sad_16_pre_avx512`: `498 → 506` samples (**101.6%**, **1.6% slower** vs existing `__asm__` dual-acc).
+   - `svt_aom_variance16x16_avx512vnni`: `165 → 184` samples (**111.5%**, **10.3% slower** vs NASM AVX2).
+   - `compute16x_m_sad_anyh_avx512`: `353 → 423` samples (**119.8%**, **16.5% slower** — 4-row ZMM gather/fold overhead for short heights).
+5. **`Source/API/EbSvtAv1Enc.h`:** bumped `SVT_AV1_HYBRID_VERSION` to `h_v2.27`.
+
+### Bit-Exact Verification & `SIGPROF` Proof (`H_10s.y4m`, Preset 5, CRF 34)
+- **6/6 SHA-256 PASS** (`H_10s` CRF 12/34/55 + `testsrc2` CRF 18/34/50).
+- `lto_priv=0`, `vk_stage_prof=0`; `SIGPROF` (`61,015` total, `drops=0`):
+  - `svt_av1_compute_cul_level_avx512`: `218 → 169` (**77.5%**, **29.0% faster**).
+  - `svt_aom_mse16x16_avx512vnni`: `112 → 100` (**89.3%**, **12.0% faster**).
+
+### Verified 12W Benchmark (`H_10s.y4m` only, Preset 5, CRF 34, `WARMUP=2`, `RUNS=6`)
+- PL1=PL2=`12000000` µW, `1888 → 1904 MHz`, **`68.8 → 68.8°C`** (`base r6` outlier replaced)
+- **Wall: `11.0850 → 10.0400s` (90.57%, 10.41% faster — best rounds `10.00s`, `10.02s`, `10.03s`)**
+- **FPS: `22.856 → 25.246` (110.45%, 10.45% faster — NEW RECORD FPS %!)**
+- **User CPU: `71.81 → 64.44s` (89.74%, 11.44% faster; `7.37s` saved — FIRST TIME <90% OF BASELINE & <64.5s MEDIAN! Best `64.32s`!)**
+
+
 

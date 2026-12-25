@@ -288,8 +288,10 @@ void svt_aom_enable_avx512_tx_opt(EbCpuFlags flags) {
         svt_aom_sad32x32x4d                            = svt_aom_sad32x32x4d_avx512;
         svt_aom_sad32x16x4d                            = svt_aom_sad32x16x4d_avx512;
         svt_aom_sad32x8x4d                             = svt_aom_sad32x8x4d_avx512;
+        svt_av1_compute_cul_level                      = svt_av1_compute_cul_level_avx512;
     }
     if (flags & EB_CPU_FLAGS_AVX512ICL) {
+        svt_aom_mse16x16                    = svt_aom_mse16x16_avx512vnni;
         svt_aom_sub_pixel_variance128x128   = svt_aom_sub_pixel_variance128x128_avx512vnni;
         svt_aom_sub_pixel_variance128x64    = svt_aom_sub_pixel_variance128x64_avx512vnni;
         svt_aom_sub_pixel_variance64x128    = svt_aom_sub_pixel_variance64x128_avx512vnni;

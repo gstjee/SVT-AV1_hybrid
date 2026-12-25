@@ -733,4 +733,39 @@ int64_t svt_av1_block_error_avx512(const TranLow* coeff, const TranLow* dqcoeff,
     return sse;
 }
 
+// h_v2.27: AVX-512 upgrade for svt_av1_compute_cul_level_avx2 (225 SIGPROF samples).
+// 16-wide sparse gather when eob * 12 < n_coeffs; 32-wide linear vpabsd/vpaddd otherwise.
+int32_t svt_av1_compute_cul_level_avx512(const int16_t* const scan, const int32_t* const quant_coeff, int32_t eob,
+                                         int32_t n_coeffs) {
+    if (eob * 12 < n_coeffs) {
+        __m512i       sum    = _mm512_setzero_si512();
+        int32_t       c      = 0;
+        const int32_t eob_up = (eob + 7) & ~7;
+        for (; c + 16 <= eob_up; c += 16) {
+            const __m512i idx = _mm512_cvtepi16_epi32(_mm256_loadu_si256((const __m256i*)(scan + c)));
+            const __m512i v   = _mm512_i32gather_epi32(idx, quant_coeff, 4);
+            sum               = _mm512_add_epi32(sum, _mm512_abs_epi32(v));
+        }
+        if (c < eob_up) {
+            const __m256i idx = _mm256_cvtepi16_epi32(_mm_loadu_si128((const __m128i*)(scan + c)));
+            const __m256i v   = _mm256_i32gather_epi32(quant_coeff, idx, 4);
+            const __m512i v5  = _mm512_castsi256_si512(_mm256_abs_epi32(v));
+            sum               = _mm512_add_epi32(sum, _mm512_inserti64x4(_mm512_setzero_si512(), _mm512_castsi512_si256(v5), 0));
+        }
+        return _mm512_reduce_add_epi32(sum);
+    }
+    assert(n_coeffs % 16 == 0);
+    __m512i sum0 = _mm512_setzero_si512();
+    __m512i sum1 = _mm512_setzero_si512();
+    int32_t i    = 0;
+    for (; i + 32 <= n_coeffs; i += 32) {
+        sum0 = _mm512_add_epi32(sum0, _mm512_abs_epi32(_mm512_loadu_si512((const __m512i*)(quant_coeff + i))));
+        sum1 = _mm512_add_epi32(sum1, _mm512_abs_epi32(_mm512_loadu_si512((const __m512i*)(quant_coeff + i + 16))));
+    }
+    if (i + 16 <= n_coeffs) {
+        sum0 = _mm512_add_epi32(sum0, _mm512_abs_epi32(_mm512_loadu_si512((const __m512i*)(quant_coeff + i))));
+    }
+    return _mm512_reduce_add_epi32(_mm512_add_epi32(sum0, sum1));
+}
+
 #endif // EN_AVX512_SUPPORT
