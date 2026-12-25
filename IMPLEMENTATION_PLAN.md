@@ -1824,6 +1824,26 @@ All **6/6 SHA-256 PASS** on first compile (`--enable-avx512-tx-opt 1 --enable-cf
 
 - **Takeaway:** The direct 12W head-to-head proved the thermal skew in the baseline run (`66.6°C` vs `64.8°C` in `h_v2.18`) — **`h_v2.19_clean` beat `h_v2.18` on 5/6 rounds in user CPU (`99.71%`, `0.29% faster`, `0.19s` saved)** and hit **`10.06s`** best wall round (tie at `10.139s` median). All three kept changes are clean, minimal, and 100% bit-exact.
 
+## 45. `h_v2.20` — `svt_av1_optimize_b_fast` Split, `iqm_ptr == NULL` Specialization, `refresh_nz_ctx_2d` Outlining & `cut_off_denum == 100` Fast Path
+
+### Changes
+1. **`Source/Lib/Codec/full_loop.c`:**
+   - Outlined `update_coeff_eob_loop_2d_nz_noqm` (`2,640B`, `192` stack refs, `0` `idiv`), `update_coeff_simple_loop_2d_nz_noqm` (`976B`, `55` stack refs, `0` `idiv`), and `update_coeff_simple_ge2_noqm` (`720B`, `16` stack refs) for the dominant `TX_CLASS_2D && nz_ctx != NULL && !qparam->iqmatrix` path, eliminating the monolithic `28 KB` / `1,388` stack-ref bloat.
+   - Marked `refresh_nz_ctx_2d` `noinline` (`1,152B`, `19` stack refs) so rare zeroing/lowering paths no longer clobber registers across the hot loops.
+   - Moved `if (qc == 0)` first in `update_coeff_simple_loop_2d_nz_noqm` (using `base_cost16_ok` fast path `bc0_16[nz_ctx[ci]]`), skipping dead `coeff_ptr[ci]` loads and `abs(tqc)` on zeros.
+   - Guarded `cut_off_denum == 100` so GCC replaces the hardware `idiv` with a multiply-shift for Preset 5's `cut_off_denum = 100`.
+2. **`Source/API/EbSvtAv1Enc.h`:** bumped `SVT_AV1_HYBRID_VERSION` to `h_v2.20`.
+
+### Bit-Exact Verification & `SIGPROF` Proof (`H_10s.y4m`, Preset 5, CRF 34)
+- **6/6 SHA-256 PASS** (`H_10s` CRF 12/34/55 + `testsrc2` CRF 18/34/50; `H_10s` CRF 34 default `2e20d808b8e45dc368e55a224477b139b78f9cff7411f2c56cb444093b565d11`).
+- `lto_priv=0`, `vk_stage_prof=0`; `SIGPROF` (`61,410` total, `drops=0`): `update_coeff_eob_loop_2d_nz_noqm` `1,192`, `update_coeff_simple_loop_2d_nz_noqm` `775`, `refresh_nz_ctx_2d` `593`, `update_coeff_simple_ge2_noqm` `481` (plus inlined residual in `svt_aom_quantize_inv_quantize` `1,515`).
+
+### Verified 12W Benchmark (`H_10s.y4m` only, Preset 5, CRF 34, `WARMUP=2`, `RUNS=6`, `0` outliers)
+- PL1=PL2=`12000000` µW, `1918 → 1896 MHz`, `65.7 → 65.7°C`
+- Wall: `11.1050 → 10.1600s` (**91.49%**, **9.30% faster**; peak round `10.10s`)
+- FPS: `22.786 → 24.948` (**109.49%**, **9.49% faster**; peak round `25.069 fps`)
+- User CPU: `71.54 → 64.86s` (**90.66%**, **10.30% faster**; `6.68s` saved)
+
 
 
 
