@@ -48,6 +48,7 @@ set(all_files
     cfl_avx512.c
     compute_sad_intrin_avx512.c
     convolve_2d_avx512.c
+    convolve_2d_avx512icl.c
     convolve_avx512.c
     copy_wxh_avx512.c
     convolve_avx512.h
@@ -73,7 +74,7 @@ set(all_files
     )
 
 if(NOT MSVC OR CMAKE_C_COMPILER_ID STREQUAL "Clang")
-    set_source_files_properties(variance_window_avx512icl.c filterintra_avx512icl.c PROPERTIES COMPILE_OPTIONS "-mavx512vnni")
+    set_source_files_properties(variance_window_avx512icl.c filterintra_avx512icl.c convolve_2d_avx512icl.c PROPERTIES COMPILE_OPTIONS "-mavx512vnni")
 endif()
 
 add_library(ASM_AVX512 OBJECT ${all_files})

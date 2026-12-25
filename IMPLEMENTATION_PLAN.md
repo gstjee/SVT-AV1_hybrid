@@ -1258,4 +1258,49 @@ All **6/6 SHA-256 PASS** on first compile (`--enable-avx512-tx-opt 1 --enable-cf
 - **Takeaway:** Strictly **new all-time 12W record on every metric** — **wall 94.23% (6.12% faster)**, **FPS 106.13% (6.13% faster)**, **user CPU 93.62% (6.82% faster, first time under `67.0s`, dropping `0.50s` below `h_v2.4`'s `67.11s` and `4.54s` below baseline)**. Round 4 hit `10.44s` / `24.260 fps` / `66.45s` user CPU.
 - **Next high-leverage targets:** `D32` `madd_epi16` fast path (for `|coeff|, |d| <= 32767`), `update_coeff_simple_fast` scalar `qc == 0` short-circuit (`42.3%` of `45.5M` iters), `2D_UNI` convolve (`3,377.8M`), `tt_itx` (`2,483.6M`, esp. `tx=3`/`tx=2`), and `cost_coeffs_txb` full misses (`4,868.2M`).
 
+---
+
+## 31. `h_v2.6` — AVX-512VL-VNNI `convolve_2d_sr` (Fused `vpdpwssd` + Zero ZMM Spills)
+
+*(Scope: Preset 5 @ 1080p, `LTO=OFF`, `PGO=OFF`, `SVT_AV1_STAGE_PROF=OFF`, `-mno-avx` untouched on `CODEC`, **TDP locked at 12W** via `intel-rapl-mmio:0` PL1/PL2=`12000000` µW, 100% bit-exact. Locked benchmark rule: **`H_10s.y4m` ONLY, Preset 5, CRF 34, `WARMUP=2`, `RUNS=6`**.)*
+
+### Probe Discoveries (`H_10s.y4m`, Preset 5, CRF 34, `h_v2.5`)
+- **`update_coeff_simple_fast` `qc == 0` short-circuit (`QC0=1`) — DROPPED:** `6,569.3M → 6,611.7M` (**100.6%**, **0.6% slower**; branch mispredict cancels saved math).
+- **`D32` `vpmaddwd` fast path (`D32M=1`, zero inner-loop atomics) — DROPPED:** `k32`: `2,312.6M → 2,297.6M` (**99.4%**, **0.6% faster**); `z32`: `902.4M → 1,081.4M` (**119.8%**, **19.8% slower**). Current `vpmuldq` path is already optimal.
+- **`svt_av1_convolve_2d_sr_avx512` audit (`9,364.7M` cycles, `4,215,005` calls):**
+  - `hor` = `4,276.2M` (`tap=6`: `2,864.9M`, `tap=2`: `737.7M`, `tap=8`: `668.6M`, `tap=4`: `5.0M`).
+  - `ver` = `5,088.7M` (`tap=6`: `2,394.1M`, `tap=5`: `1,060.2M`, `tap=2`: `909.8M`, `tap=8`: `496.4M`, `tap=7`: `131.6M`, `tap=1`: `92.7M`).
+  - Widths: `w=64` `3,510.9M (37.5%)`, `w=32` `2,912.7M (31.1%)`, `w=16` `2,533.9M (27.1%)`, `w=8` `397.9M`, `w<=4` `9.3M`.
+  - **`objdump` revealed severe ZMM stack spills on `w >= 64`:**
+    - `convolve_2d_sr_ver_6tap_avx512`: `rsp=0x308` (**`776 B`**), **`40` ZMM spills**, `75` `vpmaddwd` + `75` `vpaddd`.
+    - `convolve_2d_sr_ver_8tap_avx512`: `rsp=0x7c8` (**`1,992 B`**), **`84` ZMM spills**, `96` `vpmaddwd`.
+
+### Changes Completed in `h_v2.6` (Gated under `--enable-avx512-tx-opt` + `EB_CPU_FLAGS_AVX512ICL`)
+- **New `Source/Lib/ASM_AVX512/convolve_2d_avx512icl.c`** (compiled with `-mavx512vnni`, reusing `hor_{2,6,8}tap` from `convolve_2d_avx512.c`):
+  1. Fused **`vpdpwssd`** (`_mm512_dpwssd_epi32` / `_mm256_dpwssd_epi32`) starting from `round=1024` across `ver_{2,6,8}tap` (`6→3` ops for 6-tap, `6→2` ops for symmetric half-pel `subpel_y_q4 == 8`, `8→4` ops for 8-tap, `2→1` op for 2-tap), eliminating separate rounding `vpaddd`.
+  2. Processed `w >= 64` in **32-column strips** (`x += 32` instead of `64`): **`ver_6tap_vnni` dropped `776 B / 40 spills → 0 B / 0 spills` (`60` `vpdpwssd`)**; **`ver_8tap_vnni` dropped `1,992 B / 84 spills → 0x148 / 0 spills` (`48` `vpdpwssd`)**.
+  3. Matched `hor_{2,6,8}tap`'s even/odd 8-px qword layout via `xy_y_round_store_32x2_evodd_nornd_avx512`.
+  4. Added `svt_av1_convolve_2d_sr_avx512vnni` binding in `Source/Lib/Codec/common_dsp_rtcd.{h,c}` (guarded by `EB_CPU_FLAGS_AVX512ICL`).
+- Bumped `SVT_AV1_HYBRID_VERSION` to `"h_v2.6"`; rebuilt `HybridBin/` (`lto_priv=0`, `vk_stage_prof=0`).
+
+### Bit-Exact Verification & Kernel Cycle Probe (`H_10s.y4m`, Preset 5, CRF 34)
+- **6/6 SHA-256 PASS** (`H_10s` CRF 12/34/55 and `testsrc2` CRF 18/34/50).
+- **Per-width / per-tap probe:**
+  - `w=32`: `2,912.7M → 2,705.7M` (**92.9%**, **7.7% faster**, `207.0M` saved)
+  - `ver tap=6`: `2,394.1M → 2,309.7M` (**96.5%**, **3.7% faster**)
+  - `ver tap=7`: `131.6M → 103.4M` (**78.6%**, **27.3% faster**)
+  - `ver tap=8`: `496.4M → 484.4M` (**97.6%**, **2.5% faster**)
+  - `w=64`: `3,510.9M → 3,641.2M` (**103.7%**, **3.7% slower** due to 8 scalar 8B `memcpy` stores per 2 rows — prime `h_v2.7` target!)
+
+### Verified 12W Interleaved Benchmark (`H_10s.y4m` only, Preset 5, CRF 34, `WARMUP=2`, `RUNS=6`)
+*(Format: new value as % of baseline, with explicit faster/slower wording.)*
+
+| Variant | Wall Time (Base → Hyb) | FPS (Base → Hyb) | User CPU (Base → Hyb) | Clocks / Temp |
+|---|---:|---:|---:|---|
+| **`h_v2.6`** | **`11.1900→10.4150s` (93.07%, 7.44% faster)** | **`22.638→24.329` (107.47%, 7.47% faster)** | **`71.32→66.49s` (93.23%, 7.26% faster)** | `1929→1904 MHz`, `64.1→64.1°C` |
+
+- **Takeaway:** Strictly **new all-time 12W record on every metric** — **wall 93.07% (7.44% faster)**, **FPS 107.47% (7.47% faster)**, **user CPU 93.23% (7.26% faster)**, **0 outliers**, **6/6 rounds faster** (round 1 hit `10.37s` / `24.425 fps` / `66.26s` user CPU!).
+- **Immediate `h_v2.7` follow-ups:** Replace `w=64` scalar 8B stores in `convolve_2d_avx512icl.c` with paired 64B ZMM stores (esp. `half_pel`, only 18 ZMMs live for both halves!), plus `tt_itx` (`2,483.6M`) and `cost_coeffs_txb` full misses (`4,868.2M`).
+
+
 
