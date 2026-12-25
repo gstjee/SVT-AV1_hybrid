@@ -1135,3 +1135,42 @@ All **6/6 SHA-256 PASS** on first compile (`--enable-avx512-tx-opt 1 --enable-cf
 | **Full stack (`tx+cfl+optb+intra`)** | **`11.0450→10.6250s` (96.20%, 3.95% faster)** | **`22.948→23.863` (103.99%, 3.99% faster)** | **`71.07→68.18s` (95.93%, 4.24% faster)** | `1882→1858 MHz`, `63.8→63.8°C` |
 
 - **Takeaway:** Strictly **new all-time 12W record** on `H_10s.y4m` Preset 5 CRF 34 (`10.6250s` wall / `23.863 fps` / `68.18s` user CPU — **3.95% faster wall, 3.99% faster FPS, 4.24% faster user CPU**, 6/6 rounds faster on both wall and user CPU, matched temperatures).
+
+---
+
+## 28. `h_v2.3` — Fast `svt_av1_fwd_txfm2d_64x64_energy_lbd_avx512` (Fused `int16` Col/Transpose + Register-Energy Row Pass)
+
+*(Scope: Preset 5 @ 1080p, `LTO=OFF`, `PGO=OFF`, `SVT_AV1_STAGE_PROF=OFF`, `-mno-avx` untouched on `CODEC`, **TDP locked at 12W** via `intel-rapl-mmio:0` PL1/PL2=`12000000` µW, 100% bit-exact. Locked benchmark rule: **`H_10s.y4m` ONLY, Preset 5, CRF 34, `WARMUP=2`, `RUNS=6`**.)*
+
+### Probe Discovery (3-Target Audit on `H_10s.y4m`, `h_v2.2`)
+- **Target 1 (`FL_TX`):** `perform_dct_dct_tx` = `33,134.5M`, `perform_tx_partitioning` = `25,095.8M`.
+  - **`dd_ftx` `TX_64X64` (`tx=4 pf=0`):** **`11,624.4M` cycles** (`70.4%` of `dd_ftx`, **`45,761` cyc/call** — `9.4×` slower than `TX_32X32`!). Internal split (`n=276,017`): `col64=4,353.6M (34.2%)`, `transpose64=2,302.1M (18.1%)`, `fdct64x64 row=4,826.9M (38.0%)`, `energy+round=918.4M (7.2%)`, `transpose32=316.3M (2.5%)`. Total `12,717.2M`.
+  - `dd_rate`: `4,609.1M`; `dd_d32`: `2,952.4M`; `tt_quant`: `12,301.8M`; `tt_itx`: `2,483.6M`.
+- **Target 2 (`inter_pred`):** `2D_UNI` = `3,377.8M` (`71.3%` of `svt_inter_predictor`), `1D_H_UNI` = `626.6M`, `1D_V_UNI` = `518.4M`, `COPY_UNI` = `214.9M`, `warp_plane` = `441.3M`.
+- **Target 3 (`src_var`):** `4,454.8M` (`w=16` `1,314.8M`, `w=32` `1,590.6M`, `w=64` `1,549.4M`) + `src_var_prep` `520.4M`.
+
+### Changes Completed in `h_v2.3` (Gated behind `--enable-avx512-tx-opt`, 54th RTCD binding)
+- **`svt_av1_fwd_txfm2d_64x64_energy_lbd_avx512`** (`Source/Lib/ASM_AVX512/lowbd_fwd_txfm2d_avx512.c`, bound in `aom_dsp_rtcd.{h,c}`):
+  1. `fdct64_x32_eo_avx512` (even/odd sequential split) + fused `transpose_8x16_to_row16_avx512` writing directly into an `8 KiB` `int16_t row16[64*64]` buffer (eliminates `col16`, `16 KiB` `int32` widen, and `16 KiB` `int32` transpose).
+  2. `fdct64_row_energy_x16_avx512`: processes 16 rows/group directly from `row16` with even/odd split and scalar `cospi` broadcasts (no `64`-ZMM const array; stack frame shrunk `0x2408` `9,224 B` → `0xec0` `3,776 B`, **2.44× smaller**).
+  3. Uses 2-mul identity for `btf32_c32_sc` and accumulates discarded-quadrant energy directly in `e0/e1` ZMM registers (no `16 KiB` `out` write or `12 KiB` re-read); keeps only `kept[64]` (`4 KiB`) for the final `32×32` transpose.
+  4. Falls back to `svt_av1_fwd_txfm2d_64x64_energy_avx512` for HBD / non-DCT.
+- Bumped `SVT_AV1_HYBRID_VERSION` to `"h_v2.3"`; verified `lto_priv=0`, `vk_stage_prof=0`.
+
+### Bit-Exact Verification & Internal Cycle Probe
+- **6/6 SHA-256 PASS** on first compile (`H_10s` CRF 12/34/55 and `testsrc2` CRF 18/34/50).
+- **Internal split (`H_10s.y4m` Preset 5 CRF 34, `n=276,017`):**
+  - `col64 + tr`: `6,655.7M → 3,784.8M` (**56.9%** of before, **75.8% faster**)
+  - `row64 + energy`: `5,745.3M → 5,054.6M` (**88.0%** of before, **13.7% faster**)
+  - `transpose32`: `316.3M → 734.1M`
+  - **TOTAL:** `12,717.2M (46,074 cyc/call) → 9,573.5M (34,684 cyc/call)` (**75.3%** of before, **32.8% faster**, **`3,143.7M` cycles saved**)
+
+### Verified 12W Interleaved Benchmark (`H_10s.y4m` only, Preset 5, CRF 34, `WARMUP=2`, `RUNS=6`)
+*(Format: new value as % of baseline, with explicit faster/slower wording.)*
+
+| Variant | Wall Time (Base → Hyb) | FPS (Base → Hyb) | User CPU (Base → Hyb) | Clocks / Temp |
+|---|---:|---:|---:|---|
+| **`h_v2.3` (`tx+cfl+optb+intra`)** | **`11.0750→10.6300s` (95.98%, 4.19% faster)** | **`22.839→23.842` (104.39%, 4.39% faster)** | **`71.14→67.29s` (94.59%, 5.72% faster)** | `1945→1916 MHz`, `62.7→62.8°C` |
+
+- **Takeaway:** Strictly **new all-time 12W record** — user CPU dropped another **`0.89s`** from `h_v2.2` (`68.18→67.29s`), hitting **94.59% of baseline (5.72% faster)** with zero outliers (6/6 rounds faster).
+- **Next high-leverage follow-up (`h_v2.4`):** Dynamic-range `int16` 64×64 row pass (for blocks whose `max |col16|` stays inside exact `int16` bounds — 2× wider `32` cols/ZMM using `madd_epi16` instead of `4× vpmulld` could slash `row64` from `5,055M` to `~1,800M`!), plus `dd_rate` (`4,609M`) and `src_var` (`4,455M`).

@@ -1851,6 +1851,7 @@ void svt_av1_fwd_txfm2d_8x32_avx512(int16_t *input, int32_t *output, uint32_t st
 void svt_av1_fwd_txfm2d_32x8_avx512(int16_t *input, int32_t *output, uint32_t stride, TxType tx_type, uint8_t bd);
 void svt_av1_fwd_txfm2d_16x16_N4_avx512(int16_t *input, int32_t *coeff, uint32_t stride, TxType tx_type, uint8_t bd);
 void svt_av1_fwd_txfm2d_32x32_N4_avx512(int16_t *input, int32_t *output, uint32_t stride, TxType tx_type, uint8_t bd);
+uint64_t svt_av1_fwd_txfm2d_64x64_energy_lbd_avx512(int16_t *input, int32_t *output, uint32_t stride, TxType tx_type, uint8_t bd);
 void svt_av1_get_nz_map_contexts_2d_rows_avx512(const uint8_t *const levels, const TxSize tx_size, const int32_t rows, int8_t *const coeff_contexts);
 void svt_av1_get_nz_map_contexts_avx512(const uint8_t *const levels, const int16_t *const scan, const uint16_t eob, TxSize tx_size, const TxClass tx_class, int8_t *const coeff_contexts);
 void svt_av1_apply_temporal_filter_planewise_medium_avx512(

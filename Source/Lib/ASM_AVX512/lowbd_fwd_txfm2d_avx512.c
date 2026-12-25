@@ -24,6 +24,7 @@
 #include "aom_dsp_rtcd.h"
 #include "definitions.h"
 #include "transforms.h"
+#include "transpose_avx512.h"
 
 #define TXFM_COS_BIT_MIN_512 10
 
@@ -899,4 +900,644 @@ void svt_lbd_fwd_txfm2d_32x32_N4_dct_avx512(int16_t* input, int32_t* output, uin
         _mm512_storeu_si512((__m512i*)(output + r * 32 + 0), z);
         _mm512_storeu_si512((__m512i*)(output + r * 32 + 16), z);
     }
+}
+
+// ---------------------------------------------------------------------------
+// h_v2.3: Fast 8-bit DCT_DCT 64x64 energy forward transform (AVX-512BW/F)
+//
+// Eliminates the 16 KiB int32 column write, 16 KiB int32 transpose, 12 KiB
+// discarded-quadrant output write/re-read, and 9.2 KiB av1_fdct64_new_avx512
+// stack spills by:
+//   1. Running the int16 column pass with even/odd split and transposing
+//      directly into an 8 KiB int16 row16[64][64] buffer (no col16/int32 tmp).
+//   2. Running the int32 row pass 16 columns at a time directly from row16,
+//      even/odd split with scalar cospi broadcasts (no 64-ZMM constant array).
+//   3. Accumulating discarded-quadrant energy directly in ZMM registers and
+//      keeping only kept[64] (4 KiB) for the final 32x32 transpose.
+// 100% bit-exact with svt_av1_fwd_txfm2d_64x64_energy_avx512.
+
+static INLINE void transpose_8x16_to_row16_avx512(const __m256i* r, int16_t* dst0, int16_t* dst8) {
+    const __m256i t0 = _mm256_unpacklo_epi16(r[0], r[1]);
+    const __m256i t1 = _mm256_unpackhi_epi16(r[0], r[1]);
+    const __m256i t2 = _mm256_unpacklo_epi16(r[2], r[3]);
+    const __m256i t3 = _mm256_unpackhi_epi16(r[2], r[3]);
+    const __m256i t4 = _mm256_unpacklo_epi16(r[4], r[5]);
+    const __m256i t5 = _mm256_unpackhi_epi16(r[4], r[5]);
+    const __m256i t6 = _mm256_unpacklo_epi16(r[6], r[7]);
+    const __m256i t7 = _mm256_unpackhi_epi16(r[6], r[7]);
+
+    const __m256i u0 = _mm256_unpacklo_epi32(t0, t2);
+    const __m256i u1 = _mm256_unpackhi_epi32(t0, t2);
+    const __m256i u2 = _mm256_unpacklo_epi32(t1, t3);
+    const __m256i u3 = _mm256_unpackhi_epi32(t1, t3);
+    const __m256i u4 = _mm256_unpacklo_epi32(t4, t6);
+    const __m256i u5 = _mm256_unpackhi_epi32(t4, t6);
+    const __m256i u6 = _mm256_unpacklo_epi32(t5, t7);
+    const __m256i u7 = _mm256_unpackhi_epi32(t5, t7);
+
+    const __m256i a[8] = {
+        _mm256_unpacklo_epi64(u0, u4),
+        _mm256_unpackhi_epi64(u0, u4),
+        _mm256_unpacklo_epi64(u1, u5),
+        _mm256_unpackhi_epi64(u1, u5),
+        _mm256_unpacklo_epi64(u2, u6),
+        _mm256_unpackhi_epi64(u2, u6),
+        _mm256_unpacklo_epi64(u3, u7),
+        _mm256_unpackhi_epi64(u3, u7),
+    };
+    for (int i = 0; i < 8; i++) {
+        _mm_store_si128((__m128i*)(dst0 + i * 64), _mm256_castsi256_si128(a[i]));
+        _mm_store_si128((__m128i*)(dst8 + i * 64), _mm256_extracti128_si256(a[i], 1));
+    }
+}
+
+// Even/odd sequential split of fdct64_x32_avx512: halves peak live ZMM arrays.
+static void fdct64_x32_eo_avx512(const __m512i* in, __m512i* output, int cos_bit) {
+    const int32_t* cospi = cospi_arr(cos_bit);
+    const __m512i  rnd   = _mm512_set1_epi32(1 << (cos_bit - 1));
+    const __m512i  w32   = _mm512_set1_epi16((int16_t)(cospi[32] << (15 - cos_bit)));
+    const int16_t  c16 = (int16_t)cospi[16], c48 = (int16_t)cospi[48];
+    const int16_t  c32 = (int16_t)cospi[32];
+    const int16_t  c8 = (int16_t)cospi[8], c56 = (int16_t)cospi[56], c40 = (int16_t)cospi[40], c24 = (int16_t)cospi[24];
+    const int16_t  c4 = (int16_t)cospi[4], c60 = (int16_t)cospi[60], c36 = (int16_t)cospi[36], c28 = (int16_t)cospi[28];
+    const int16_t  c20 = (int16_t)cospi[20], c44 = (int16_t)cospi[44], c52 = (int16_t)cospi[52],
+                   c12 = (int16_t)cospi[12];
+    const int16_t  c2 = (int16_t)cospi[2], c62 = (int16_t)cospi[62], c34 = (int16_t)cospi[34], c30 = (int16_t)cospi[30];
+    const int16_t  c46 = (int16_t)cospi[46], c18 = (int16_t)cospi[18], c50 = (int16_t)cospi[50],
+                   c14 = (int16_t)cospi[14];
+    const int16_t  c54 = (int16_t)cospi[54], c10 = (int16_t)cospi[10], c42 = (int16_t)cospi[42],
+                   c22 = (int16_t)cospi[22];
+    const int16_t  c38 = (int16_t)cospi[38], c26 = (int16_t)cospi[26], c58 = (int16_t)cospi[58], c6 = (int16_t)cospi[6];
+    const int16_t  c63 = (int16_t)cospi[63], c1 = (int16_t)cospi[1], c31 = (int16_t)cospi[31], c33 = (int16_t)cospi[33];
+    const int16_t  c47 = (int16_t)cospi[47], c17 = (int16_t)cospi[17], c49 = (int16_t)cospi[49],
+                   c15 = (int16_t)cospi[15];
+    const int16_t  c55 = (int16_t)cospi[55], c9 = (int16_t)cospi[9], c41 = (int16_t)cospi[41], c23 = (int16_t)cospi[23];
+    const int16_t  c39 = (int16_t)cospi[39], c25 = (int16_t)cospi[25], c57 = (int16_t)cospi[57], c7 = (int16_t)cospi[7];
+    const int16_t  c59 = (int16_t)cospi[59], c5 = (int16_t)cospi[5], c37 = (int16_t)cospi[37], c27 = (int16_t)cospi[27];
+    const int16_t  c43 = (int16_t)cospi[43], c21 = (int16_t)cospi[21], c53 = (int16_t)cospi[53],
+                   c11 = (int16_t)cospi[11];
+    const int16_t  c51 = (int16_t)cospi[51], c13 = (int16_t)cospi[13], c19 = (int16_t)cospi[19],
+                   c45 = (int16_t)cospi[45];
+    const int16_t  c35 = (int16_t)cospi[35], c29 = (int16_t)cospi[29], c3 = (int16_t)cospi[3], c61 = (int16_t)cospi[61];
+
+    // --- EVEN HALF: outputs 0, 2, ..., 62 ---
+    {
+        __m512i x1[32], x2[32], x3[24];
+        for (int i = 0; i < 32; i++) {
+            x1[i] = A16(in[i], in[63 - i]);
+        }
+        for (int i = 0; i < 16; i++) {
+            x2[i]      = A16(x1[i], x1[31 - i]);
+            x2[31 - i] = S16(x1[i], x1[31 - i]);
+        }
+        for (int i = 0; i < 8; i++) {
+            x3[i]      = A16(x2[i], x2[15 - i]);
+            x3[15 - i] = S16(x2[i], x2[15 - i]);
+        }
+        for (int i = 0; i < 4; i++) {
+            btf_c32_x32(w32, x2[20 + i], x2[27 - i], &x3[16 + i], &x3[23 - i]);
+        }
+        for (int i = 0; i < 4; i++) {
+            x1[i]     = A16(x3[i], x3[7 - i]);
+            x1[7 - i] = S16(x3[i], x3[7 - i]);
+        }
+        btf_c32_x32(w32, x3[10], x3[13], &x1[8], &x1[11]);
+        btf_c32_x32(w32, x3[11], x3[12], &x1[9], &x1[10]);
+        for (int i = 0; i < 4; i++) {
+            x1[12 + i] = A16(x2[16 + i], x3[19 - i]);
+            x1[19 - i] = S16(x2[16 + i], x3[19 - i]);
+            x1[20 + i] = S16(x2[31 - i], x3[20 + i]);
+            x1[27 - i] = A16(x2[31 - i], x3[20 + i]);
+        }
+        for (int i = 0; i < 2; i++) {
+            x2[i]     = A16(x1[i], x1[3 - i]);
+            x2[3 - i] = S16(x1[i], x1[3 - i]);
+        }
+        btf_c32_x32(w32, x1[5], x1[6], &x2[4], &x2[5]);
+        for (int i = 0; i < 2; i++) {
+            x2[6 + i]  = A16(x3[8 + i], x1[9 - i]);
+            x2[9 - i]  = S16(x3[8 + i], x1[9 - i]);
+            x2[10 + i] = S16(x3[15 - i], x1[10 + i]);
+            x2[13 - i] = A16(x3[15 - i], x1[10 + i]);
+        }
+        btf16_0_x32(-c16, c48, x1[14], x1[25], &x2[14], &x2[21], rnd, cos_bit);
+        btf16_0_x32(-c16, c48, x1[15], x1[24], &x2[15], &x2[20], rnd, cos_bit);
+        btf16_0_x32(-c48, -c16, x1[16], x1[23], &x2[16], &x2[19], rnd, cos_bit);
+        btf16_0_x32(-c48, -c16, x1[17], x1[22], &x2[17], &x2[18], rnd, cos_bit);
+        // stage 6 even
+        btf16_0_x32(c32, c32, x2[0], x2[1], &output[0], &output[32], rnd, cos_bit);
+        btf16_1_x32(c48, c16, x2[2], x2[3], &output[16], &output[48], rnd, cos_bit);
+        x3[0] = A16(x1[4], x2[4]);
+        x3[1] = S16(x1[4], x2[4]);
+        x3[2] = S16(x1[7], x2[5]);
+        x3[3] = A16(x1[7], x2[5]);
+        btf16_0_x32(-c16, c48, x2[7], x2[12], &x3[4], &x3[7], rnd, cos_bit);
+        btf16_0_x32(-c48, -c16, x2[8], x2[11], &x3[5], &x3[6], rnd, cos_bit);
+        x3[8]  = A16(x1[12], x2[15]);
+        x3[11] = S16(x1[12], x2[15]);
+        x3[9]  = A16(x1[13], x2[14]);
+        x3[10] = S16(x1[13], x2[14]);
+        x3[12] = S16(x1[19], x2[16]);
+        x3[15] = A16(x1[19], x2[16]);
+        x3[13] = S16(x1[18], x2[17]);
+        x3[14] = A16(x1[18], x2[17]);
+        x3[16] = A16(x1[20], x2[19]);
+        x3[19] = S16(x1[20], x2[19]);
+        x3[17] = A16(x1[21], x2[18]);
+        x3[18] = S16(x1[21], x2[18]);
+        x3[20] = S16(x1[27], x2[20]);
+        x3[23] = A16(x1[27], x2[20]);
+        x3[21] = S16(x1[26], x2[21]);
+        x3[22] = A16(x1[26], x2[21]);
+        // stage 7 even
+        btf16_1_x32(c56, c8, x3[0], x3[3], &output[8], &output[56], rnd, cos_bit);
+        btf16_1_x32(c24, c40, x3[1], x3[2], &output[40], &output[24], rnd, cos_bit);
+        x1[0] = A16(x2[6], x3[4]);
+        x1[1] = S16(x2[6], x3[4]);
+        x1[2] = S16(x2[9], x3[5]);
+        x1[3] = A16(x2[9], x3[5]);
+        x1[4] = A16(x2[10], x3[6]);
+        x1[5] = S16(x2[10], x3[6]);
+        x1[6] = S16(x2[13], x3[7]);
+        x1[7] = A16(x2[13], x3[7]);
+        btf16_0_x32(-c8, c56, x3[9], x3[22], &x1[8], &x1[15], rnd, cos_bit);
+        btf16_0_x32(-c56, -c8, x3[10], x3[21], &x1[9], &x1[14], rnd, cos_bit);
+        btf16_0_x32(-c40, c24, x3[13], x3[18], &x1[10], &x1[13], rnd, cos_bit);
+        btf16_0_x32(-c24, -c40, x3[14], x3[17], &x1[11], &x1[12], rnd, cos_bit);
+        // stage 8 even
+        btf16_1_x32(c60, c4, x1[0], x1[7], &output[4], &output[60], rnd, cos_bit);
+        btf16_1_x32(c28, c36, x1[1], x1[6], &output[36], &output[28], rnd, cos_bit);
+        btf16_1_x32(c44, c20, x1[2], x1[5], &output[20], &output[44], rnd, cos_bit);
+        btf16_1_x32(c12, c52, x1[3], x1[4], &output[52], &output[12], rnd, cos_bit);
+        x2[0]  = A16(x3[8], x1[8]);
+        x2[1]  = S16(x3[8], x1[8]);
+        x2[2]  = S16(x3[11], x1[9]);
+        x2[3]  = A16(x3[11], x1[9]);
+        x2[4]  = A16(x3[12], x1[10]);
+        x2[5]  = S16(x3[12], x1[10]);
+        x2[6]  = S16(x3[15], x1[11]);
+        x2[7]  = A16(x3[15], x1[11]);
+        x2[8]  = A16(x3[16], x1[12]);
+        x2[9]  = S16(x3[16], x1[12]);
+        x2[10] = S16(x3[19], x1[13]);
+        x2[11] = A16(x3[19], x1[13]);
+        x2[12] = A16(x3[20], x1[14]);
+        x2[13] = S16(x3[20], x1[14]);
+        x2[14] = S16(x3[23], x1[15]);
+        x2[15] = A16(x3[23], x1[15]);
+        // stage 9 even
+        btf16_1_x32(c62, c2, x2[0], x2[15], &output[2], &output[62], rnd, cos_bit);
+        btf16_1_x32(c30, c34, x2[1], x2[14], &output[34], &output[30], rnd, cos_bit);
+        btf16_1_x32(c46, c18, x2[2], x2[13], &output[18], &output[46], rnd, cos_bit);
+        btf16_1_x32(c14, c50, x2[3], x2[12], &output[50], &output[14], rnd, cos_bit);
+        btf16_1_x32(c54, c10, x2[4], x2[11], &output[10], &output[54], rnd, cos_bit);
+        btf16_1_x32(c22, c42, x2[5], x2[10], &output[42], &output[22], rnd, cos_bit);
+        btf16_1_x32(c38, c26, x2[6], x2[9], &output[26], &output[38], rnd, cos_bit);
+        btf16_1_x32(c6, c58, x2[7], x2[8], &output[58], &output[6], rnd, cos_bit);
+    }
+
+    // --- ODD HALF: outputs 1, 3, ..., 63 ---
+    {
+        __m512i o1[32], o2[16], o3[32], t1[32], t2[32];
+        for (int i = 0; i < 32; i++) {
+            o1[31 - i] = S16(in[i], in[63 - i]);
+        }
+        for (int i = 0; i < 8; i++) {
+            btf_c32_x32(w32, o1[8 + i], o1[23 - i], &o2[i], &o2[15 - i]);
+        }
+        for (int i = 0; i < 8; i++) {
+            o3[8 + i]  = A16(o1[i], o2[7 - i]);
+            o3[23 - i] = S16(o1[i], o2[7 - i]);
+            o3[i]      = A16(o1[31 - i], o2[8 + i]);
+            o3[24 + i] = S16(o1[31 - i], o2[8 + i]);
+        }
+        for (int i = 0; i < 4; i++) {
+            btf16_0_x32(-c16, c48, o3[12 + i], o3[4 + i], &t1[i], &t1[15 - i], rnd, cos_bit);
+            btf16_0_x32(-c48, -c16, o3[16 + i], o3[31 - i], &t1[4 + i], &t1[11 - i], rnd, cos_bit);
+        }
+        for (int i = 0; i < 4; i++) {
+            t2[i]      = A16(o3[8 + i], t1[3 - i]);
+            t2[7 - i]  = S16(o3[8 + i], t1[3 - i]);
+            t2[8 + i]  = S16(o3[23 - i], t1[4 + i]);
+            t2[15 - i] = A16(o3[23 - i], t1[4 + i]);
+            t2[16 + i] = A16(o3[24 + i], t1[11 - i]);
+            t2[23 - i] = S16(o3[24 + i], t1[11 - i]);
+            t2[24 + i] = S16(o3[i], t1[12 + i]);
+            t2[31 - i] = A16(o3[i], t1[12 + i]);
+        }
+        btf16_0_x32(-c8, c56, t2[2], t2[29], &o3[0], &o3[15], rnd, cos_bit);
+        btf16_0_x32(-c8, c56, t2[3], t2[28], &o3[1], &o3[14], rnd, cos_bit);
+        btf16_0_x32(-c56, -c8, t2[4], t2[27], &o3[2], &o3[13], rnd, cos_bit);
+        btf16_0_x32(-c56, -c8, t2[5], t2[26], &o3[3], &o3[12], rnd, cos_bit);
+        btf16_0_x32(-c40, c24, t2[10], t2[21], &o3[4], &o3[11], rnd, cos_bit);
+        btf16_0_x32(-c40, c24, t2[11], t2[20], &o3[5], &o3[10], rnd, cos_bit);
+        btf16_0_x32(-c24, -c40, t2[12], t2[19], &o3[6], &o3[9], rnd, cos_bit);
+        btf16_0_x32(-c24, -c40, t2[13], t2[18], &o3[7], &o3[8], rnd, cos_bit);
+        t1[0]  = A16(t2[0], o3[1]);   t1[1]  = S16(t2[0], o3[1]);
+        t1[3]  = A16(t2[1], o3[0]);   t1[4]  = S16(t2[1], o3[0]);
+        t1[2]  = S16(t2[7], o3[2]);   t1[5]  = A16(t2[7], o3[2]);
+        t1[6]  = S16(t2[6], o3[3]);   t1[7]  = A16(t2[6], o3[3]);
+        t1[8]  = A16(t2[8], o3[5]);   t1[9]  = S16(t2[8], o3[5]);
+        t1[10] = A16(t2[9], o3[4]);   t1[11] = S16(t2[9], o3[4]);
+        t1[12] = S16(t2[15], o3[6]);  t1[13] = A16(t2[15], o3[6]);
+        t1[14] = S16(t2[14], o3[7]);  t1[15] = A16(t2[14], o3[7]);
+        t1[16] = A16(t2[16], o3[9]);  t1[17] = S16(t2[16], o3[9]);
+        t1[18] = A16(t2[17], o3[8]);  t1[19] = S16(t2[17], o3[8]);
+        t1[20] = S16(t2[23], o3[10]); t1[21] = A16(t2[23], o3[10]);
+        t1[22] = S16(t2[22], o3[11]); t1[23] = A16(t2[22], o3[11]);
+        t1[24] = A16(t2[24], o3[13]); t1[25] = S16(t2[24], o3[13]);
+        t1[26] = A16(t2[25], o3[12]); t1[27] = S16(t2[25], o3[12]);
+        t1[28] = S16(t2[31], o3[14]); t1[29] = A16(t2[31], o3[14]);
+        t1[30] = S16(t2[30], o3[15]); t1[31] = A16(t2[30], o3[15]);
+        btf16_0_x32(-c4, c60, t1[3], t1[31], &t2[0], &t2[15], rnd, cos_bit);
+        btf16_0_x32(-c60, -c4, t1[4], t1[30], &t2[1], &t2[14], rnd, cos_bit);
+        btf16_0_x32(-c36, c28, t1[6], t1[27], &t2[2], &t2[13], rnd, cos_bit);
+        btf16_0_x32(-c28, -c36, t1[7], t1[26], &t2[3], &t2[12], rnd, cos_bit);
+        btf16_0_x32(-c20, c44, t1[10], t1[23], &t2[4], &t2[11], rnd, cos_bit);
+        btf16_0_x32(-c44, -c20, t1[11], t1[22], &t2[5], &t2[10], rnd, cos_bit);
+        btf16_0_x32(-c52, c12, t1[14], t1[19], &t2[6], &t2[9], rnd, cos_bit);
+        btf16_0_x32(-c12, -c52, t1[15], t1[18], &t2[7], &t2[8], rnd, cos_bit);
+        o3[0]  = A16(t1[0], t2[0]);   o3[1]  = S16(t1[0], t2[0]);
+        o3[2]  = S16(t1[1], t2[1]);   o3[3]  = A16(t1[1], t2[1]);
+        o3[4]  = A16(t1[2], t2[2]);   o3[5]  = S16(t1[2], t2[2]);
+        o3[6]  = S16(t1[5], t2[3]);   o3[7]  = A16(t1[5], t2[3]);
+        o3[8]  = A16(t1[8], t2[4]);   o3[9]  = S16(t1[8], t2[4]);
+        o3[10] = S16(t1[9], t2[5]);   o3[11] = A16(t1[9], t2[5]);
+        o3[12] = A16(t1[12], t2[6]);  o3[13] = S16(t1[12], t2[6]);
+        o3[14] = S16(t1[13], t2[7]);  o3[15] = A16(t1[13], t2[7]);
+        o3[16] = A16(t1[16], t2[8]);  o3[17] = S16(t1[16], t2[8]);
+        o3[18] = S16(t1[17], t2[9]);  o3[19] = A16(t1[17], t2[9]);
+        o3[20] = A16(t1[20], t2[10]); o3[21] = S16(t1[20], t2[10]);
+        o3[22] = S16(t1[21], t2[11]); o3[23] = A16(t1[21], t2[11]);
+        o3[24] = A16(t1[24], t2[12]); o3[25] = S16(t1[24], t2[12]);
+        o3[26] = S16(t1[25], t2[13]); o3[27] = A16(t1[25], t2[13]);
+        o3[28] = A16(t1[28], t2[14]); o3[29] = S16(t1[28], t2[14]);
+        o3[30] = S16(t1[29], t2[15]); o3[31] = A16(t1[29], t2[15]);
+        btf16_1_x32(c63, c1, o3[0], o3[31], &output[1], &output[63], rnd, cos_bit);
+        btf16_1_x32(c31, c33, o3[1], o3[30], &output[33], &output[31], rnd, cos_bit);
+        btf16_1_x32(c47, c17, o3[2], o3[29], &output[17], &output[47], rnd, cos_bit);
+        btf16_1_x32(c15, c49, o3[3], o3[28], &output[49], &output[15], rnd, cos_bit);
+        btf16_1_x32(c55, c9, o3[4], o3[27], &output[9], &output[55], rnd, cos_bit);
+        btf16_1_x32(c23, c41, o3[5], o3[26], &output[41], &output[23], rnd, cos_bit);
+        btf16_1_x32(c39, c25, o3[6], o3[25], &output[25], &output[39], rnd, cos_bit);
+        btf16_1_x32(c7, c57, o3[7], o3[24], &output[57], &output[7], rnd, cos_bit);
+        btf16_1_x32(c59, c5, o3[8], o3[23], &output[5], &output[59], rnd, cos_bit);
+        btf16_1_x32(c27, c37, o3[9], o3[22], &output[37], &output[27], rnd, cos_bit);
+        btf16_1_x32(c43, c21, o3[10], o3[21], &output[21], &output[43], rnd, cos_bit);
+        btf16_1_x32(c11, c53, o3[11], o3[20], &output[53], &output[11], rnd, cos_bit);
+        btf16_1_x32(c51, c13, o3[12], o3[19], &output[13], &output[51], rnd, cos_bit);
+        btf16_1_x32(c19, c45, o3[13], o3[18], &output[45], &output[19], rnd, cos_bit);
+        btf16_1_x32(c35, c29, o3[14], o3[17], &output[29], &output[35], rnd, cos_bit);
+        btf16_1_x32(c3, c61, o3[15], o3[16], &output[61], &output[3], rnd, cos_bit);
+    }
+}
+
+static INLINE __m512i energy_acc_i32_avx512(__m512i acc, const __m512i v) {
+    acc             = _mm512_add_epi64(acc, _mm512_mul_epi32(v, v));
+    const __m512i h = _mm512_srli_epi64(v, 32);
+    return _mm512_add_epi64(acc, _mm512_mul_epi32(h, h));
+}
+
+// 32-bit butterfly with scalar memory-broadcast weights (zero ZMM const arrays).
+static INLINE void btf32_0_sc(int32_t w0, int32_t w1, __m512i in0, __m512i in1, __m512i* o0, __m512i* o1,
+                              const __m512i rnd, int bit) {
+    const __m512i vw0 = _mm512_set1_epi32(w0);
+    const __m512i vw1 = _mm512_set1_epi32(w1);
+    *o0 = _mm512_srai_epi32(
+        _mm512_add_epi32(_mm512_add_epi32(_mm512_mullo_epi32(in0, vw0), _mm512_mullo_epi32(in1, vw1)), rnd), bit);
+    *o1 = _mm512_srai_epi32(
+        _mm512_add_epi32(_mm512_sub_epi32(_mm512_mullo_epi32(in0, vw1), _mm512_mullo_epi32(in1, vw0)), rnd), bit);
+}
+
+static INLINE void btf32_1_sc(int32_t w0, int32_t w1, __m512i in0, __m512i in1, __m512i* o0, __m512i* o1,
+                              const __m512i rnd, int bit) {
+    btf32_0_sc(w1, w0, in1, in0, o0, o1, rnd, bit);
+}
+
+// btf32_0(-c32, +c32, a, b): exact identity using 2 mulls instead of 4.
+static INLINE void btf32_c32_sc(__m512i vc32, __m512i in0, __m512i in1, __m512i* o0, __m512i* o1,
+                                const __m512i rnd, int bit) {
+    *o0 = _mm512_srai_epi32(_mm512_add_epi32(_mm512_mullo_epi32(_mm512_sub_epi32(in1, in0), vc32), rnd), bit);
+    *o1 = _mm512_srai_epi32(_mm512_add_epi32(_mm512_mullo_epi32(_mm512_add_epi32(in0, in1), vc32), rnd), bit);
+}
+
+#define A32(a, b) _mm512_add_epi32((a), (b))
+#define S32(a, b) _mm512_sub_epi32((a), (b))
+
+// Single 16-row group of the int32 64-point row DCT:
+//   - Widens input from row16[p * 64 + g * 16] on the fly (no 16 KiB in[256]).
+//   - Even/odd sequential split + scalar cospi broadcasts (cuts 9.2 KiB spills).
+//   - Keeps only idx < 32 when keep_top != 0; accumulates energy directly in e0/e1.
+static void fdct64_row_energy_x16_avx512(const int16_t* row16, int g, int keep_top, __m512i* kept, __m512i* e0,
+                                         __m512i* e1) {
+    const int      cos_bit = 10; // fwd_cos_bit_row[TX_64X64][TX_64X64]
+    const int32_t* c       = cospi_arr(cos_bit);
+    const __m512i  rnd     = _mm512_set1_epi32(1 << (cos_bit - 1));
+    const __m512i  r2      = _mm512_set1_epi32(2);
+    const __m512i  vc32    = _mm512_set1_epi32(c[32]);
+
+#define EMIT(idx, val, eacc)                                                                                           \
+    do {                                                                                                               \
+        const __m512i _v = _mm512_srai_epi32(_mm512_add_epi32((val), r2), 2);                                          \
+        if (keep_top && (idx) < 32) {                                                                                  \
+            kept[(idx) * 2 + g] = _v;                                                                                  \
+        } else {                                                                                                       \
+            *(eacc) = energy_acc_i32_avx512(*(eacc), _v);                                                              \
+        }                                                                                                              \
+    } while (0)
+
+#define LOAD16(p) _mm512_cvtepi16_epi32(_mm256_load_si256((const __m256i*)(row16 + (p) * 64 + g * 16)))
+
+    // --- EVEN HALF: outputs 0, 2, ..., 62 ---
+    {
+        __m512i x1[32], x2[32], x3[24], oa, ob;
+        for (int i = 0; i < 32; i++) {
+            x1[i] = A32(LOAD16(i), LOAD16(63 - i));
+        }
+        for (int i = 0; i < 16; i++) {
+            x2[i]      = A32(x1[i], x1[31 - i]);
+            x2[31 - i] = S32(x1[i], x1[31 - i]);
+        }
+        for (int i = 0; i < 8; i++) {
+            x3[i]      = A32(x2[i], x2[15 - i]);
+            x3[15 - i] = S32(x2[i], x2[15 - i]);
+        }
+        for (int i = 0; i < 4; i++) {
+            btf32_c32_sc(vc32, x2[20 + i], x2[27 - i], &x3[16 + i], &x3[23 - i], rnd, cos_bit);
+        }
+        for (int i = 0; i < 4; i++) {
+            x1[i]     = A32(x3[i], x3[7 - i]);
+            x1[7 - i] = S32(x3[i], x3[7 - i]);
+        }
+        btf32_c32_sc(vc32, x3[10], x3[13], &x1[8], &x1[11], rnd, cos_bit);
+        btf32_c32_sc(vc32, x3[11], x3[12], &x1[9], &x1[10], rnd, cos_bit);
+        for (int i = 0; i < 4; i++) {
+            x1[12 + i] = A32(x2[16 + i], x3[19 - i]);
+            x1[19 - i] = S32(x2[16 + i], x3[19 - i]);
+            x1[20 + i] = S32(x2[31 - i], x3[20 + i]);
+            x1[27 - i] = A32(x2[31 - i], x3[20 + i]);
+        }
+        for (int i = 0; i < 2; i++) {
+            x2[i]     = A32(x1[i], x1[3 - i]);
+            x2[3 - i] = S32(x1[i], x1[3 - i]);
+        }
+        btf32_c32_sc(vc32, x1[5], x1[6], &x2[4], &x2[5], rnd, cos_bit);
+        for (int i = 0; i < 2; i++) {
+            x2[6 + i]  = A32(x3[8 + i], x1[9 - i]);
+            x2[9 - i]  = S32(x3[8 + i], x1[9 - i]);
+            x2[10 + i] = S32(x3[15 - i], x1[10 + i]);
+            x2[13 - i] = A32(x3[15 - i], x1[10 + i]);
+        }
+        btf32_0_sc(-c[16], c[48], x1[14], x1[25], &x2[14], &x2[21], rnd, cos_bit);
+        btf32_0_sc(-c[16], c[48], x1[15], x1[24], &x2[15], &x2[20], rnd, cos_bit);
+        btf32_0_sc(-c[48], -c[16], x1[16], x1[23], &x2[16], &x2[19], rnd, cos_bit);
+        btf32_0_sc(-c[48], -c[16], x1[17], x1[22], &x2[17], &x2[18], rnd, cos_bit);
+        // stage 6 even
+        btf32_0_sc(c[32], c[32], x2[0], x2[1], &oa, &ob, rnd, cos_bit);
+        EMIT(0, oa, e0); EMIT(32, ob, e0);
+        btf32_1_sc(c[48], c[16], x2[2], x2[3], &oa, &ob, rnd, cos_bit);
+        EMIT(16, oa, e0); EMIT(48, ob, e0);
+        x3[0] = A32(x1[4], x2[4]);
+        x3[1] = S32(x1[4], x2[4]);
+        x3[2] = S32(x1[7], x2[5]);
+        x3[3] = A32(x1[7], x2[5]);
+        btf32_0_sc(-c[16], c[48], x2[7], x2[12], &x3[4], &x3[7], rnd, cos_bit);
+        btf32_0_sc(-c[48], -c[16], x2[8], x2[11], &x3[5], &x3[6], rnd, cos_bit);
+        x3[8]  = A32(x1[12], x2[15]);
+        x3[11] = S32(x1[12], x2[15]);
+        x3[9]  = A32(x1[13], x2[14]);
+        x3[10] = S32(x1[13], x2[14]);
+        x3[12] = S32(x1[19], x2[16]);
+        x3[15] = A32(x1[19], x2[16]);
+        x3[13] = S32(x1[18], x2[17]);
+        x3[14] = A32(x1[18], x2[17]);
+        x3[16] = A32(x1[20], x2[19]);
+        x3[19] = S32(x1[20], x2[19]);
+        x3[17] = A32(x1[21], x2[18]);
+        x3[18] = S32(x1[21], x2[18]);
+        x3[20] = S32(x1[27], x2[20]);
+        x3[23] = A32(x1[27], x2[20]);
+        x3[21] = S32(x1[26], x2[21]);
+        x3[22] = A32(x1[26], x2[21]);
+        // stage 7 even
+        btf32_1_sc(c[56], c[8], x3[0], x3[3], &oa, &ob, rnd, cos_bit);
+        EMIT(8, oa, e0); EMIT(56, ob, e0);
+        btf32_1_sc(c[24], c[40], x3[1], x3[2], &oa, &ob, rnd, cos_bit);
+        EMIT(40, oa, e0); EMIT(24, ob, e0);
+        x1[0] = A32(x2[6], x3[4]);
+        x1[1] = S32(x2[6], x3[4]);
+        x1[2] = S32(x2[9], x3[5]);
+        x1[3] = A32(x2[9], x3[5]);
+        x1[4] = A32(x2[10], x3[6]);
+        x1[5] = S32(x2[10], x3[6]);
+        x1[6] = S32(x2[13], x3[7]);
+        x1[7] = A32(x2[13], x3[7]);
+        btf32_0_sc(-c[8], c[56], x3[9], x3[22], &x1[8], &x1[15], rnd, cos_bit);
+        btf32_0_sc(-c[56], -c[8], x3[10], x3[21], &x1[9], &x1[14], rnd, cos_bit);
+        btf32_0_sc(-c[40], c[24], x3[13], x3[18], &x1[10], &x1[13], rnd, cos_bit);
+        btf32_0_sc(-c[24], -c[40], x3[14], x3[17], &x1[11], &x1[12], rnd, cos_bit);
+        // stage 8 even
+        btf32_1_sc(c[60], c[4], x1[0], x1[7], &oa, &ob, rnd, cos_bit);
+        EMIT(4, oa, e0); EMIT(60, ob, e0);
+        btf32_1_sc(c[28], c[36], x1[1], x1[6], &oa, &ob, rnd, cos_bit);
+        EMIT(36, oa, e0); EMIT(28, ob, e0);
+        btf32_1_sc(c[44], c[20], x1[2], x1[5], &oa, &ob, rnd, cos_bit);
+        EMIT(20, oa, e0); EMIT(44, ob, e0);
+        btf32_1_sc(c[12], c[52], x1[3], x1[4], &oa, &ob, rnd, cos_bit);
+        EMIT(52, oa, e0); EMIT(12, ob, e0);
+        x2[0]  = A32(x3[8], x1[8]);
+        x2[1]  = S32(x3[8], x1[8]);
+        x2[2]  = S32(x3[11], x1[9]);
+        x2[3]  = A32(x3[11], x1[9]);
+        x2[4]  = A32(x3[12], x1[10]);
+        x2[5]  = S32(x3[12], x1[10]);
+        x2[6]  = S32(x3[15], x1[11]);
+        x2[7]  = A32(x3[15], x1[11]);
+        x2[8]  = A32(x3[16], x1[12]);
+        x2[9]  = S32(x3[16], x1[12]);
+        x2[10] = S32(x3[19], x1[13]);
+        x2[11] = A32(x3[19], x1[13]);
+        x2[12] = A32(x3[20], x1[14]);
+        x2[13] = S32(x3[20], x1[14]);
+        x2[14] = S32(x3[23], x1[15]);
+        x2[15] = A32(x3[23], x1[15]);
+        // stage 9 even
+        btf32_1_sc(c[62], c[2], x2[0], x2[15], &oa, &ob, rnd, cos_bit);
+        EMIT(2, oa, e0); EMIT(62, ob, e0);
+        btf32_1_sc(c[30], c[34], x2[1], x2[14], &oa, &ob, rnd, cos_bit);
+        EMIT(34, oa, e0); EMIT(30, ob, e0);
+        btf32_1_sc(c[46], c[18], x2[2], x2[13], &oa, &ob, rnd, cos_bit);
+        EMIT(18, oa, e0); EMIT(46, ob, e0);
+        btf32_1_sc(c[14], c[50], x2[3], x2[12], &oa, &ob, rnd, cos_bit);
+        EMIT(50, oa, e0); EMIT(14, ob, e0);
+        btf32_1_sc(c[54], c[10], x2[4], x2[11], &oa, &ob, rnd, cos_bit);
+        EMIT(10, oa, e0); EMIT(54, ob, e0);
+        btf32_1_sc(c[22], c[42], x2[5], x2[10], &oa, &ob, rnd, cos_bit);
+        EMIT(42, oa, e0); EMIT(22, ob, e0);
+        btf32_1_sc(c[38], c[26], x2[6], x2[9], &oa, &ob, rnd, cos_bit);
+        EMIT(26, oa, e0); EMIT(38, ob, e0);
+        btf32_1_sc(c[6], c[58], x2[7], x2[8], &oa, &ob, rnd, cos_bit);
+        EMIT(58, oa, e0); EMIT(6, ob, e0);
+    }
+
+    // --- ODD HALF: outputs 1, 3, ..., 63 ---
+    {
+        __m512i o1[32], o2[16], o3[32], t1[32], t2[32], oa, ob;
+        for (int i = 0; i < 32; i++) {
+            o1[31 - i] = S32(LOAD16(i), LOAD16(63 - i));
+        }
+        for (int i = 0; i < 8; i++) {
+            btf32_c32_sc(vc32, o1[8 + i], o1[23 - i], &o2[i], &o2[15 - i], rnd, cos_bit);
+        }
+        for (int i = 0; i < 8; i++) {
+            o3[8 + i]  = A32(o1[i], o2[7 - i]);
+            o3[23 - i] = S32(o1[i], o2[7 - i]);
+            o3[i]      = A32(o1[31 - i], o2[8 + i]);
+            o3[24 + i] = S32(o1[31 - i], o2[8 + i]);
+        }
+        for (int i = 0; i < 4; i++) {
+            btf32_0_sc(-c[16], c[48], o3[12 + i], o3[4 + i], &t1[i], &t1[15 - i], rnd, cos_bit);
+            btf32_0_sc(-c[48], -c[16], o3[16 + i], o3[31 - i], &t1[4 + i], &t1[11 - i], rnd, cos_bit);
+        }
+        for (int i = 0; i < 4; i++) {
+            t2[i]      = A32(o3[8 + i], t1[3 - i]);
+            t2[7 - i]  = S32(o3[8 + i], t1[3 - i]);
+            t2[8 + i]  = S32(o3[23 - i], t1[4 + i]);
+            t2[15 - i] = A32(o3[23 - i], t1[4 + i]);
+            t2[16 + i] = A32(o3[24 + i], t1[11 - i]);
+            t2[23 - i] = S32(o3[24 + i], t1[11 - i]);
+            t2[24 + i] = S32(o3[i], t1[12 + i]);
+            t2[31 - i] = A32(o3[i], t1[12 + i]);
+        }
+        btf32_0_sc(-c[8], c[56], t2[2], t2[29], &o3[0], &o3[15], rnd, cos_bit);
+        btf32_0_sc(-c[8], c[56], t2[3], t2[28], &o3[1], &o3[14], rnd, cos_bit);
+        btf32_0_sc(-c[56], -c[8], t2[4], t2[27], &o3[2], &o3[13], rnd, cos_bit);
+        btf32_0_sc(-c[56], -c[8], t2[5], t2[26], &o3[3], &o3[12], rnd, cos_bit);
+        btf32_0_sc(-c[40], c[24], t2[10], t2[21], &o3[4], &o3[11], rnd, cos_bit);
+        btf32_0_sc(-c[40], c[24], t2[11], t2[20], &o3[5], &o3[10], rnd, cos_bit);
+        btf32_0_sc(-c[24], -c[40], t2[12], t2[19], &o3[6], &o3[9], rnd, cos_bit);
+        btf32_0_sc(-c[24], -c[40], t2[13], t2[18], &o3[7], &o3[8], rnd, cos_bit);
+        t1[0]  = A32(t2[0], o3[1]);   t1[1]  = S32(t2[0], o3[1]);
+        t1[3]  = A32(t2[1], o3[0]);   t1[4]  = S32(t2[1], o3[0]);
+        t1[2]  = S32(t2[7], o3[2]);   t1[5]  = A32(t2[7], o3[2]);
+        t1[6]  = S32(t2[6], o3[3]);   t1[7]  = A32(t2[6], o3[3]);
+        t1[8]  = A32(t2[8], o3[5]);   t1[9]  = S32(t2[8], o3[5]);
+        t1[10] = A32(t2[9], o3[4]);   t1[11] = S32(t2[9], o3[4]);
+        t1[12] = S32(t2[15], o3[6]);  t1[13] = A32(t2[15], o3[6]);
+        t1[14] = S32(t2[14], o3[7]);  t1[15] = A32(t2[14], o3[7]);
+        t1[16] = A32(t2[16], o3[9]);  t1[17] = S32(t2[16], o3[9]);
+        t1[18] = A32(t2[17], o3[8]);  t1[19] = S32(t2[17], o3[8]);
+        t1[20] = S32(t2[23], o3[10]); t1[21] = A32(t2[23], o3[10]);
+        t1[22] = S32(t2[22], o3[11]); t1[23] = A32(t2[22], o3[11]);
+        t1[24] = A32(t2[24], o3[13]); t1[25] = S32(t2[24], o3[13]);
+        t1[26] = A32(t2[25], o3[12]); t1[27] = S32(t2[25], o3[12]);
+        t1[28] = S32(t2[31], o3[14]); t1[29] = A32(t2[31], o3[14]);
+        t1[30] = S32(t2[30], o3[15]); t1[31] = A32(t2[30], o3[15]);
+        btf32_0_sc(-c[4], c[60], t1[3], t1[31], &t2[0], &t2[15], rnd, cos_bit);
+        btf32_0_sc(-c[60], -c[4], t1[4], t1[30], &t2[1], &t2[14], rnd, cos_bit);
+        btf32_0_sc(-c[36], c[28], t1[6], t1[27], &t2[2], &t2[13], rnd, cos_bit);
+        btf32_0_sc(-c[28], -c[36], t1[7], t1[26], &t2[3], &t2[12], rnd, cos_bit);
+        btf32_0_sc(-c[20], c[44], t1[10], t1[23], &t2[4], &t2[11], rnd, cos_bit);
+        btf32_0_sc(-c[44], -c[20], t1[11], t1[22], &t2[5], &t2[10], rnd, cos_bit);
+        btf32_0_sc(-c[52], c[12], t1[14], t1[19], &t2[6], &t2[9], rnd, cos_bit);
+        btf32_0_sc(-c[12], -c[52], t1[15], t1[18], &t2[7], &t2[8], rnd, cos_bit);
+        o3[0]  = A32(t1[0], t2[0]);   o3[1]  = S32(t1[0], t2[0]);
+        o3[2]  = S32(t1[1], t2[1]);   o3[3]  = A32(t1[1], t2[1]);
+        o3[4]  = A32(t1[2], t2[2]);   o3[5]  = S32(t1[2], t2[2]);
+        o3[6]  = S32(t1[5], t2[3]);   o3[7]  = A32(t1[5], t2[3]);
+        o3[8]  = A32(t1[8], t2[4]);   o3[9]  = S32(t1[8], t2[4]);
+        o3[10] = S32(t1[9], t2[5]);   o3[11] = A32(t1[9], t2[5]);
+        o3[12] = A32(t1[12], t2[6]);  o3[13] = S32(t1[12], t2[6]);
+        o3[14] = S32(t1[13], t2[7]);  o3[15] = A32(t1[13], t2[7]);
+        o3[16] = A32(t1[16], t2[8]);  o3[17] = S32(t1[16], t2[8]);
+        o3[18] = S32(t1[17], t2[9]);  o3[19] = A32(t1[17], t2[9]);
+        o3[20] = A32(t1[20], t2[10]); o3[21] = S32(t1[20], t2[10]);
+        o3[22] = S32(t1[21], t2[11]); o3[23] = A32(t1[21], t2[11]);
+        o3[24] = A32(t1[24], t2[12]); o3[25] = S32(t1[24], t2[12]);
+        o3[26] = S32(t1[25], t2[13]); o3[27] = A32(t1[25], t2[13]);
+        o3[28] = A32(t1[28], t2[14]); o3[29] = S32(t1[28], t2[14]);
+        o3[30] = S32(t1[29], t2[15]); o3[31] = A32(t1[29], t2[15]);
+        btf32_1_sc(c[63], c[1], o3[0], o3[31], &oa, &ob, rnd, cos_bit);
+        EMIT(1, oa, e1); EMIT(63, ob, e1);
+        btf32_1_sc(c[31], c[33], o3[1], o3[30], &oa, &ob, rnd, cos_bit);
+        EMIT(33, oa, e1); EMIT(31, ob, e1);
+        btf32_1_sc(c[47], c[17], o3[2], o3[29], &oa, &ob, rnd, cos_bit);
+        EMIT(17, oa, e1); EMIT(47, ob, e1);
+        btf32_1_sc(c[15], c[49], o3[3], o3[28], &oa, &ob, rnd, cos_bit);
+        EMIT(49, oa, e1); EMIT(15, ob, e1);
+        btf32_1_sc(c[55], c[9], o3[4], o3[27], &oa, &ob, rnd, cos_bit);
+        EMIT(9, oa, e1); EMIT(55, ob, e1);
+        btf32_1_sc(c[23], c[41], o3[5], o3[26], &oa, &ob, rnd, cos_bit);
+        EMIT(41, oa, e1); EMIT(23, ob, e1);
+        btf32_1_sc(c[39], c[25], o3[6], o3[25], &oa, &ob, rnd, cos_bit);
+        EMIT(25, oa, e1); EMIT(39, ob, e1);
+        btf32_1_sc(c[7], c[57], o3[7], o3[24], &oa, &ob, rnd, cos_bit);
+        EMIT(57, oa, e1); EMIT(7, ob, e1);
+        btf32_1_sc(c[59], c[5], o3[8], o3[23], &oa, &ob, rnd, cos_bit);
+        EMIT(5, oa, e1); EMIT(59, ob, e1);
+        btf32_1_sc(c[27], c[37], o3[9], o3[22], &oa, &ob, rnd, cos_bit);
+        EMIT(37, oa, e1); EMIT(27, ob, e1);
+        btf32_1_sc(c[43], c[21], o3[10], o3[21], &oa, &ob, rnd, cos_bit);
+        EMIT(21, oa, e1); EMIT(43, ob, e1);
+        btf32_1_sc(c[11], c[53], o3[11], o3[20], &oa, &ob, rnd, cos_bit);
+        EMIT(53, oa, e1); EMIT(11, ob, e1);
+        btf32_1_sc(c[51], c[13], o3[12], o3[19], &oa, &ob, rnd, cos_bit);
+        EMIT(13, oa, e1); EMIT(51, ob, e1);
+        btf32_1_sc(c[19], c[45], o3[13], o3[18], &oa, &ob, rnd, cos_bit);
+        EMIT(45, oa, e1); EMIT(19, ob, e1);
+        btf32_1_sc(c[35], c[29], o3[14], o3[17], &oa, &ob, rnd, cos_bit);
+        EMIT(29, oa, e1); EMIT(35, ob, e1);
+        btf32_1_sc(c[3], c[61], o3[15], o3[16], &oa, &ob, rnd, cos_bit);
+        EMIT(61, oa, e1); EMIT(3, ob, e1);
+    }
+
+#undef EMIT
+#undef LOAD16
+}
+
+uint64_t svt_av1_fwd_txfm2d_64x64_energy_lbd_avx512(int16_t* input, int32_t* output, uint32_t stride, TxType tx_type,
+                                                    uint8_t bd) {
+    if (bd != EB_EIGHT_BIT || tx_type != DCT_DCT) {
+        return svt_av1_fwd_txfm2d_64x64_energy_avx512(input, output, stride, tx_type, bd);
+    }
+
+    DECLARE_ALIGNED(64, int16_t, row16[64 * 64]);
+    const __m512i r2 = _mm512_set1_epi16(2);
+
+    // Column pass in int16 (even/odd split) + fused int16 transpose straight into row16.
+    for (int g2 = 0; g2 < 2; g2++) {
+        __m512i cin[64], cout[64];
+        for (int p = 0; p < 64; p++) {
+            cin[p] = _mm512_loadu_si512((const void*)(input + p * stride + 32 * g2));
+        }
+        fdct64_x32_eo_avx512(cin, cout, 13);
+        const int col_base = 32 * g2;
+        for (int rb = 0; rb < 64; rb += 8) {
+            __m256i lo[8], hi[8];
+            for (int r = 0; r < 8; r++) {
+                const __m512i v = _mm512_srai_epi16(_mm512_adds_epi16(cout[rb + r], r2), 2);
+                lo[r]           = _mm512_castsi512_si256(v);
+                hi[r]           = _mm512_extracti64x4_epi64(v, 1);
+            }
+            transpose_8x16_to_row16_avx512(lo, &row16[(col_base + 0) * 64 + rb], &row16[(col_base + 8) * 64 + rb]);
+            transpose_8x16_to_row16_avx512(hi, &row16[(col_base + 16) * 64 + rb], &row16[(col_base + 24) * 64 + rb]);
+        }
+    }
+
+    // Row pass in 4 groups of 16, fusing energy accumulation in registers.
+    __m512i  kept[64];
+    __m512i  e0  = _mm512_setzero_si512();
+    __m512i  e1  = _mm512_setzero_si512();
+    __m512i* out = (__m512i*)output;
+
+    fdct64_row_energy_x16_avx512(row16, 0, 1, kept, &e0, &e1);
+    fdct64_row_energy_x16_avx512(row16, 1, 1, kept, &e0, &e1);
+    fdct64_row_energy_x16_avx512(row16, 2, 0, kept, &e0, &e1);
+    fdct64_row_energy_x16_avx512(row16, 3, 0, kept, &e0, &e1);
+
+    transpose_16x16_stride_avx512(2, &kept[0], &out[0]);
+    transpose_16x16_stride_avx512(2, &kept[1], &out[32]);
+    transpose_16x16_stride_avx512(2, &kept[32], &out[1]);
+    transpose_16x16_stride_avx512(2, &kept[33], &out[33]);
+    return (uint64_t)_mm512_reduce_add_epi64(_mm512_add_epi64(e0, e1));
 }
