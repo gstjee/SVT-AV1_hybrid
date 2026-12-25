@@ -1580,6 +1580,46 @@ All **6/6 SHA-256 PASS** on first compile (`--enable-avx512-tx-opt 1 --enable-cf
   2. **1D Horizontal Convolve (AVX-512):** `svt_av1_convolve_x_sr_avx512` (`0.67%`) + `jnt_convolve_x_6tap_avx512` (`0.49%`) = `1.16%`; plus `convolve_2d_sr_hor_6tap_avx512` `w=32` fallback (`0.61%`).
   3. **Top pure AVX-512 kernels:** `svt_aom_src_var_avx512icl` (`2.03%`, #2), `svt_sad_loop_16xh_sea_avx512` (`1.93%`), `svt_aom_sub_pixel_variance64xh_avx512` (`1.78%`), `fdct64_x32_eo_avx512` (`1.75%`), `svt_spatial_full_distortion_kernel_avx512` (`1.67%`).
 
+---
+
+## 39. `h_v2.14` — `hor_6tap` `w=32` Unroll + 2-Row/4-Row ZMM `convolve_x_sr` & `jnt_convolve_x`
+
+*(Scope: Preset 5 @ 1080p, `LTO=OFF`, `PGO=OFF`, `SVT_AV1_STAGE_PROF=OFF`, `-mno-avx` untouched on `CODEC`, **TDP locked at 12W** via `intel-rapl-mmio:0` PL1/PL2=`12000000` µW, 100% bit-exact. Locked benchmark rule: **`H_10s.y4m` ONLY, Preset 5, CRF 34, `WARMUP=2`, `RUNS=6`**.)*
+
+### Warmed Tiger Lake Microbenchmarks (all verified `exact_match=1` where applicable)
+- **Dropped (`vpermb` / `AVX-512VBMI` slower than `vpshufb` on Willow Cove):** `w64_vbmi_1r` `1166.3 vs 781.0 cyc` (**149.3%**, **49.3% slower**); `w32_vbmi_2r` `257.7 vs 191.8 cyc` (**134.4%**, **34.4% slower**); `srx6_w16_zmm_pk` `83.3 vs 63.0 cyc` (**132.2%**, **32.2% slower** than `cvtepi16_epi8`).
+- **Kept winners:**
+  - `jnt_noavg_w16x16` (`2-row ZMM`): `111.8 → 69.3 cyc` (**62.0%**, **61.3% faster**)
+  - `srx6_w16x16` (`2-row ZMM` + `cvtepi16_epi8`): `92.9 → 63.0 cyc` (**67.8%**, **47.5% faster**)
+  - `srx6_w8x16` (`4-row ZMM`): `52.2 → 43.7 cyc` (**83.7%**, **19.5% faster**)
+  - `hor6_w32x32` (`4-row unroll`): `213.5 → 184.6 cyc` (**86.5%**, **15.7% faster**)
+
+### Changes Completed in `h_v2.14` (`--enable-avx512-tx-opt` + `EB_CPU_FLAGS_AVX512ICL`)
+1. **`Source/Lib/ASM_AVX512/convolve_2d_avx512icl.c`:**
+   - Replaced `w == 32` fallback in `svt_av1_convolve_2d_sr_hor_6tap_avx512vnni` with a 4-row unrolled `xy_x_6tap_32x2_avx512` loop (`zmm_stack_ops = 0`).
+   - Added `svt_av1_convolve_x_sr_avx512vnni` (`6-tap` & `8-tap` `w==16` 2-row ZMM + `cvtepi16_epi8`, `w==8` 4-row ZMM; `zmm_stack_ops = 0`).
+   - Added `svt_av1_jnt_convolve_x_avx512vnni` (`6-tap`, `!use_jnt_comp_avg`, `avg` & `no_avg`, `w==16` 2-row ZMM, `w==8` 4-row ZMM; `zmm_stack_ops = 0`).
+2. **`Source/Lib/Codec/common_dsp_rtcd.{h,c}`:** declared and bound `svt_av1_convolve_x_sr` and `svt_av1_jnt_convolve_x` inside `svt_aom_enable_common_avx512_tx_opt()` under `EB_CPU_FLAGS_AVX512ICL`.
+3. **`Source/API/EbSvtAv1Enc.h`:** bumped `SVT_AV1_HYBRID_VERSION` to `"h_v2.14"`; rebuilt `HybridBin/` (`lto_priv=0`, `vk_stage_prof=0`).
+
+### Bit-Exact Verification & `SIGPROF` Proof (`H_10s.y4m`, Preset 5, CRF 34)
+- **6/6 SHA-256 PASS** (`H_10s` CRF 12/34/55 + `testsrc2` CRF 18/34/50; `H_10s` CRF 34 `be178d39abd6ba73498c3a24dfc5362c57c0b8a63fb73b833a148030c3440343`).
+- **`SIGPROF` (`h_v2.13` `62,107` → `h_v2.14` `61,784` samples, `drops=0`):**
+  - `hor_6tap` (`vnni` + `avx512`): `735 + 366 = 1,101` → **`1,085 + 1 = 1,086`** (**98.6%**, **1.4% faster**; `hor_6tap_avx512` fallback eliminated).
+  - `jnt_convolve_x` (6-tap + wrapper): `342 + 27 = 369` → **`237 + 73 + 11 = 321`** (**87.0%**, **15.0% faster**, `48` samples dropped).
+  - `convolve_x_sr`: `375` → `284 + 103 = 387` (**103.2%**, **3.2% slower**; remaining `284` samples are `w==32/64` `avx512`).
+  - Combined (`hor_6tap` + `convolve_x_sr` + `jnt_convolve_x` 6-tap): `1,845 → 1,794` (**97.2%**, **2.8% faster**).
+
+### Verified 12W Interleaved Benchmark (`H_10s.y4m` only, Preset 5, CRF 34, `WARMUP=2`, `RUNS=6`)
+*(Format: new value as % of baseline, with explicit faster/slower wording.)*
+
+| Variant | Wall Time (Base → Hyb) | FPS (Base → Hyb) | User CPU (Base → Hyb) | Clocks / Temp |
+|---|---:|---:|---:|---|
+| **`h_v2.14`** | `11.1150→10.3650s` (**93.25%**, **7.24% faster**) | `22.757→24.467` (**107.51%**, **7.51% faster**) | `71.55→65.55s` (**91.61%**, **9.15% faster**) | `1885→1880 MHz`, `65.6→65.4°C` |
+
+- **Takeaway:** **New all-time fastest absolute 12W `HYB` medians** — **`10.3650s` wall (`10.25s` best round!)**, **`24.467 fps` (`24.730 fps` best round!)**, **`65.55s` user CPU** (down `0.10s` below `h_v2.13`'s `65.65s`, **`6.00s` saved** vs baseline). Baseline ran cooler (`65.6°C` vs `66.6°C` in `h_v2.13`), yielding a lower baseline median (`11.1150s` vs `11.3700s`). One outlier rerun (`base r4` `12.24s → 11.44s`) handled automatically by `bench_p5_1080p.sh`.
+- **Next top targets:** `svt_lbd_fwd_txfm2d_16x16_dct_avx2` (`fdct16_x16_avx2`, `37` stack spills, `0.54%`), `svt_aom_src_var_avx512icl` (`2.03%`), `svt_sad_loop_16xh_sea_avx512` (`1.93%`), `fdct64_x32_eo_avx512` (`1.75%`), `svt_spatial_full_distortion_kernel_avx512` (`1.67%`).
+
 
 
 
