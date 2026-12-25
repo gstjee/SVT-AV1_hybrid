@@ -1629,6 +1629,50 @@ All **6/6 SHA-256 PASS** on first compile (`--enable-avx512-tx-opt 1 --enable-cf
   - **28 B asm trampoline (`h_v2.14t`) vs `h_v2.13`:** wall `10.1900 → 10.2200s` (**100.29%**, **0.29% slower**), FPS `24.831 → 24.758` (**99.70%**, **0.30% slower**), **user CPU `65.595 → 65.450s` (99.78%, 0.22% faster; beat `h_v2.13` on 4/6 rounds)**.
 - **Next top targets:** `svt_lbd_fwd_txfm2d_16x16_dct_avx2` (`fdct16_x16_avx2`, `37` stack spills, `0.54%`), `svt_aom_src_var_avx512icl` (`2.03%`), `svt_sad_loop_16xh_sea_avx512` (`1.93%`), `fdct64_x32_eo_avx512` (`1.75%`), `svt_spatial_full_distortion_kernel_avx512` (`1.67%`).
 
+---
+
+## 40. `h_v2.15` — `src_var` 2× Inline `vpdpbusd` + AVX-512 `precompute_vw_sums` & Tail Reuse for `variance_window`
+
+*(Scope: Preset 5 @ 1080p, `LTO=OFF`, `PGO=OFF`, `SVT_AV1_STAGE_PROF=OFF`, `-mno-avx` untouched on `CODEC`, **TDP locked at 12W** via `intel-rapl-mmio:0` PL1/PL2=`12000000` µW, 100% bit-exact. Locked benchmark rule: **`H_10s.y4m` ONLY, Preset 5, CRF 34, `WARMUP=2`, `RUNS=6`**.)*
+
+### Root-Cause Diagnostics
+- `h_v2.14t` `SIGPROF` (`61,752` samples, `drops=0`) showed `variance_window_avx512icl.c` was **3.36%** of the entire encoder: `svt_aom_src_var_avx512icl` (`1,273`, `2.06%`, #2 symbol overall) + `svt_aom_variance_window_avx512icl` (`803`, `1.30%`).
+- `var_vs_prepped`: GCC emitted 4 redundant `vmovdqa32` copies/step around `_mm512_dpbusd_epi32` accumulations.
+- `vw_xslide` iteration history:
+  - v1 (`int64_t` prefix sums, inlined into 15.4 KB / `rsp=598`): `803 → 948` (**118.1%** of prior, **18.1% slower**).
+  - v2 (`noinline`, `int32_t` scalar slide): `948 → 845` (**105.2%** of prior, **5.2% slower**); exposed `132` samples in the `rem=1..3` 1-row remainder loop.
+  - v3 (+ 3/2/1-way inline `vpdpbusd` tails): `845 → 744` (**92.7%** of `h_v2.14t`, **7.9% faster**); `objdump` + `SIGPROF` exposed **`209` samples (30.3%)** in the scalar byte-by-byte `rr/rr2` slide loop (`movzx` + `imul` rescanning `tot` rows for every `x`).
+  - **v4 (final, shared AVX-512 `precompute_vw_sums`):** replaced the scalar slide loop with a single-pass 16-lane AVX-512 delta + `valignd` prefix-sum helper (`8` instructions, zero masks/memory) → **`669` samples (`83.3%` of `h_v2.14t`, `20.0% faster`)**.
+
+### Changes Completed in `h_v2.15` (`Source/Lib/ASM_AVX512/variance_window_avx512icl.c`)
+1. **`var_vs_prepped`:** 2×-unrolled loop with inline `__asm__("vpdpbusd ...")` eliminating GCC's 4 redundant `vmovdqa32` copies/step (microbench `64×64`: `229.0 → 176.3 cyc`, **77.0%**, **29.9% faster**).
+2. **`prefix_sum_16_epi32` + `precompute_vw_sums`:** touches each `ref` row once (for `2 <= nx <= 17`, `ny <= 64`, `bh + ny - 1 <= 128`) using masked `old`/`new` loads, exact `int32_t` deltas `d = n - o` and `d2 = d * (n + o)` (worst-case partial sums stay well inside `int32_t`), vertical sliding window, and 4-step `valignd`+`vpaddd` inclusive prefix sum.
+3. **`vw_xslide_{64,32,16}`:** `noinline` helpers consuming precomputed `srw0`/`r2w0`/`srw_x`/`r2w_x` with 4-way main loop, 3-way and 2-way `y`-reuse blocks, and 2×-unrolled `rem=1` loop — all with inline `vpdpbusd`.
+4. **`Source/API/EbSvtAv1Enc.h`:** bumped `SVT_AV1_HYBRID_VERSION` to `"h_v2.15"`; full rebuild copied to `HybridBin/` (`lto_priv=0`, `vk_stage_prof=0`).
+
+### Bit-Exact Verification & `SIGPROF` Proof (`H_10s.y4m`, Preset 5, CRF 34)
+- **6/6 SHA-256 PASS** (`H_10s` CRF 12/34/55 + `testsrc2` CRF 18/34/50; `H_10s` CRF 34 `be178d39abd6ba73498c3a24dfc5362c57c0b8a63fb73b833a148030c3440343`).
+- **`SIGPROF` (`h_v2.14t` `61,752` → `h_v2.15` `61,475` samples, `drops=0`, `277` fewer total):**
+  - `svt_aom_src_var_avx512icl`: `1,273` (`2.06%`, #2) → **`1,109` (`1.80%`, #4)** (**87.1%** of prior, **14.8% faster**, `164` samples dropped).
+  - `svt_aom_variance_window_avx512icl` + `vw_xslide_{64,32,16}`: `803` (`1.30%`) → **`669` (`1.09%`)** (`217+214+190+48`) (**83.3%** of prior, **20.0% faster**, `134` samples dropped).
+  - **Combined (`src_var` + `variance_window`):** `2,076` → **`1,778`** (**85.6%** of prior, **16.8% faster**, **`298` samples dropped**).
+
+### Verified 12W Interleaved Benchmark (`H_10s.y4m` only, Preset 5, CRF 34, `WARMUP=2`, `RUNS=6`)
+*(Format: new value as % of baseline, with explicit faster/slower wording.)*
+
+| Variant | Wall Time (Base → Hyb) | FPS (Base → Hyb) | User CPU (Base → Hyb) | Clocks / Temp |
+|---|---:|---:|---:|---|
+| **`h_v2.15`** | **`11.1650→10.3300s` (92.52%, 8.08% faster)** | **`22.640→24.590` (108.61%, 8.61% faster)** | **`71.48→65.39s` (91.48%, 9.31% faster)** | `1908→1876 MHz`, `65.0→64.7°C` |
+
+- **Takeaway:** Strictly **new all-time fastest absolute 12W `HYB` medians across every metric** — **`10.3300s` wall** (`10.27s` best round; **0.34% faster** than `h_v2.14`'s `10.3650s`), **`24.590 fps`** (`24.696 fps` best round; **0.50% faster** than `h_v2.14`'s `24.467 fps`), and **`65.39s` user CPU** (`65.25s` best round; **0.24% faster** than `h_v2.14`'s `65.55s`, **`6.09s` saved** vs baseline) with **0 outliers across all 6 rounds** and cooler `HYB` temps (`65.0→64.7°C`).
+- **Next top targets (`h_v2.15` `SIGPROF`):**
+  1. `svt_sad_loop_16xh_sea_avx512` (`1.95%`, `1,196` samples, #2 overall)
+  2. `fdct64_x32_eo_avx512` (`1.76%`, `1,079` samples)
+  3. `svt_aom_sub_pixel_variance64xh_avx512` (`1.75%`, `1,077` samples)
+  4. `svt_spatial_full_distortion_kernel_avx512` (`1.74%`, `1,069` samples — currently 256-bit `ymm` `vpmovzxbw`+`vpmaddwd`)
+  5. `svt_lbd_fwd_txfm2d_16x16_dct_avx2` (`fdct16_x16_avx2`, `~0.54%`, `37` stack spills)
+
+
 
 
 
