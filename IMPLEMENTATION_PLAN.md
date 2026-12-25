@@ -1890,6 +1890,32 @@ All **6/6 SHA-256 PASS** on first compile (`--enable-avx512-tx-opt 1 --enable-cf
 - FPS: `22.800 → 24.916` (**109.28%**, **9.28% faster**; peak round `25.154 fps`)
 - User CPU: `71.49 → 64.78s` (**90.61%**, **10.36% faster**; `6.71s` saved; best round `64.68s`)
 
+## 48. `h_v2.23` — Full Top-60 Audit: `tpl_model_update_b` Zero-`idiv` Power-of-2 Shifts + `ext_all_sad_pre` Unmasked Load
+
+### Changes
+1. **Automated Top-60 `SIGPROF` Audit (`h_v2.22`, `60,968` samples):**
+   - Scanned top 45 symbols for `stack_refs`, `idiv`, `calls`, and peak single-PC stalls. Found `tpl_mc_flow_synthesizer` (`581` samples, **`8` hot `idiv` hits**), `svt_ext_all_sad_pre_8x8_16x16_avx512` (`792` samples, `18.9%` masked-ZMM load stall), `svt_av1_copy_wxh_8bit_avx512` (`412` samples, `40.3%` `inc eax`), `compute_stats_win5_avx512` (`533` samples, `vpmaddwd`+`vpaddd`), `svt_residual_kernel8bit_avx512` (`495` samples, `vpermq`+`unpack`), and `svt_memcpy_intrin_avx2` (`288` samples, 32B + byte tail).
+2. **`Source/Lib/Codec/src_ops_process.c` (`tpl_model_update_b`):**
+   - Replaced all `round_floor` (`idiv`) and 64-bit `/ pix_num` (`cqo; idiv`) with exact power-of-2 floor masks (`& ~(b - 1)`) and truncating signed shifts (`tpl_div_pow2_trunc_i64`).
+   - Hoisted `tot_dep_dist`/`tot_dep_rate` outside the 4-block loop and added a single-update fast path when `mi_width == step && mi_height == step`.
+3. **`Source/Lib/ASM_AVX512/compute_sad_intrin_avx512.c` (`ext_sad_8x8_row4_avx512`):**
+   - Replaced masked 64B ZMM load (`_mm512_maskz_loadu_epi64(0x1F, ref)`) with unmasked 32B + 8B loads + `vinserti64x4` (exact 40B span) and paired `vpaddusw` (`d0 + d1`).
+4. **Reverted:** `copy_wxh_avx512.c` 4× row unroll (`412 → 470` samples, **114.1%**, **12.3% slower**) reverted cleanly back to `412`.
+5. **`Source/API/EbSvtAv1Enc.h`:** bumped `SVT_AV1_HYBRID_VERSION` to `h_v2.23`.
+
+### Bit-Exact Verification & `SIGPROF` Proof (`H_10s.y4m`, Preset 5, CRF 34)
+- **6/6 SHA-256 PASS** (`H_10s` CRF 12/34/55 + `testsrc2` CRF 18/34/50).
+- `lto_priv=0`, `vk_stage_prof=0`; `SIGPROF` (`61,414` total, `drops=0`):
+  - `tpl_mc_flow_synthesizer`: `581 → 402` (**69.2%**, **44.5% faster**, `179` dropped; `389` in initial run).
+  - `svt_av1_copy_wxh_8bit_avx512`: `412` (exact restore after revert).
+  - `svt_ext_all_sad_pre_8x8_16x16_avx512`: `792 → 743` (run 1) / `802` (run 2, ~flat).
+
+### Verified 12W Benchmark (`H_10s.y4m` only, Preset 5, CRF 34, `WARMUP=2`, `RUNS=6`, `0` outliers)
+- PL1=PL2=`12000000` µW, **`1884 → 1884 MHz`**, **`66.4 → 66.4°C`** (dead-matched clocks & thermals)
+- Wall: **`11.0250 → 10.0700s`** (**91.34%**, **9.48% faster**; **round 1 broke 10s at `9.98s`!**)
+- FPS: **`22.960 → 25.139`** (**109.49%**, **9.49% faster**; **peak round `25.379 fps`!**)
+- User CPU: **`71.48 → 64.62s`** (**90.40%**, **10.62% faster**; `6.86s` saved; **peak round `64.34s`!**)
+
 
 
 

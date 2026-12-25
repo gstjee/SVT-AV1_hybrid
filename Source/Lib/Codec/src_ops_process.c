@@ -1721,6 +1721,11 @@ static int64_t delta_rate_cost(int64_t delta_rate, int64_t recrf_dist, int64_t s
 * Genrate TPL MC Flow Synthesizer
 ************************************************/
 
+static INLINE int64_t tpl_div_pow2_trunc_i64(int64_t v, int sh) {
+    const int64_t mask = ((int64_t)1 << sh) - 1;
+    return (v + ((v >> 63) & mask)) >> sh;
+}
+
 static AOM_INLINE void tpl_model_update_b(PictureParentControlSet* ref_pcs_ptr, PictureParentControlSet* pcs,
                                           TplStats* tpl_stats_ptr, int mi_row, int mi_col, const BlockSize bsize) {
     Av1Common* ref_cm = ref_pcs_ptr->av1_cm;
@@ -1729,46 +1734,59 @@ static AOM_INLINE void tpl_model_update_b(PictureParentControlSet* ref_pcs_ptr, 
     const int ref_pos_row = mi_row * MI_SIZE + full_mv.y;
     const int ref_pos_col = mi_col * MI_SIZE + full_mv.x;
 
-    const int bw         = 4 << mi_size_wide_log2[bsize];
-    const int bh         = 4 << mi_size_high_log2[bsize];
+    const int bw_log2    = 2 + mi_size_wide_log2[bsize];
+    const int bh_log2    = 2 + mi_size_high_log2[bsize];
+    const int bw         = 1 << bw_log2;
+    const int bh         = 1 << bh_log2;
+    const int pix_log2   = bw_log2 + bh_log2;
+    const int pix_num    = 1 << pix_log2;
     const int mi_height  = mi_size_high[bsize];
     const int mi_width   = mi_size_wide[bsize];
-    const int pix_num    = bw * bh;
     const int shift      = pcs->tpl_ctrls.synth_blk_size == 8 ? 1 : pcs->tpl_ctrls.synth_blk_size == 16 ? 2 : 3;
-    const int mi_cols_sr = ((ref_pcs_ptr->aligned_width + 15) / 16) << 2;
+    const int step       = 1 << shift;
+    const int mi_cols_sr = ((ref_pcs_ptr->aligned_width + 15) >> 4) << 2;
+    const int tpl_stride = mi_cols_sr >> shift;
+    const int ref_rows_p = ref_cm->mi_rows * MI_SIZE;
+    const int ref_cols_p = ref_cm->mi_cols * MI_SIZE;
+    TplStats** const ref_stats = ref_pcs_ptr->pa_me_data->tpl_stats;
 
-    // top-left on grid block location in pixel
-    int grid_pos_row_base = round_floor(ref_pos_row, bh) * bh;
-    int grid_pos_col_base = round_floor(ref_pos_col, bw) * bw;
-    int block;
+    // Power-of-two floor alignment (identical to round_floor(pos, b) * b, zero idiv).
+    const int grid_pos_row_base = ref_pos_row & ~(bh - 1);
+    const int grid_pos_col_base = ref_pos_col & ~(bw - 1);
 
-    int64_t cur_dep_dist = tpl_stats_ptr->recrf_dist - tpl_stats_ptr->srcrf_dist;
-    int64_t mc_dep_dist  = tpl_stats_ptr->mc_dep_dist * (tpl_stats_ptr->recrf_dist - tpl_stats_ptr->srcrf_dist) /
-        tpl_stats_ptr->recrf_dist;
-    int64_t delta_rate  = tpl_stats_ptr->recrf_rate - tpl_stats_ptr->srcrf_rate;
-    int64_t mc_dep_rate = pcs->tpl_ctrls.compute_rate
-        ? delta_rate_cost(tpl_stats_ptr->mc_dep_rate, tpl_stats_ptr->recrf_dist, tpl_stats_ptr->srcrf_dist, pix_num)
-        : 0;
+    const int64_t cur_dep_dist = tpl_stats_ptr->recrf_dist - tpl_stats_ptr->srcrf_dist;
+    const int64_t mc_dep_dist  = tpl_stats_ptr->mc_dep_dist * cur_dep_dist / tpl_stats_ptr->recrf_dist;
+    const int64_t tot_dep_dist = cur_dep_dist + mc_dep_dist;
+    const int64_t delta_rate   = tpl_stats_ptr->recrf_rate - tpl_stats_ptr->srcrf_rate;
+    const int64_t mc_dep_rate  = pcs->tpl_ctrls.compute_rate
+         ? delta_rate_cost(tpl_stats_ptr->mc_dep_rate, tpl_stats_ptr->recrf_dist, tpl_stats_ptr->srcrf_dist, pix_num)
+         : 0;
+    const int64_t tot_dep_rate = delta_rate + mc_dep_rate;
 
-    for (block = 0; block < 4; ++block) {
-        int grid_pos_row = grid_pos_row_base + bh * (block >> 1);
-        int grid_pos_col = grid_pos_col_base + bw * (block & 0x01);
+    for (int block = 0; block < 4; ++block) {
+        const int grid_pos_row = grid_pos_row_base + ((block & 2) ? bh : 0);
+        const int grid_pos_col = grid_pos_col_base + ((block & 1) ? bw : 0);
 
-        if (grid_pos_row >= 0 && grid_pos_row < ref_cm->mi_rows * MI_SIZE && grid_pos_col >= 0 &&
-            grid_pos_col < ref_cm->mi_cols * MI_SIZE) {
-            int overlap_area = get_overlap_area(grid_pos_row, grid_pos_col, ref_pos_row, ref_pos_col, block, bsize);
-            int ref_mi_row   = round_floor(grid_pos_row, bh) * mi_height;
-            int ref_mi_col   = round_floor(grid_pos_col, bw) * mi_width;
-            const int step   = 1 << (shift);
+        if ((unsigned)grid_pos_row < (unsigned)ref_rows_p && (unsigned)grid_pos_col < (unsigned)ref_cols_p) {
+            const int     overlap_area = get_overlap_area(grid_pos_row, grid_pos_col, ref_pos_row, ref_pos_col, block, bsize);
+            const int     ref_mi_row   = grid_pos_row >> 2;
+            const int     ref_mi_col   = grid_pos_col >> 2;
+            const int64_t add_dist     = tpl_div_pow2_trunc_i64(tot_dep_dist * overlap_area, pix_log2);
+            const int64_t add_rate     = tpl_div_pow2_trunc_i64(tot_dep_rate * overlap_area, pix_log2);
+            assert(overlap_area >= 0);
 
-            for (int idy = 0; idy < mi_height; idy += step) {
-                for (int idx = 0; idx < mi_width; idx += step) {
-                    TplStats* ref_tpl_stats_ptr =
-                        ref_pcs_ptr->pa_me_data->tpl_stats[((ref_mi_row + idy) >> shift) * (mi_cols_sr >> shift) +
-                                                           ((ref_mi_col + idx) >> shift)];
-                    ref_tpl_stats_ptr->mc_dep_dist += ((cur_dep_dist + mc_dep_dist) * overlap_area) / pix_num;
-                    ref_tpl_stats_ptr->mc_dep_rate += ((delta_rate + mc_dep_rate) * overlap_area) / pix_num;
-                    assert(overlap_area >= 0);
+            if (mi_width == step && mi_height == step) {
+                TplStats* const dst = ref_stats[(ref_mi_row >> shift) * tpl_stride + (ref_mi_col >> shift)];
+                dst->mc_dep_dist += add_dist;
+                dst->mc_dep_rate += add_rate;
+            } else {
+                for (int idy = 0; idy < mi_height; idy += step) {
+                    TplStats** const row_ptr = ref_stats + ((ref_mi_row + idy) >> shift) * tpl_stride;
+                    for (int idx = 0; idx < mi_width; idx += step) {
+                        TplStats* const dst = row_ptr[(ref_mi_col + idx) >> shift];
+                        dst->mc_dep_dist += add_dist;
+                        dst->mc_dep_rate += add_rate;
+                    }
                 }
             }
         }

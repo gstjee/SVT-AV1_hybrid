@@ -5118,11 +5118,14 @@ void svt_ext_all_sad_prep_src_avx512(const uint8_t* src, uint32_t src_stride, bo
 }
 
 static INLINE __m512i ext_sad_8x8_row4_avx512(const __m512i* const s, const uint8_t* ref, __m512i sum) {
-    // lane k = ref bytes [8k, 8k + 16); the 40-byte masked load reads no further than the AVX2 kernel
-    const __m512i r  = _mm512_maskz_loadu_epi64(0x1F, ref);
-    const __m512i rr = _mm512_permutexvar_epi64(_mm512_setr_epi64(0, 1, 1, 2, 2, 3, 3, 4), r);
-    sum              = _mm512_adds_epu16(sum, _mm512_dbsad_epu8(_mm512_loadu_si512(s), rr, 0x94));
-    return _mm512_adds_epu16(sum, _mm512_dbsad_epu8(_mm512_loadu_si512(s + 1), rr, 0xE9));
+    // lane k = ref bytes [8k, 8k + 16); unmasked 32B + 8B read avoids masked-ZMM load stall (exact 40B span).
+    const __m256i rlo = _mm256_loadu_si256((const __m256i*)ref);
+    const __m256i rhi = _mm256_castsi128_si256(_mm_loadl_epi64((const __m128i*)(ref + 32)));
+    const __m512i r   = _mm512_inserti64x4(_mm512_castsi256_si512(rlo), rhi, 1);
+    const __m512i rr  = _mm512_permutexvar_epi64(_mm512_setr_epi64(0, 1, 1, 2, 2, 3, 3, 4), r);
+    const __m512i d0  = _mm512_dbsad_epu8(_mm512_loadu_si512(s), rr, 0x94);
+    const __m512i d1  = _mm512_dbsad_epu8(_mm512_loadu_si512(s + 1), rr, 0xE9);
+    return _mm512_adds_epu16(sum, _mm512_adds_epu16(d0, d1));
 }
 
 // tl/tr/bl/br: eight-position SADs of the four 8x8 blocks of one 16x16
