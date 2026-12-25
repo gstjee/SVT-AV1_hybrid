@@ -820,16 +820,31 @@ static AOM_FORCE_INLINE void refresh_nz_ctx_2d(int8_t* nz_ctx, const uint8_t* le
 // its scan index. The tight loop keeps the counters in registers.
 static AOM_FORCE_INLINE int skip_zero_coeffs_2d(int si, int si_end, const int16_t* scan, const TranLow* qcoeff,
                                                 const int8_t* nz_ctx, const LvMapCoeffCost* txb_costs, int* accu_rate) {
-    int rate = *accu_rate;
-    for (; si >= si_end; --si) {
-        const int ci = scan[si];
-        if (qcoeff[ci]) {
-            break;
+    int                  rate   = *accu_rate;
+    const int16_t*       sp     = scan + si;
+    const int16_t* const sp_end = scan + si_end;
+    if (txb_costs->base_cost16_ok) {
+        const int16_t* const bc0 = txb_costs->base_cost16[0];
+        while (sp >= sp_end) {
+            const int ci = *sp;
+            if (qcoeff[ci]) {
+                break;
+            }
+            rate += bc0[nz_ctx[ci]];
+            --sp;
         }
-        rate += txb_costs->base_cost[nz_ctx[ci]][0];
+    } else {
+        while (sp >= sp_end) {
+            const int ci = *sp;
+            if (qcoeff[ci]) {
+                break;
+            }
+            rate += txb_costs->base_cost[nz_ctx[ci]][0];
+            --sp;
+        }
     }
     *accu_rate = rate;
-    return si;
+    return (int)(sp - scan);
 }
 
 static AOM_FORCE_INLINE void update_coeff_eob(int* accu_rate, int64_t* accu_dist, uint16_t* eob, int* nz_num,
@@ -1444,6 +1459,22 @@ static AOM_FORCE_INLINE int get_eob_cost_fast(int eob, const LvMapEobCost* txb_e
     return eob_cost;
 }
 
+// Outline the rare abs_qc > NUM_BASE_LEVELS (2.8% of eob_loop_2d_nz) BR cost lookups so the hot
+// abs_qc == 1..3 paths in svt_av1_optimize_b_fast keep tighter code and lower register pressure.
+static __attribute__((noinline)) void get_br_costs_eob_cold(TranLow abs_qc, TranLow abs_qc_low, int ci, int bwl,
+                                                            TxClass tx_class, const uint8_t* levels,
+                                                            const LvMapCoeffCost* txb_costs, int* br_hi, int* br_lo,
+                                                            int* bre_hi, int* bre_lo) {
+    const int  br_ctx     = get_br_ctx(levels, ci, bwl, tx_class);
+    const int* lps        = txb_costs->lps_cost[br_ctx];
+    const int  br_ctx_eob = get_br_ctx_eob(ci, bwl, tx_class);
+    const int* lps_eob    = txb_costs->lps_cost[br_ctx_eob];
+    *br_hi                = get_br_cost(abs_qc, lps);
+    *br_lo                = (abs_qc_low > NUM_BASE_LEVELS) ? get_br_cost(abs_qc_low, lps) : 0;
+    *bre_hi               = get_br_cost(abs_qc, lps_eob);
+    *bre_lo               = (abs_qc_low > NUM_BASE_LEVELS) ? get_br_cost(abs_qc_low, lps_eob) : 0;
+}
+
 static AOM_FORCE_INLINE void update_coeff_eob_fast_rdoq(int* accu_rate, int64_t* accu_dist, uint16_t* eob, int* nz_num,
                                                         int* nz_ci, int si, TxSize tx_size, TxClass tx_class, int bwl,
                                                         int height, int dc_sign_ctx, int64_t rdmult, int shift,
@@ -1455,7 +1486,7 @@ static AOM_FORCE_INLINE void update_coeff_eob_fast_rdoq(int* accu_rate, int64_t*
     const int     ci        = scan[si];
     const TranLow qc        = qcoeff[ci];
     const int     coeff_ctx = nz_ctx ? nz_ctx[ci] : get_lower_levels_ctx(levels, ci, bwl, tx_size, tx_class);
-    if (qc == 0) {
+    if (!nz_ctx && qc == 0) {
         *accu_rate += txb_costs->base_cost[coeff_ctx][0];
         return;
     }
@@ -1534,20 +1565,15 @@ static AOM_FORCE_INLINE void update_coeff_eob_fast_rdoq(int* accu_rate, int64_t*
         rate_coeff_eob     = new_eob_cost + eob_bc[abs_qc - 1] + sign_cost;
         rate_coeff_eob_low = new_eob_cost + eob_bc[abs_qc_low - 1] + sign_cost;
     } else {
-        const int    br_ctx     = get_br_ctx(levels, ci, bwl, tx_class);
-        const int*   lps        = txb_costs->lps_cost[br_ctx];
-        const int    br_ctx_eob = get_br_ctx_eob(ci, bwl, tx_class);
-        const int*   lps_eob    = txb_costs->lps_cost[br_ctx_eob];
-        const int    clamped    = AOMMIN(abs_qc, 3);
-        const int    clamped_lo = AOMMIN(abs_qc_low, 3);
-        const int    br_hi      = get_br_cost(abs_qc, lps);
-        const int    br_lo      = (abs_qc_low > NUM_BASE_LEVELS) ? get_br_cost(abs_qc_low, lps) : 0;
-        const int    bre_hi     = get_br_cost(abs_qc, lps_eob);
-        const int    bre_lo     = (abs_qc_low > NUM_BASE_LEVELS) ? get_br_cost(abs_qc_low, lps_eob) : 0;
-        rate                    = bc[clamped] + sign_cost + br_hi;
-        rate_low                = bc[clamped_lo] + sign_cost + br_lo;
-        rate_coeff_eob          = new_eob_cost + eob_bc[clamped - 1] + sign_cost + bre_hi;
-        rate_coeff_eob_low      = new_eob_cost + eob_bc[clamped_lo - 1] + sign_cost + bre_lo;
+        int       br_hi, br_lo, bre_hi, bre_lo;
+        const int clamped    = AOMMIN(abs_qc, 3);
+        const int clamped_lo = AOMMIN(abs_qc_low, 3);
+        get_br_costs_eob_cold(abs_qc, abs_qc_low, ci, bwl, tx_class, levels, txb_costs, &br_hi, &br_lo, &bre_hi,
+                              &bre_lo);
+        rate               = bc[clamped] + sign_cost + br_hi;
+        rate_low           = bc[clamped_lo] + sign_cost + br_lo;
+        rate_coeff_eob     = new_eob_cost + eob_bc[clamped - 1] + sign_cost + bre_hi;
+        rate_coeff_eob_low = new_eob_cost + eob_bc[clamped_lo - 1] + sign_cost + bre_lo;
     }
 
     int64_t rd     = RDCOST(rdmult, *accu_rate + rate, *accu_dist + dist);

@@ -1381,6 +1381,52 @@ All **6/6 SHA-256 PASS** on first compile (`--enable-avx512-tx-opt 1 --enable-cf
 
 - **Takeaway:** Strictly **new all-time 12W user CPU record** (`71.41→66.32s`, **92.87%** of baseline, **7.67% faster**, **`5.09s` saved!**; every commit from `h_v2.2` → `h_v2.8` has monotonically beaten the previous 12W user CPU record!).
 - **Remaining major untouched areas:** `TX_16X16` `dav1d` inverse transform (`2,339.7M`), `cost_coeffs_mid_raster_2d` (`2,016.9M`), `TX_64X64` forward transform (`8,002.1M`), `convolve_2d_sr` (`8,694.4M`, esp. `hor tap=6` `2,864.9M` and `w=16` `2,373.9M`), and `src_var` (`4,454.8M`).
+- **Correction (from `h_v2.9` live `SIGPROF`):** `jnt_convolve_*` is actually **4.89%** of the whole encoder at Preset 5 CRF 34 (`jnt_convolve_2d_ver_6tap_avx512` `1.32%` with `56` ZMM stack ops, `hor_6tap` `0.97%`, `ver_8tap` `0.40%` with `124` ZMM stack ops).
+
+---
+
+## 34. `h_v2.9` — Whole-Encoder `SIGPROF` Refresh + `svt_av1_optimize_b_fast` Tightening
+
+*(Scope: Preset 5 @ 1080p, `LTO=OFF`, `PGO=OFF`, `SVT_AV1_STAGE_PROF=OFF`, `-mno-avx` untouched on `CODEC`, **TDP locked at 12W** via `intel-rapl-mmio:0` PL1/PL2=`12000000` µW, 100% bit-exact. Locked benchmark rule: **`H_10s.y4m` ONLY, Preset 5, CRF 34, `WARMUP=2`, `RUNS=6`**.)*
+
+### Whole-Encoder Per-Thread `SIGPROF` Profile on `h_v2.8` (61,976 samples, `drops=0`)
+- Top categories: `ME/SAD/Variance` `19.26%`, `Transforms` `11.12%`, **`RDOQ (optimize_b)` `6.21%`**, `TPL/RefMV` `5.25%`, **`jnt_convolve` `4.89%`**, `convolve_sr` `4.15%`, `Quantize` `3.55%`, **`CDEF` `3.16%`**, `Memory/Copy` `2.88%`, `Distortion` `2.58%`, `Intra Pred` `2.17%`, `Coeff Cost/nz_ctx` `1.71%`, `Loop Restoration` `1.45%`.
+- Top newly uncovered non-`optimize_b` targets: `jnt_convolve_2d_ver_6tap_avx512` (`1.32%`, 56 ZMM stack ops) + `hor_6tap` (`0.97%`) + `ver_8tap` (`0.40%`, 124 ZMM stack ops); `svt_av1_fwd_txfm2d_16x16_N4_sub_dct_avx2` (`1.74%`, still AVX2); `cdef_8xn_native_s1` (`1.52%`) + `4xn_8_native_avx2` (`0.55%`, still AVX2).
+
+### `svt_av1_optimize_b_fast` TLS Breakdown (`h_v2.8`, `H_10s.y4m` P5 CRF 34)
+- `OB_EOB 2D_nz`: `8,400.6M` (`56.73M` zero coeffs skipped, `avg_run=4.45`, `q1=85.6%`, `q2..3=11.6%`, `q4+=2.8%`).
+- `OB_SIMP 2D_nz`: `6,192.3M` (`43.49M` iters: `z=41.9%`, `q1=32.5%`, `q2+=25.6%`).
+- `OB_SETUP`: `1,688.4M` (`init_lvl=566.6M`, `nz_ctx=587.1M`). `OB_EOB 2D_null`: `1,122.0M`. `OB_DC`: `485.9M`.
+
+### Changes Completed in `h_v2.9` (`Source/Lib/Codec/full_loop.c`)
+1. **`skip_zero_coeffs_2d`:** use already-precomputed contiguous `txb_costs->base_cost16[0]` (52 B for all 26 `TX_CLASS_2D` contexts vs `1,344 B` strided `base_cost[ctx][0]`) guarded by `base_cost16_ok`, plus backwards pointer loop (`sp = scan + si`).
+2. **`update_coeff_eob_fast_rdoq`:** skip dead `qc == 0` check when `nz_ctx != NULL` (caller's `skip_zero_coeffs_2d` already guarantees `qcoeff[scan[si]] != 0`).
+3. **`get_br_costs_eob_cold`:** outline the rare `abs_qc > NUM_BASE_LEVELS` (`2.8%` of `eob_loop_2d_nz`) BR cost lookup as `__attribute__((noinline))` to shrink the hot `abs_qc == 1..3` paths and ease register pressure.
+4. Bumped `SVT_AV1_HYBRID_VERSION` to `"h_v2.9"`; rebuilt `HybridBin/` (`lto_priv=0`, `vk_stage_prof=0`).
+
+### Dropped Experiments
+- `noinline` splitting of `optimize_b_fast_eob_loop_2d_nz` / `simple_loop_2d_nz` / `simple_ge2_2d_nz` (v1/v2/v3): `107.5%` / `105.7%` / `108.3%` of `h_v2.8` combined `SIGPROF` samples (**5.7%–8.3% slower**) due to call/struct indirection overhead across `11.14M` `ge2` calls.
+- `AE_sf_bc16` (`base_cost16` ternary inside `simple_fast`): `18,349.4M` vs `18,223.7M` (**100.7%**, **0.7% slower**).
+- `AB_zthr` (inline `zero_thr[26]` replacing `RDCOST` on `|qc|<=1`): `18,515.5M` vs `18,223.7M` (**101.6%**, **1.6% slower**).
+- `AD_2x_skip` (2× unrolled `skip_zero_coeffs_2d`): `17,607.4M` vs `17,192.7M` (**102.4%**, **2.4% slower** than 1× `ADI_br_cold`).
+
+### Bit-Exact Verification & Kernel Cycle Probe (`H_10s.y4m`, Preset 5, CRF 34)
+- **6/6 SHA-256 PASS** (`H_10s` CRF 12/34/55 and `testsrc2` CRF 18/34/50).
+- **TLS-timed `svt_av1_optimize_b_fast` (`h_v2.8` 2-run avg → `h_v2.9` 3-run median):**
+  - Total: `18,223.7M → 17,192.7M` (**94.3%** of baseline, **6.0% faster**, `1,031.0M` TSC cycles saved)
+  - `eob` loop: `8,701.9M → 8,118.3M` (**93.3%** of baseline, **7.2% faster**)
+  - `simp` loop: `6,185.4M → 5,977.8M` (**96.6%** of baseline, **3.5% faster**)
+
+### Verified 12W Interleaved Benchmark (`H_10s.y4m` only, Preset 5, CRF 34, `WARMUP=2`, `RUNS=6`)
+*(Format: new value as % of baseline, with explicit faster/slower wording.)*
+
+| Variant | Wall Time (Base → Hyb) | FPS (Base → Hyb) | User CPU (Base → Hyb) | Clocks / Temp |
+|---|---:|---:|---:|---|
+| **`h_v2.9`** | `11.2250→10.5950s` (**94.39%**, **5.95% faster**) | `22.556→23.929` (**106.09%**, **6.09% faster**) | **`71.88→66.67s` (92.75%, 7.82% faster)** | `1895→1880 MHz`, `66.9→67.2°C` |
+
+- **Direct 4-round head-to-head (`h_v2.8` → `h_v2.9`, 12W):** wall median `10.32s → 10.305s` (**99.85%**, **0.15% faster**), FPS `24.486 → 24.555` (**100.28%**, **0.28% faster**), user CPU `66.395s → 66.525s` (**100.20%**, **0.20% slower** — essentially flat within thermal noise).
+- **Takeaway:** `svt_av1_optimize_b_fast` is `6.21%` of total CPU and dominated by irregular scalar gather/branch latency, so a `6.0%` kernel win translates to ~`0.2%–0.4%` whole-encoder upside. The higher-leverage remaining wins are compute-bound SIMD kernels: **`jnt_convolve_2d` AVX-512VL-VNNI (`2.29%` 6-tap + `0.73%` 8-tap)**, **`svt_av1_fwd_txfm2d_16x16_N4_sub_dct_avx512` (`1.74%`)**, and **CDEF 8-bit AVX-512 (`2.07%`)**.
+
 
 
 
