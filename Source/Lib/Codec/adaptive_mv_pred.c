@@ -562,100 +562,94 @@ static INLINE int get_relative_dist(const OrderHintInfo* oh, int a, int b) {
     return diff;
 }
 
-static int add_tpl_ref_mv(const Av1Common* cm, PictureControlSet* pcs, const MacroBlockD* xd, int mi_row, int mi_col,
-                          MvReferenceFrame ref_frame, int blk_row, int blk_col, Mv* gm_mv_candidates,
-                          uint8_t* const refmv_count, uint8_t two_symetric_refs, Mv* mv_ref0, int cur_offset_0,
-                          int cur_offset_1,
-
-                          CandidateMv ref_mv_stack[MAX_REF_MV_STACK_SIZE], int16_t* mode_context) {
-    Pos mi_pos;
-    mi_pos.row = (mi_row & 0x01) ? blk_row : blk_row + 1;
-    mi_pos.col = (mi_col & 0x01) ? blk_col : blk_col + 1;
-
-    if (!is_inside(&xd->tile, mi_col, mi_row, &mi_pos)) {
-        return 0;
-    }
-
-    const TPL_MV_REF* prev_frame_mvs = pcs->tpl_mvs + ((mi_row + mi_pos.row) >> 1) * (cm->mi_stride >> 1) +
-        ((mi_col + mi_pos.col) >> 1);
+static INLINE int add_tpl_ref_mv_fast(const TPL_MV_REF* prev_frame_mvs, MvReferenceFrame ref_frame, int is_origin,
+                                      Mv* gm_mv_candidates, uint8_t* const refmv_count, uint8_t two_symetric_refs,
+                                      Mv* mv_ref0, int cur_offset_0_c, int cur_offset_1_c, int allow_hp,
+                                      CandidateMv ref_mv_stack[MAX_REF_MV_STACK_SIZE], int16_t* mode_context) {
     if (prev_frame_mvs->mfmv0.as_int == INVALID_MV) {
         return 0;
     }
 
-    const uint16_t weight_unit = 1;
-    int            idx;
-
-    Mv this_refmv;
+    const int clamp_max = MV_UPP - 1;
+    const int clamp_min = MV_LOW + 1;
+    const int den       = AOMMIN(prev_frame_mvs->ref_frame_offset, MAX_FRAME_DISTANCE);
+    const int dm        = div_mult[den];
+    Mv        this_refmv;
 
     if (two_symetric_refs) {
         if (ref_frame == LAST_FRAME) {
-            get_mv_projection(&this_refmv, prev_frame_mvs->mfmv0, cur_offset_0, prev_frame_mvs->ref_frame_offset);
-            lower_mv_precision(&this_refmv, pcs->ppcs->frm_hdr.allow_high_precision_mv);
-            //store for future use
+            const int mv_row = ROUND_POWER_OF_TWO_SIGNED(prev_frame_mvs->mfmv0.y * cur_offset_0_c * dm, 14);
+            const int mv_col = ROUND_POWER_OF_TWO_SIGNED(prev_frame_mvs->mfmv0.x * cur_offset_0_c * dm, 14);
+            this_refmv.y     = (int16_t)clamp(mv_row, clamp_min, clamp_max);
+            this_refmv.x     = (int16_t)clamp(mv_col, clamp_min, clamp_max);
+            lower_mv_precision(&this_refmv, allow_hp);
             (*mv_ref0) = this_refmv;
+        } else if (ref_frame == BWDREF_FRAME) {
+            this_refmv.y = -mv_ref0->y;
+            this_refmv.x = -mv_ref0->x;
         } else {
-            if (ref_frame == BWDREF_FRAME) {
-                this_refmv.y = -mv_ref0->y;
-                this_refmv.x = -mv_ref0->x;
-            } else {
-                this_refmv = (*mv_ref0);
-            }
+            this_refmv = (*mv_ref0);
         }
     } else {
-        get_mv_projection(&this_refmv, prev_frame_mvs->mfmv0, cur_offset_0, prev_frame_mvs->ref_frame_offset);
-        lower_mv_precision(&this_refmv, pcs->ppcs->frm_hdr.allow_high_precision_mv);
+        const int mv_row = ROUND_POWER_OF_TWO_SIGNED(prev_frame_mvs->mfmv0.y * cur_offset_0_c * dm, 14);
+        const int mv_col = ROUND_POWER_OF_TWO_SIGNED(prev_frame_mvs->mfmv0.x * cur_offset_0_c * dm, 14);
+        this_refmv.y     = (int16_t)clamp(mv_row, clamp_min, clamp_max);
+        this_refmv.x     = (int16_t)clamp(mv_col, clamp_min, clamp_max);
+        lower_mv_precision(&this_refmv, allow_hp);
     }
 
-    //single ref case could be detected by ref_frame
+    uint8_t cnt = *refmv_count;
     if (ref_frame < LAST_BWD_FRAME) {
-        if (blk_row == 0 && blk_col == 0) {
+        if (is_origin) {
             if (abs(this_refmv.y - gm_mv_candidates[0].y) >= 16 || abs(this_refmv.x - gm_mv_candidates[0].x) >= 16) {
                 *mode_context |= (1 << GLOBALMV_OFFSET);
             }
         }
-        for (idx = 0; idx < *refmv_count; ++idx) {
+        int idx;
+        for (idx = 0; idx < cnt; ++idx) {
             if (this_refmv.as_int == ref_mv_stack[idx].this_mv.as_int) {
-                ref_mv_stack[idx].weight += 2 * weight_unit;
+                ref_mv_stack[idx].weight += 2;
                 break;
             }
         }
-        if (idx == *refmv_count && *refmv_count < MAX_REF_MV_STACK_SIZE) {
+        if (idx == cnt && cnt < MAX_REF_MV_STACK_SIZE) {
             ref_mv_stack[idx].this_mv.as_int = this_refmv.as_int;
-            ref_mv_stack[idx].weight         = 2 * weight_unit;
-            ++(*refmv_count);
+            ref_mv_stack[idx].weight         = 2;
+            *refmv_count                     = (uint8_t)(cnt + 1);
         }
     } else {
-        // Process compound inter mode
         Mv comp_refmv;
         if (two_symetric_refs) {
             comp_refmv.y = -mv_ref0->y;
             comp_refmv.x = -mv_ref0->x;
         } else {
-            get_mv_projection(&comp_refmv, prev_frame_mvs->mfmv0, cur_offset_1, prev_frame_mvs->ref_frame_offset);
-            lower_mv_precision(&comp_refmv, pcs->ppcs->frm_hdr.allow_high_precision_mv);
+            const int mv_row = ROUND_POWER_OF_TWO_SIGNED(prev_frame_mvs->mfmv0.y * cur_offset_1_c * dm, 14);
+            const int mv_col = ROUND_POWER_OF_TWO_SIGNED(prev_frame_mvs->mfmv0.x * cur_offset_1_c * dm, 14);
+            comp_refmv.y     = (int16_t)clamp(mv_row, clamp_min, clamp_max);
+            comp_refmv.x     = (int16_t)clamp(mv_col, clamp_min, clamp_max);
+            lower_mv_precision(&comp_refmv, allow_hp);
         }
-
-        if (blk_row == 0 && blk_col == 0) {
+        if (is_origin) {
             if (abs(this_refmv.y - gm_mv_candidates[0].y) >= 16 || abs(this_refmv.x - gm_mv_candidates[0].x) >= 16 ||
                 abs(comp_refmv.y - gm_mv_candidates[1].y) >= 16 || abs(comp_refmv.x - gm_mv_candidates[1].x) >= 16) {
                 *mode_context |= (1 << GLOBALMV_OFFSET);
             }
         }
-        for (idx = 0; idx < *refmv_count; ++idx) {
+        int idx;
+        for (idx = 0; idx < cnt; ++idx) {
             if (this_refmv.as_int == ref_mv_stack[idx].this_mv.as_int &&
                 comp_refmv.as_int == ref_mv_stack[idx].comp_mv.as_int) {
-                ref_mv_stack[idx].weight += 2 * weight_unit;
+                ref_mv_stack[idx].weight += 2;
                 break;
             }
         }
-        if (idx == *refmv_count && *refmv_count < MAX_REF_MV_STACK_SIZE) {
+        if (idx == cnt && cnt < MAX_REF_MV_STACK_SIZE) {
             ref_mv_stack[idx].this_mv.as_int = this_refmv.as_int;
             ref_mv_stack[idx].comp_mv.as_int = comp_refmv.as_int;
-            ref_mv_stack[idx].weight         = 2 * weight_unit;
-            ++(*refmv_count);
+            ref_mv_stack[idx].weight         = 2;
+            *refmv_count                     = (uint8_t)(cnt + 1);
         }
     }
-
     return 1;
 }
 
@@ -998,28 +992,46 @@ void setup_ref_mv_list(PictureControlSet* pcs, const Av1Common* cm, MacroBlockD*
                     &pcs->ppcs->scs->seq_header.order_hint_info, cur_frame_index, frame1_index);
             }
 
-            for (int blk_row = 0; blk_row < blk_row_end; blk_row += step_h) {
-                for (int blk_col = 0; blk_col < blk_col_end; blk_col += step_w) {
-                    int ret = add_tpl_ref_mv(cm,
-                                             pcs,
-                                             xd,
-                                             mi_row,
-                                             mi_col,
-                                             ref_frame,
-                                             blk_row,
-                                             blk_col,
-                                             gm_mv_candidates,
-                                             refmv_count,
-                                             symteric_refs,
-                                             mv_ref0,
-                                             cur_offset_0,
-                                             cur_offset_1,
-                                             ref_mv_stack,
-                                             mode_context);
-                    if (blk_row == 0 && blk_col == 0) {
-                        is_available = ret;
-                    }
+            const int           cur_offset_0_c = cur_offset_0 > 0 ? AOMMIN(cur_offset_0, MAX_FRAME_DISTANCE)
+                                                                  : AOMMAX(cur_offset_0, -MAX_FRAME_DISTANCE);
+            const int           cur_offset_1_c = cur_offset_1 > 0 ? AOMMIN(cur_offset_1, MAX_FRAME_DISTANCE)
+                                                                  : AOMMAX(cur_offset_1, -MAX_FRAME_DISTANCE);
+            const int           allow_hp       = pcs->ppcs->frm_hdr.allow_high_precision_mv;
+            const int           row_bias       = (mi_row & 0x01) ? 0 : 1;
+            const int           col_bias       = (mi_col & 0x01) ? 0 : 1;
+            const int           tpl_stride     = cm->mi_stride >> 1;
+            const TPL_MV_REF*   tpl_mvs        = pcs->tpl_mvs;
+            const int           row_start      = xd->tile.mi_row_start;
+            const int           row_end        = xd->tile.mi_row_end;
+            const int           col_start      = xd->tile.mi_col_start;
+            const int           col_end        = xd->tile.mi_col_end;
 
+            for (int blk_row = 0; blk_row < blk_row_end; blk_row += step_h) {
+                const int abs_row = mi_row + blk_row + row_bias;
+                if (abs_row < row_start || abs_row >= row_end) {
+                    mv_ref0 += (blk_col_end + step_w - 1) / step_w;
+                    continue;
+                }
+                const TPL_MV_REF* tpl_row = tpl_mvs + (abs_row >> 1) * tpl_stride;
+                for (int blk_col = 0; blk_col < blk_col_end; blk_col += step_w) {
+                    const int abs_col = mi_col + blk_col + col_bias;
+                    if (abs_col >= col_start && abs_col < col_end) {
+                        const int ret = add_tpl_ref_mv_fast(tpl_row + (abs_col >> 1),
+                                                            ref_frame,
+                                                            (blk_row == 0 && blk_col == 0),
+                                                            gm_mv_candidates,
+                                                            refmv_count,
+                                                            symteric_refs,
+                                                            mv_ref0,
+                                                            cur_offset_0_c,
+                                                            cur_offset_1_c,
+                                                            allow_hp,
+                                                            ref_mv_stack,
+                                                            mode_context);
+                        if (blk_row == 0 && blk_col == 0) {
+                            is_available = ret;
+                        }
+                    }
                     mv_ref0++;
                 }
             }
@@ -1044,23 +1056,22 @@ void setup_ref_mv_list(PictureControlSet* pcs, const Av1Common* cm, MacroBlockD*
                     if (!check_sb_border(mi_row, mi_col, blk_row, blk_col)) {
                         continue;
                     }
-                    add_tpl_ref_mv(cm,
-                                   pcs,
-                                   xd,
-                                   mi_row,
-                                   mi_col,
-                                   ref_frame,
-                                   blk_row,
-                                   blk_col,
-                                   gm_mv_candidates,
-                                   refmv_count,
-                                   symteric_refs,
-                                   mv_ref0,
-                                   cur_offset_0,
-                                   cur_offset_1,
-                                   ref_mv_stack,
-                                   mode_context);
-
+                    const int abs_row = mi_row + blk_row + row_bias;
+                    const int abs_col = mi_col + blk_col + col_bias;
+                    if (abs_row >= row_start && abs_row < row_end && abs_col >= col_start && abs_col < col_end) {
+                        add_tpl_ref_mv_fast(tpl_mvs + (abs_row >> 1) * tpl_stride + (abs_col >> 1),
+                                            ref_frame,
+                                            0,
+                                            gm_mv_candidates,
+                                            refmv_count,
+                                            symteric_refs,
+                                            mv_ref0,
+                                            cur_offset_0_c,
+                                            cur_offset_1_c,
+                                            allow_hp,
+                                            ref_mv_stack,
+                                            mode_context);
+                    }
                     mv_ref0++;
                 }
             }

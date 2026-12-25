@@ -1844,6 +1844,27 @@ All **6/6 SHA-256 PASS** on first compile (`--enable-avx512-tx-opt 1 --enable-cf
 - FPS: `22.786 → 24.948` (**109.49%**, **9.49% faster**; peak round `25.069 fps`)
 - User CPU: `71.54 → 64.86s` (**90.66%**, **10.30% faster**; `6.68s` saved)
 
+## 46. `h_v2.21` — `setup_ref_mv_list` Inlined `add_tpl_ref_mv_fast` + Hoisted Loop Invariants & `16x16_N4_sub_dct` 2-Stream Load
+
+### Changes
+1. **`Source/Lib/Codec/adaptive_mv_pred.c`:**
+   - Replaced the 16-argument `add_tpl_ref_mv` call inside `setup_ref_mv_list` (which pushed **10 arguments onto the stack per iteration**) with `static INLINE add_tpl_ref_mv_fast` and hoisted all loop-invariant state (`tpl_mvs`, `tpl_stride`, `allow_hp`, `row_bias`, `col_bias`, clamped `cur_offset_{0,1}`, row `is_inside` check, and `tpl_row` pointer) outside the inner `blk_col` loop; removed dead `add_tpl_ref_mv`.
+2. **`Source/Lib/ASM_AVX512/lowbd_fwd_txfm_small_avx512.c`:**
+   - Unrolled `svt_av1_fwd_txfm2d_16x16_N4_sub_dct_avx512` row loads into 2 independent streams (`sp0/sp1`, `pp0/pp1`, `__restrict__`) to break GCC's single reused `ymm1` serial dependency.
+3. **Reverted:** `jnt_convolve_2d_avx512icl.c` inline `DPWSSD_SEED` + `jnt_convolve_2d_vnni_small` split (`931 → 1,014` samples) reverted cleanly.
+4. **`Source/API/EbSvtAv1Enc.h`:** bumped `SVT_AV1_HYBRID_VERSION` to `h_v2.21`.
+
+### Bit-Exact Verification & `SIGPROF` Proof (`H_10s.y4m`, Preset 5, CRF 34)
+- **6/6 SHA-256 PASS** (`H_10s` CRF 12/34/55 + `testsrc2` CRF 18/34/50).
+- `lto_priv=0`, `vk_stage_prof=0`; `SIGPROF` (`61,424` total, `drops=0`): `setup_ref_mv_list` + `add_tpl_ref_mv` `1,525 → 1,319` (**86.5%**, **15.6% faster**, `206` samples dropped).
+
+### Verified 12W Benchmark (`H_10s.y4m` only, Preset 5, CRF 34, `WARMUP=2`, `RUNS=6`, `0` outliers)
+- PL1=PL2=`12000000` µW, `1882 → 1878 MHz`, `66.9 → 66.8°C`
+- Wall: `11.1050 → 10.1300s` (**91.22%**, **9.62% faster**; peak round `10.10s`)
+- FPS: `22.794 → 25.006` (**109.70%**, **9.70% faster** — **first median over 25.0 fps**, peak `25.148 fps`)
+- User CPU: `71.78 → 64.89s` (**90.40%**, **10.62% faster**; `6.89s` saved)
+- **New all-time % records vs baseline on wall, FPS, and user CPU.**
+
 
 
 

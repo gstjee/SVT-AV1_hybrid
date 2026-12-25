@@ -1246,20 +1246,30 @@ static INLINE void transpose_4x8_to_8x4_epi16(const __m128i r[4], __m128i out[8]
     out[7]             = _mm_srli_si128(u3, 8);
 }
 
-void svt_av1_fwd_txfm2d_16x16_N4_sub_dct_avx512(const uint8_t* src, uint32_t src_stride, const uint8_t* pred,
-                                                uint32_t pred_stride, int32_t* coeff) {
-    __m256i       in[16], cb[4];
-    const __m256i r2 = _mm256_set1_epi16(2);
-    const uint8_t* sp = src;
-    const uint8_t* pp = pred;
-    const size_t   ss = src_stride;
-    const size_t   ps = pred_stride;
-    for (int r = 0; r < 16; r++) {
-        const __m256i s = _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i*)sp));
-        const __m256i p = _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i*)pp));
-        in[r]           = _mm256_slli_epi16(_mm256_sub_epi16(s, p), 2);
-        sp += ss;
-        pp += ps;
+void svt_av1_fwd_txfm2d_16x16_N4_sub_dct_avx512(const uint8_t* __restrict__ src, uint32_t src_stride,
+                                                const uint8_t* __restrict__ pred, uint32_t pred_stride,
+                                                int32_t* __restrict__ coeff) {
+    __m256i        in[16], cb[4];
+    const __m256i  r2  = _mm256_set1_epi16(2);
+    const size_t   ss  = src_stride;
+    const size_t   ps  = pred_stride;
+    const size_t   ss2 = ss * 2;
+    const size_t   ps2 = ps * 2;
+    const uint8_t* sp0 = src;
+    const uint8_t* sp1 = src + ss;
+    const uint8_t* pp0 = pred;
+    const uint8_t* pp1 = pred + ps;
+    for (int r = 0; r < 16; r += 2) {
+        const __m256i s0 = _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i*)sp0));
+        const __m256i s1 = _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i*)sp1));
+        const __m256i p0 = _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i*)pp0));
+        const __m256i p1 = _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i*)pp1));
+        in[r]            = _mm256_slli_epi16(_mm256_sub_epi16(s0, p0), 2);
+        in[r + 1]        = _mm256_slli_epi16(_mm256_sub_epi16(s1, p1), 2);
+        sp0 += ss2;
+        sp1 += ss2;
+        pp0 += ps2;
+        pp1 += ps2;
     }
     fdct16_x16_n4_bit(in, cb, cospi13_q13);
     __m128i lo[4], hi[4], rin[16], rout[4];
