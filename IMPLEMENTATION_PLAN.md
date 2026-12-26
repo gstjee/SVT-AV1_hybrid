@@ -2101,6 +2101,32 @@ All **6/6 SHA-256 PASS** on first compile (`--enable-avx512-tx-opt 1 --enable-cf
 - **FPS: `22.403 → 25.034` (111.74%, 11.74% faster — NEW RECORD FPS %!)**
 - **User CPU: `72.00 → 63.85s` (88.68%, 12.76% faster; `8.15s` saved — FIRST TIME `<64s` median user CPU! Best round `63.72s`)**
 
+## 55. `h_v2.30` — All-Size `keep_eob` & Hoisted `tpl_mvs` Cache in `setup_ref_mv_list`
+
+### Changes
+1. **`Source/Lib/Codec/inv_transforms.c`:**
+   - Extended `keep_eob` in `svt_aom_inv_transform_recon8bit` to **all** transform sizes when `svt_aom_use_avx512 && (svt_av1_inv_txfm_add == svt_dav1d_inv_txfm_add_avx2)`. Verified every `TxSize` in `svt_dav1d_inv_txfm_add_avx2` copies `dst_r → dst_w` before calling dav1d or falling back (and `inv16` AVX-512 VNNI / DC-only paths handle `dst_r != dst_w` directly).
+2. **`Source/Lib/Codec/adaptive_mv_pred.c`:**
+   - Hoisted the `pcs->tpl_mvs` gather, bounds checks, `INVALID_MV` check, and `div_mult[den]` lookup **outside** the `for (r = 0; r < tot_refs; ++r)` loop in `setup_ref_mv_list` into a 24-entry `TplMvCacheEntry` stack array (with `tpl_origin_ok` and `mv_slot` preserved for `symteric_refs`).
+   - Added `add_tpl_ref_mv_cached` (eliminates repeated `INVALID_MV` checks and `div_mult` lookups per reference frame).
+3. **`Source/API/EbSvtAv1Enc.h`:** bumped `SVT_AV1_HYBRID_VERSION` to `h_v2.30`.
+
+### Bit-Exact Verification & `SIGPROF` Proof (`H_10s.y4m`, Preset 5, CRF 34)
+- **6/6 SHA-256 PASS** on both changes (`H_10s` CRF 12/34/55 + `testsrc2` CRF 18/34/50).
+- `lto_priv=0`, `vk_stage_prof=0`, `stack_chk_fail=0`.
+- **After `keep_eob` (all sizes):**
+  - `inv_txfm` family: `1,085 → 1,053` (**97.1%**, **3.0% faster**; `16x64.main_part1` `32 → 16`, `iadst_16x16.main` `31 → 21`, `16x32.main2` `97 → 86`).
+  - Total `SIGPROF`: `60,180 → 59,655` (first time `<60,000`, `drops=0`).
+- **After `tpl_mvs` cache hoist:**
+  - **`setup_ref_mv_list`:** `1,348 → 1,156` (**85.8%** of `h_v2.29`, **16.6% faster**, `192` dropped — dethroned from #1 hotspot! Size `11,104 B → 10,192 B`; `INVALID_MV` `85` & `div_mult` `36` hot PCs eliminated from per-ref loop).
+  - Total `SIGPROF`: **`59,686`** (`drops=0`, down `494` from `h_v2.29`'s `60,180`).
+
+### Verified 12W Benchmark (`H_10s.y4m` only, Preset 5, CRF 34, `WARMUP=2`, `RUNS=6`)
+- PL1=PL2=`12000000` µW, `1936 → 1901 MHz`, `64.4 → 64.1°C` (`base r1` outlier replaced)
+- **Wall: `11.1950 → 10.0100s` (89.41%, 11.84% faster — 3 rounds sub-10s: `9.90s`, `9.97s`, `9.99s`!)**
+- **FPS: `22.625 → 25.313` (111.88%, 11.88% faster — peak `25.572 fps`!)**
+- **User CPU: `71.21 → 63.01s` (88.48%, 13.01% faster; `8.20s` saved — FIRST TIME >13% FASTER USER CPU! Best round `62.80s`!)**
+
 
 
 

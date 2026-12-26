@@ -3155,11 +3155,9 @@ EbErrorType svt_aom_inv_transform_recon8bit(int32_t* coeff_buffer, //1D buffer
     // The aarch64 kernels (C and dav1d NEON) copy the whole read block to the write block before
     // adding the residual, so there the eob keeps bounding the transform work.
     if (recon_buffer_r != recon_buffer_w) {
-        // h_v2.8 / h_v2.29: svt_dav1d_inv_txfm_add_avx2 already copies dst_r -> dst_w before calling dav1d
-        // (and inv16 AVX-512 VNNI reads dst_r and writes dst_w directly), so preserve eob on TX_16X16 too.
-        const bool keep_eob = svt_aom_use_avx512 &&
-            (txsize == TX_16X16 || txsize == TX_32X32 || txsize == TX_64X64 || txsize == TX_16X32 ||
-             txsize == TX_32X16 || txsize == TX_32X64 || txsize == TX_64X32 || (eob == 1 && transform_type == DCT_DCT));
+        // h_v2.8 / h_v2.29 / h_v2.30: svt_dav1d_inv_txfm_add_avx2 copies dst_r -> dst_w before calling dav1d
+        // (and inv16 AVX-512 VNNI / DC-only paths handle dst_r != dst_w directly), so preserve eob for all sizes.
+        const bool keep_eob = svt_aom_use_avx512 && (svt_av1_inv_txfm_add == svt_dav1d_inv_txfm_add_avx2);
         if (!keep_eob) {
             /* When output pointers to read and write are differents,
              * then kernel copy also all buffer from read to write,
