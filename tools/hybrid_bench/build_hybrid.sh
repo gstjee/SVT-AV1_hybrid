@@ -1,37 +1,209 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Build SVT-AV1 hybrid Release binary with LTO=OFF and PGO=OFF (matching baseline)
-# and copy Bin/Release/* into HybridBin/.
+# Build SVT-AV1 hybrid binary and copy Bin/<Release|Debug>/* into output dir.
+#
 # Usage:
-#   ./tools/hybrid_bench/build_hybrid.sh           # clean configure + build
-#   ./tools/hybrid_bench/build_hybrid.sh --inc     # fast incremental rebuild
+#   ./tools/hybrid_bench/build_hybrid.sh [options]
+#
+# Options:
+#   --release               Build Release (default)
+#   --debug                 Build Debug
+#   --inc                   Incremental rebuild using existing configured build tree
+#   --dist                  Build FFmpeg-compatible static + shared dist tarballs (LTO=ON, PGO=ON, SP=OFF, no RPATH)
+#   --enable-lto            Enable LTO (default)
+#   --disable-lto           Disable LTO
+#   --enable-pgo            Enable PGO (default; fetches & trains on objective-1-fast)
+#   --disable-pgo           Disable PGO
+#   --pgo-videos-dir <dir>  Use custom directory of .y4m clips for PGO instead of official objective-1-fast
+#   --out-dir <dir>         Output directory (default: HybridBin, HybridBin_Debug, or dist for --dist)
+#   -h, --help              Show this help
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BUILD_DIR="$REPO_ROOT/Build/linux"
-RELEASE_DIR="$BUILD_DIR/Release"
-OUT_BIN_DIR="$REPO_ROOT/HybridBin"
 JOBS="${JOBS:-$(nproc)}"
+PGO_CACHE_DIR="${PGO_CACHE_DIR:-$SCRIPT_DIR/.pgo_cache/objective-1-fast}"
 
+# shellcheck source=/dev/null
+source "$SCRIPT_DIR/power_env.sh"
+
+BUILD_MODE="release"
 INC=0
-if [[ "${1:-}" == "--inc" ]]; then
-    INC=1
+DIST=0
+ENABLE_LTO=1
+ENABLE_PGO=1
+PGO_VIDEOS_DIR=""
+OUT_BIN_DIR=""
+
+usage() {
+    sed -n '4,21p' "$0" | sed 's/^# \{0,1\}//'
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --release)          BUILD_MODE="release"; shift ;;
+        --debug)            BUILD_MODE="debug"; shift ;;
+        --inc)              INC=1; shift ;;
+        --dist)             DIST=1; shift ;;
+        --enable-lto)       ENABLE_LTO=1; shift ;;
+        --disable-lto)      ENABLE_LTO=0; shift ;;
+        --enable-pgo)       ENABLE_PGO=1; shift ;;
+        --disable-pgo)      ENABLE_PGO=0; shift ;;
+        --pgo-videos-dir)
+            [[ $# -ge 2 ]] || { echo "[build_hybrid] ERROR: --pgo-videos-dir requires a path" >&2; exit 1; }
+            PGO_VIDEOS_DIR="$2"; shift 2 ;;
+        --pgo-videos-dir=*) PGO_VIDEOS_DIR="${1#*=}"; shift ;;
+        --out-dir)
+            [[ $# -ge 2 ]] || { echo "[build_hybrid] ERROR: --out-dir requires a path" >&2; exit 1; }
+            OUT_BIN_DIR="$2"; shift 2 ;;
+        --out-dir=*)        OUT_BIN_DIR="${1#*=}"; shift ;;
+        -h|--help)          usage; exit 0 ;;
+        *)
+            echo "[build_hybrid] ERROR: unknown option: $1" >&2
+            usage >&2
+            exit 1 ;;
+    esac
+done
+
+if [[ "$BUILD_MODE" == "debug" ]]; then
+    BUILD_SUBDIR="Debug"
+    DEFAULT_OUT="$REPO_ROOT/HybridBin_Debug"
+else
+    BUILD_SUBDIR="Release"
+    DEFAULT_OUT="$REPO_ROOT/HybridBin"
+fi
+if [[ "$DIST" -eq 1 ]]; then
+    DEFAULT_OUT="$REPO_ROOT/dist"
+fi
+TARGET_BUILD_DIR="$BUILD_DIR/$BUILD_SUBDIR"
+BIN_SRC_DIR="$REPO_ROOT/Bin/$BUILD_SUBDIR"
+OUT_BIN_DIR="${OUT_BIN_DIR:-$DEFAULT_OUT}"
+
+if [[ -n "$PGO_VIDEOS_DIR" && ! -d "$PGO_VIDEOS_DIR" ]]; then
+    echo "[build_hybrid] ERROR: --pgo-videos-dir not found: $PGO_VIDEOS_DIR" >&2
+    exit 1
 fi
 
-if [[ "$INC" -eq 1 && -f "$RELEASE_DIR/build.ninja" || "$INC" -eq 1 && -f "$RELEASE_DIR/Makefile" ]]; then
-    echo "[build_hybrid] Incremental build (-j$JOBS)..."
-    cmake --build "$RELEASE_DIR" --parallel "$JOBS"
+power_env_save
+BUILD_START_TS="$(date +%s)"
+on_exit() {
+    power_env_restore 5
+    local elapsed=$(( $(date +%s) - BUILD_START_TS ))
+    if (( elapsed >= 60 )); then
+        echo "[build_hybrid] Time Taken: $((elapsed / 60))m $((elapsed % 60))s (${elapsed}s)"
+    else
+        echo "[build_hybrid] Time Taken: ${elapsed}s"
+    fi
+}
+trap on_exit EXIT
+echo "[build_hybrid] Setting fan level 7 and clearing cpuguard override for build..."
+fan_yoga_gen6 level 7 >/dev/null
+cpuguard clear-override-conf-flag >/dev/null
+
+# Resolve PGO clip source once (custom dir > local cache > official download + cache save)
+PGO_NEEDS_CACHE_SAVE=0
+RESOLVED_PGO_VIDEOS=""
+if [[ -n "$PGO_VIDEOS_DIR" ]]; then
+    RESOLVED_PGO_VIDEOS="$PGO_VIDEOS_DIR"
+elif [[ -d "$PGO_CACHE_DIR" ]] && compgen -G "$PGO_CACHE_DIR/*.y4m" >/dev/null; then
+    RESOLVED_PGO_VIDEOS="$PGO_CACHE_DIR"
 else
-    echo "[build_hybrid] Release configure + build (LTO=OFF, PGO=OFF, -j$JOBS)..."
+    PGO_NEEDS_CACHE_SAVE=1
+fi
+
+if [[ "$DIST" -eq 1 ]]; then
+    # FFmpeg-compatible dist mode: build static + shared (LTO=ON, PGO=ON, SP=OFF, no RPATH)
+    DIST_WORK="$BUILD_DIR/dist_work"
+    rm -rf "$DIST_WORK" "$OUT_BIN_DIR"
+    mkdir -p "$DIST_WORK" "$OUT_BIN_DIR"
+
+    GEN_ARG=()
+    if command -v ninja >/dev/null 2>&1; then
+        GEN_ARG=(-G Ninja)
+    fi
+
+    build_dist_variant() {
+        local kind="$1"       # static | shared
+        local shared_flag="$2" # OFF | ON
+        local bdir="$DIST_WORK/build-$kind"
+        local prefix="$DIST_WORK/install-$kind"
+        local pgo_cmake=(-DSVT_AV1_PGO=ON)
+        if [[ -n "$RESOLVED_PGO_VIDEOS" ]]; then
+            pgo_cmake+=(-DSVT_AV1_PGO_CUSTOM_VIDEOS="$RESOLVED_PGO_VIDEOS")
+        fi
+
+        echo "[build_hybrid] --dist building $kind ($BUILD_SUBDIR, LTO=ON, PGO=ON, SP=OFF, SKIP_RPATH=ON, -j$JOBS)..."
+        cmake -S "$REPO_ROOT" -B "$bdir" "${GEN_ARG[@]}" \
+            -DCMAKE_C_COMPILER=gcc \
+            -DCMAKE_CXX_COMPILER=g++ \
+            -DCMAKE_BUILD_TYPE="$BUILD_SUBDIR" \
+            -DBUILD_SHARED_LIBS="$shared_flag" \
+            -DBUILD_APPS=ON \
+            -DBUILD_TESTING=OFF \
+            -DSVT_AV1_LTO=ON \
+            "${pgo_cmake[@]}" \
+            -DENABLE_STACK_PROTECTOR=OFF \
+            -DCMAKE_SKIP_RPATH=ON \
+            -DCMAKE_INSTALL_PREFIX="$prefix"
+
+        cmake --build "$bdir" --target RunPGO --parallel "$JOBS"
+
+        if [[ "$PGO_NEEDS_CACHE_SAVE" -eq 1 && -d "$bdir/objective-1-fast" ]]; then
+            mkdir -p "$PGO_CACHE_DIR"
+            cp -a "$bdir/objective-1-fast/." "$PGO_CACHE_DIR/"
+            RESOLVED_PGO_VIDEOS="$PGO_CACHE_DIR"
+            PGO_NEEDS_CACHE_SAVE=0
+            echo "[build_hybrid] Cached objective-1-fast clips to $PGO_CACHE_DIR"
+        fi
+
+        cmake --install "$bdir"
+        tar -czf "$OUT_BIN_DIR/svt-av1-hybrid-${kind}.tar.gz" -C "$prefix" .
+        echo "[build_hybrid] Wrote $OUT_BIN_DIR/svt-av1-hybrid-${kind}.tar.gz"
+    }
+
+    build_dist_variant static OFF
+    build_dist_variant shared ON
+    echo "[build_hybrid] --dist complete:"
+    ls -lh "$OUT_BIN_DIR"/svt-av1-hybrid-*.tar.gz
+    exit 0
+fi
+
+LTO_FLAG="--disable-lto"
+[[ "$ENABLE_LTO" -eq 1 ]] && LTO_FLAG="--enable-lto"
+
+PGO_FLAGS=("--disable-pgo")
+if [[ "$ENABLE_PGO" -eq 1 ]]; then
+    PGO_FLAGS=("--enable-pgo")
+    if [[ -n "$RESOLVED_PGO_VIDEOS" ]]; then
+        [[ "$RESOLVED_PGO_VIDEOS" == "$PGO_CACHE_DIR" ]] && echo "[build_hybrid] Using cached objective-1-fast clips from $PGO_CACHE_DIR"
+        PGO_FLAGS+=("--pgo-videos=$RESOLVED_PGO_VIDEOS")
+    fi
+fi
+
+if [[ "$INC" -eq 1 ]]; then
+    if [[ ! -f "$TARGET_BUILD_DIR/build.ninja" && ! -f "$TARGET_BUILD_DIR/Makefile" ]]; then
+        echo "[build_hybrid] ERROR: --inc requested, but $TARGET_BUILD_DIR is not configured yet. Run without --inc first." >&2
+        exit 1
+    fi
+    echo "[build_hybrid] Incremental $BUILD_SUBDIR build (-j$JOBS)..."
+    cmake --build "$TARGET_BUILD_DIR" --parallel "$JOBS"
+else
+    echo "[build_hybrid] $BUILD_SUBDIR configure + build ($LTO_FLAG ${PGO_FLAGS[*]}, -j$JOBS)..."
     (
         cd "$BUILD_DIR"
-        CC=gcc CXX=g++ ./build.sh release --disable-lto --disable-pgo --jobs="$JOBS" -- -DENABLE_STACK_PROTECTOR=OFF
+        CC=gcc CXX=g++ ./build.sh "$BUILD_MODE" "$LTO_FLAG" "${PGO_FLAGS[@]}" --jobs="$JOBS" -- -DENABLE_STACK_PROTECTOR=OFF
     )
+    if [[ "$ENABLE_PGO" -eq 1 && "$PGO_NEEDS_CACHE_SAVE" -eq 1 && -d "$TARGET_BUILD_DIR/objective-1-fast" ]]; then
+        mkdir -p "$PGO_CACHE_DIR"
+        cp -a "$TARGET_BUILD_DIR/objective-1-fast/." "$PGO_CACHE_DIR/"
+        echo "[build_hybrid] Cached objective-1-fast clips to $PGO_CACHE_DIR"
+    fi
 fi
 
 rm -rf "$OUT_BIN_DIR"
 mkdir -p "$OUT_BIN_DIR"
-cp -a "$REPO_ROOT/Bin/Release/." "$OUT_BIN_DIR/"
+cp -a "$BIN_SRC_DIR/." "$OUT_BIN_DIR/"
 
 echo "[build_hybrid] Installed to $OUT_BIN_DIR:"
 LD_LIBRARY_PATH="$OUT_BIN_DIR" "$OUT_BIN_DIR/SvtAv1EncApp" --version

@@ -1,24 +1,27 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Interleaved Preset 5 @ 1080p benchmark: OriginalBin_LTO_PGO_off vs HybridBin.
+# Interleaved Preset 5 @ 1080p benchmark: OriginalBin_LTO_on_PGO_off vs HybridBin.
 # Measures wall, enc_fps, user CPU, sys CPU, cpu%, avg cpuMHz, and max temp (maxC).
 # Alternates base/hyb vs hyb/base each round to cancel thermal/turbo drift.
-# Outlier policy: reruns any run >6% off median once; drops stubborn outliers >8%.
+# Outlier policy: checks wall and fps (>4% off median); reruns up to 2 times, accepting if both are <=6% off median, else drops.
 #
 # Usage:
 #   ./tools/hybrid_bench/bench_p5_1080p.sh [clip_key_or_path] [extra hybrid flags...]
 # Clip keys: CLIP_H10S (default), CLIP_TESTSRC2, CLIP_1080P, CLIP_720P, or absolute path
 # Env overrides:
-#   RUNS=4 WARMUP=2 CRF=34 KEYINT="" PRESET=5 FRAMES="" LABEL="h_v1.0"
+#   BASE_DIR=... HYB_DIR=... NO_LOG=1 RUNS=4 WARMUP=2 CRF=34 KEYINT="" PRESET=5 FRAMES="" LABEL="h_v1.0"
 
 BENCH_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$BENCH_DIR/../.." && pwd)"
 # shellcheck source=/dev/null
 source "$BENCH_DIR/clips.conf"
+# shellcheck source=/dev/null
+source "$BENCH_DIR/power_env.sh"
 
-BASE_DIR="$REPO_ROOT/OriginalBin_LTO_PGO_off"
-HYB_DIR="$REPO_ROOT/HybridBin"
+BASE_DIR="${BASE_DIR:-$REPO_ROOT/OriginalBin_LTO_on_PGO_off}"
+HYB_DIR="${HYB_DIR:-$REPO_ROOT/HybridBin}"
+NO_LOG="${NO_LOG:-0}"
 RESULTS="$BENCH_DIR/results.tsv"
 TMP_DIR="$BENCH_DIR/tmp_bench"
 mkdir -p "$TMP_DIR"
@@ -54,6 +57,13 @@ if [[ ! -f "$CLIP" ]]; then
     echo "[bench] ERROR: clip not found: $CLIP" >&2
     exit 1
 fi
+
+power_env_save
+echo "[bench] Setting fan level 3 and cpuguard 15 15 100 --override-conf..."
+trap 'power_env_restore 0' EXIT
+fan_yoga_gen6 level 3 >/dev/null
+cpuguard set 15 15 100 --override-conf >/dev/null
+sleep 2
 
 if [[ ! -f "$RESULTS" ]]; then
     printf "date\tversion\tflags\tclip\tpreset\tcrf\tkeyint\tbase_fps\thyb_fps\tdelta_pct\tbase_sec\thyb_sec\tsha256_match\tivf_sha256\tbase_user\thyb_user\tuser_delta_pct\tbase_cpu_pct\thyb_cpu_pct\tbase_mhz\thyb_mhz\tbase_maxc\thyb_maxc\n" > "$RESULTS"
@@ -149,7 +159,7 @@ for ((r = 1; r <= RUNS; r++)); do
     echo "  [round $r/$RUNS $order] BASE wall=${bw}s fps=${bf} user=${bu}s cpu=${bc}% ${bm}MHz ${bt}C | HYB wall=${hw}s fps=${hf} user=${hu}s cpu=${hc}% ${hm}MHz ${ht}C"
 done
 
-# Outlier detection (>6% off median wall time): rerun once, drop if still >8% off
+# Outlier detection (>4% off median wall or fps): rerun up to 2 times; accept if both <=6% off median, else drop
 filter_and_rerun() {
     local tag="$1"
     local dir="$2"
@@ -158,25 +168,39 @@ filter_and_rerun() {
     shift 1
     local extra=("$@")
 
-    local init_med
-    init_med="$(for row in "${rows_ref[@]}"; do echo "${row%%|*}"; done | median_col)"
+    local init_med_w init_med_f
+    init_med_w="$(for row in "${rows_ref[@]}"; do echo "$row" | cut -d'|' -f1; done | median_col)"
+    init_med_f="$(for row in "${rows_ref[@]}"; do echo "$row" | cut -d'|' -f2; done | median_col)"
     local -a clean=()
     for ((i = 0; i < ${#rows_ref[@]}; i++)); do
         local row="${rows_ref[$i]}"
-        local w="${row%%|*}"
-        local dev
-        dev="$(awk -v x="$w" -v m="$init_med" 'BEGIN{d=(x-m)/m; if(d<0)d=-d; printf "%.4f", d}')"
-        if awk -v d="$dev" 'BEGIN{exit !(d > 0.06)}'; then
-            echo "  [outlier $tag r$((i+1))] wall=${w}s (${dev} vs med ${init_med}s) -> rerunning once" >&2
-            local rr rw rdev
-            rr="$(run_one "$tag" "$dir" "${extra[@]}")"
-            rw="${rr%%|*}"
-            rdev="$(awk -v x="$rw" -v m="$init_med" 'BEGIN{d=(x-m)/m; if(d<0)d=-d; printf "%.4f", d}')"
-            if awk -v d="$rdev" 'BEGIN{exit !(d > 0.08)}'; then
-                echo "  [drop $tag r$((i+1))] rerun wall=${rw}s still >8% off med -> skipped" >&2
-            else
-                echo "  [replace $tag r$((i+1))] rerun wall=${rw}s accepted" >&2
-                clean+=("$rr")
+        local w f dev_w dev_f
+        w="$(echo "$row" | cut -d'|' -f1)"
+        f="$(echo "$row" | cut -d'|' -f2)"
+        dev_w="$(awk -v x="$w" -v m="$init_med_w" 'BEGIN{if(m==0){print 0;exit} d=(x-m)/m; if(d<0)d=-d; printf "%.4f", d}')"
+        dev_f="$(awk -v x="$f" -v m="$init_med_f" 'BEGIN{if(m==0){print 0;exit} d=(x-m)/m; if(d<0)d=-d; printf "%.4f", d}')"
+        if awk -v dw="$dev_w" -v df="$dev_f" 'BEGIN{exit !(dw > 0.04 || df > 0.04)}'; then
+            echo "  [outlier $tag r$((i+1))] wall=${w}s (${dev_w} vs med ${init_med_w}s), fps=${f} (${dev_f} vs med ${init_med_f}) -> up to 2 reruns" >&2
+            local accepted=0
+            local attempt
+            for attempt in 1 2; do
+                local rr rw rf rdev_w rdev_f
+                rr="$(run_one "$tag" "$dir" "${extra[@]}")"
+                rw="$(echo "$rr" | cut -d'|' -f1)"
+                rf="$(echo "$rr" | cut -d'|' -f2)"
+                rdev_w="$(awk -v x="$rw" -v m="$init_med_w" 'BEGIN{if(m==0){print 0;exit} d=(x-m)/m; if(d<0)d=-d; printf "%.4f", d}')"
+                rdev_f="$(awk -v x="$rf" -v m="$init_med_f" 'BEGIN{if(m==0){print 0;exit} d=(x-m)/m; if(d<0)d=-d; printf "%.4f", d}')"
+                if awk -v dw="$rdev_w" -v df="$rdev_f" 'BEGIN{exit !(dw <= 0.06 && df <= 0.06)}'; then
+                    echo "  [replace $tag r$((i+1)) attempt $attempt] rerun wall=${rw}s (${rdev_w}), fps=${rf} (${rdev_f}) accepted (<=6%)" >&2
+                    clean+=("$rr")
+                    accepted=1
+                    break
+                else
+                    echo "  [retry $tag r$((i+1)) attempt $attempt] rerun wall=${rw}s (${rdev_w}), fps=${rf} (${rdev_f}) >6% off med" >&2
+                fi
+            done
+            if [[ "$accepted" -eq 0 ]]; then
+                echo "  [drop $tag r$((i+1))] still >6% off med after 2 reruns -> skipped" >&2
             fi
         else
             clean+=("$row")
@@ -212,10 +236,15 @@ MATCH="NO"
 if [[ "$BASE_HASH" == "$HYB_HASH" ]]; then MATCH="YES"; fi
 
 NOW="$(date '+%Y-%m-%d %H:%M:%S')"
-printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%.0f\t%.0f\t%.0f\t%.0f\t%.1f\t%.1f\n" \
-    "$NOW" "$LABEL" "$FLAG_STR" "$CLIP_NAME" "$PRESET" "$CRF" "$KEYINT_LOG" \
-    "$BASE_FPS" "$HYB_FPS" "$DELTA_PCT" "$BASE_SEC" "$HYB_SEC" "$MATCH" "$HYB_HASH" \
-    "$BASE_USER" "$HYB_USER" "$USER_DELTA" "$BASE_CPU" "$HYB_CPU" "$BASE_MHZ" "$HYB_MHZ" "$BASE_MAXC" "$HYB_MAXC" >> "$RESULTS"
+LOG_MSG="$RESULTS"
+if [[ "$NO_LOG" -eq 1 ]]; then
+    LOG_MSG="(skipped, NO_LOG=1)"
+else
+    printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%.0f\t%.0f\t%.0f\t%.0f\t%.1f\t%.1f\n" \
+        "$NOW" "$LABEL" "$FLAG_STR" "$CLIP_NAME" "$PRESET" "$CRF" "$KEYINT_LOG" \
+        "$BASE_FPS" "$HYB_FPS" "$DELTA_PCT" "$BASE_SEC" "$HYB_SEC" "$MATCH" "$HYB_HASH" \
+        "$BASE_USER" "$HYB_USER" "$USER_DELTA" "$BASE_CPU" "$HYB_CPU" "$BASE_MHZ" "$HYB_MHZ" "$BASE_MAXC" "$HYB_MAXC" >> "$RESULTS"
+fi
 
 BENCH_ELAPSED=$(( $(date +%s) - BENCH_START_TS ))
 if (( BENCH_ELAPSED >= 60 )); then
@@ -230,7 +259,7 @@ printf "  Baseline (n=%d) : %.4fs (%.3f fps) | user=%.2fs cpu=%.0f%% %.0fMHz %.1
 printf "  Hybrid   (n=%d) : %.4fs (%.3f fps) | user=%.2fs cpu=%.0f%% %.0fMHz %.1fC | sha=%s...\n" \
     "${#HYB_ROWS[@]}" "$HYB_SEC" "$HYB_FPS" "$HYB_USER" "$HYB_CPU" "$HYB_MHZ" "$HYB_MAXC" "${HYB_HASH:0:16}"
 echo "  Delta          : wall ${WALL_DELTA}% | fps ${FPS_DELTA}% | user CPU ${USER_DELTA}% | Bit-exact: ${MATCH}"
-echo "  Logged         : $RESULTS"
+echo "  Logged         : $LOG_MSG"
 echo "  Time Taken     : $TIME_TAKEN_STR"
 echo "----------------------------------------------------------------"
 
