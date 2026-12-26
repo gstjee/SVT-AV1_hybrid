@@ -2067,6 +2067,40 @@ All **6/6 SHA-256 PASS** on first compile (`--enable-avx512-tx-opt 1 --enable-cf
 - **FPS: `22.438 → 24.784` (110.45%, 10.45% faster — ties record FPS % at `72.7°C`!)**
 - **User CPU: `72.44 → 64.59s` (89.16%, 12.15% faster; `7.85s` saved — NEW RECORD, FIRST TIME >12% FASTER USER CPU!)**
 
+## 54. `h_v2.29` — 16-bit `eob`-Pruned AVX-512VL-BW-VNNI `TX_16X16` `DCT_DCT` IDCT & `TX_16X16` `keep_eob`
+
+### Changes
+1. **`Source/Lib/ASM_AVX512/lowbd_fwd_txfm_small_avx512.c`:**
+   - Added `svt_inv_txfm_add_dct_dct_16x16_8bit_avx512vnni` (`__attribute__((target("avx512bw,avx512vl,avx512vnni")))`), using `vpdpwssd` fused butterfly+round (`+2048`), exact 16-bit `pmulhrsw` half-zero butterflies (`c * 8`, valid for all `|c| <= 4076` since `4076 * 8 = 32,608 <= 32,767` — **eliminating all `vpmulld` and `zmm` instructions** in the hot path), and fused add/clip/store via `vpmovuswb`.
+   - Split into `eob <= 10` (`4nz`: 4×4 transpose + `xmm` pass1 + 2× `transpose_8x8_epi16` + `ymm` pass2), `eob <= 36` (`8nz`: 8×8 transpose + `xmm` pass1 + 2× `transpose_8x8_epi16` + `ymm` pass2), and outlined `inv_txfm_add_dct_dct_16x16_full_vnni` (`__attribute__((noinline))`) for `eob > 36`.
+   - Shrank hot function from `12,668 B` / `163` stack refs (v1) → `6,649 B` / `59` stack refs (v2) → **`5,801 B` / `vpmulld=0` / `zmm=0` (v3)**.
+2. **`Source/Lib/ASM_AVX2/av1_inv_txfm_avx2.c`:**
+   - Wired `svt_inv_txfm_add_dct_dct_16x16_8bit_avx512vnni` right after the `eob == 1` DC-only check (before the 2 KiB `dqcoeff_16` stack buffer and `dst_r != dst_w` copy loop), gated by `svt_aom_use_avx512` and cached `__builtin_cpu_supports("avx512vnni")`.
+3. **`Source/Lib/Codec/inv_transforms.c`:**
+   - Added `TX_16X16` to `keep_eob` inside `svt_aom_inv_transform_recon8bit`. Previously, whenever `recon_buffer_r != recon_buffer_w`, `txfm_param.eob` was clobbered to `256`, pushing ~94% of samples (`450` vs `30`) into `inv_txfm_add_dct_dct_16x16_full_vnni` and defeating `eob` pruning in both VNNI and dav1d. Safe because `svt_dav1d_inv_txfm_add_avx2` copies `dst_r → dst_w` before calling dav1d, and the VNNI kernel handles `dst_r != dst_w` directly.
+4. **`Source/API/EbSvtAv1Enc.h`:** bumped `SVT_AV1_HYBRID_VERSION` to `h_v2.29`.
+
+### Iteration & `SIGPROF` Proof (`H_10s.y4m`, Preset 5, CRF 34)
+- **6/6 SHA-256 PASS** (`H_10s` CRF 12/34/55 + `testsrc2` CRF 18/34/50).
+- `lto_priv=0`, `vk_stage_prof=0`, `stack_chk_fail=0`.
+
+| Variant | VNNI (`hot + full`) | `dav1d_inv_txfm_add` | `idct_16x16*` | `pack_tr_16x16` | Family Total | Total `SIGPROF` |
+|---|---:|---:|---:|---:|---:|---:|
+| Baseline dav1d (`h_v2.28`) | `0` | `258` | `332` | `~60` | `~650` | `~60,627` |
+| v1 (inlined, no `keep_eob`) | `474` | `223` | `117` | `0` | `814` | `60,439` |
+| v2 (`xmm`+half-tr+outlined, no `keep_eob`) | `480` (`30 + 450`) | `215` | `97` | `1` | `793` | `60,420` |
+| v2 + `TX_16X16` `keep_eob` | `338` (`275 + 63`) | `223` | `117` | `1` | `679` | `60,393` |
+| **v3 (`pmulhrsw` half-zero btf)** | **`305` (`236 + 69`)** | **`193`** | `123` | **`0`** | **`621`** | **`60,180`** |
+
+- **`svt_dav1d_inv_txfm_add_avx2`:** `258 → 193` (**74.8%** of baseline, **33.7% faster**).
+- **Total `SIGPROF`:** `60,180` (all-time low, `drops=0`).
+
+### Verified 12W Benchmark (`H_10s.y4m` only, Preset 5, CRF 34, `WARMUP=2`, `RUNS=6`)
+- PL1=PL2=`12000000` µW, `1884 → 1869 MHz`, `68.2 → 68.3°C` (`hyb r3` outlier replaced)
+- **Wall: `11.2950 → 10.1100s` (89.51%, 11.72% faster — FIRST TIME `<90%` of baseline on wall! Best round `10.03s`)**
+- **FPS: `22.403 → 25.034` (111.74%, 11.74% faster — NEW RECORD FPS %!)**
+- **User CPU: `72.00 → 63.85s` (88.68%, 12.76% faster; `8.15s` saved — FIRST TIME `<64s` median user CPU! Best round `63.72s`)**
+
 
 
 

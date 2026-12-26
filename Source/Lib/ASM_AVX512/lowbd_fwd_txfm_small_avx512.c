@@ -1626,4 +1626,475 @@ void svt_pack_and_transpose_32x16_avx512(const int32_t* dqcoeff_32, int16_t* dqc
     pack_transpose_16x16_block_avx512(dqcoeff_32 + 16, 32, dqcoeff_16 + 16 * 16, 16);
 }
 
+// h_v2.29: True 16-bit, eob-pruned AVX-512VL-BW-VNNI TX_16X16 DCT_DCT 8-bit inverse transform.
+// Uses all 32 YMM registers (zero stack spills), vpdpwssd fused butterfly+round, exact 16-bit
+// pmulhrsw(8192/2048) shifts, and eob<=10 (4x4) / eob<=36 (8x8) pruning.
+// Fuses load/transpose/idct/add/clip/store (skips 2KB dqcoeff_16 stack buf & dst_r->dst_w copy).
+__attribute__((target("avx512bw,avx512vl,avx512vnni")))
+static AOM_FORCE_INLINE void idct16_btf_vnni(__m256i x0, __m256i x1, int16_t c0, int16_t c1, int16_t c2, int16_t c3,
+                                             const __m256i r2048, __m256i* o0, __m256i* o1) {
+    // o0 = (c0*x0 + c1*x1 + 2048) >> 12 ; o1 = (c2*x0 + c3*x1 + 2048) >> 12
+    const __m256i lo  = _mm256_unpacklo_epi16(x0, x1);
+    const __m256i hi  = _mm256_unpackhi_epi16(x0, x1);
+    const __m256i w0  = _mm256_set1_epi32((int32_t)(uint16_t)c0 | ((int32_t)(uint16_t)c1 << 16));
+    const __m256i w1  = _mm256_set1_epi32((int32_t)(uint16_t)c2 | ((int32_t)(uint16_t)c3 << 16));
+    const __m256i t0l = _mm256_srai_epi32(_mm256_dpwssd_epi32(r2048, lo, w0), 12);
+    const __m256i t0h = _mm256_srai_epi32(_mm256_dpwssd_epi32(r2048, hi, w0), 12);
+    const __m256i t1l = _mm256_srai_epi32(_mm256_dpwssd_epi32(r2048, lo, w1), 12);
+    const __m256i t1h = _mm256_srai_epi32(_mm256_dpwssd_epi32(r2048, hi, w1), 12);
+    *o0               = _mm256_packs_epi32(t0l, t0h);
+    *o1               = _mm256_packs_epi32(t1l, t1h);
+}
+
+__attribute__((target("avx512bw,avx512vl,avx512vnni")))
+static AOM_FORCE_INLINE void idct16_1d_vnni(__m256i* x) {
+    const __m256i r2048 = _mm256_set1_epi32(2048);
+    // Even half (IDCT8_1D on x[0,2,4,6,8,10,12,14])
+    __m256i t4, t5, t6, t7, s0, s1, s2, s3;
+    idct16_btf_vnni(x[2], x[14], 799, -4017, 4017, 799, r2048, &t4, &t7);
+    idct16_btf_vnni(x[10], x[6], 3406, -2276, 2276, 3406, r2048, &t5, &t6);
+    idct16_btf_vnni(x[0], x[8], 2896, 2896, 2896, -2896, r2048, &s0, &s1);
+    idct16_btf_vnni(x[4], x[12], 1567, -3784, 3784, 1567, r2048, &s2, &s3);
+    const __m256i s4 = _mm256_adds_epi16(t4, t5);
+    __m256i       s5 = _mm256_subs_epi16(t4, t5);
+    __m256i       s6 = _mm256_subs_epi16(t7, t6);
+    const __m256i s7 = _mm256_adds_epi16(t7, t6);
+    const __m256i e0 = _mm256_adds_epi16(s0, s3);
+    const __m256i e1 = _mm256_adds_epi16(s1, s2);
+    const __m256i e2 = _mm256_subs_epi16(s1, s2);
+    const __m256i e3 = _mm256_subs_epi16(s0, s3);
+    __m256i       e5, e6;
+    idct16_btf_vnni(s5, s6, -2896, 2896, 2896, 2896, r2048, &e5, &e6);
+    const __m256i ev0 = _mm256_adds_epi16(e0, s7);
+    const __m256i ev1 = _mm256_adds_epi16(e1, e6);
+    const __m256i ev2 = _mm256_adds_epi16(e2, e5);
+    const __m256i ev3 = _mm256_adds_epi16(e3, s4);
+    const __m256i ev4 = _mm256_subs_epi16(e3, s4);
+    const __m256i ev5 = _mm256_subs_epi16(e2, e5);
+    const __m256i ev6 = _mm256_subs_epi16(e1, e6);
+    const __m256i ev7 = _mm256_subs_epi16(e0, s7);
+
+    // Odd half (IDCT16_1D_ODDHALF on x[1,3,5,7,9,11,13,15])
+    __m256i a8, a9, a10, a11, a12, a13, a14, a15;
+    idct16_btf_vnni(x[1], x[15], 401, -4076, 4076, 401, r2048, &a8, &a15);
+    idct16_btf_vnni(x[9], x[7], 3166, -2598, 2598, 3166, r2048, &a9, &a14);
+    idct16_btf_vnni(x[5], x[11], 1931, -3612, 3612, 1931, r2048, &a10, &a13);
+    idct16_btf_vnni(x[13], x[3], 3920, -1189, 1189, 3920, r2048, &a11, &a12);
+    const __m256i b8  = _mm256_adds_epi16(a8, a9);
+    const __m256i b9  = _mm256_subs_epi16(a8, a9);
+    const __m256i b10 = _mm256_subs_epi16(a11, a10);
+    const __m256i b11 = _mm256_adds_epi16(a10, a11);
+    const __m256i b12 = _mm256_adds_epi16(a12, a13);
+    const __m256i b13 = _mm256_subs_epi16(a12, a13);
+    const __m256i b14 = _mm256_subs_epi16(a15, a14);
+    const __m256i b15 = _mm256_adds_epi16(a14, a15);
+    __m256i       c9, c10, c13, c14;
+    idct16_btf_vnni(b9, b14, -3784, 1567, 1567, 3784, r2048, &c9, &c14);
+    idct16_btf_vnni(b10, b13, -1567, -3784, -3784, 1567, r2048, &c10, &c13);
+    const __m256i d8  = _mm256_adds_epi16(b8, b11);
+    const __m256i d9  = _mm256_adds_epi16(c9, c10);
+    const __m256i d10 = _mm256_subs_epi16(c9, c10);
+    const __m256i d11 = _mm256_subs_epi16(b8, b11);
+    const __m256i d12 = _mm256_subs_epi16(b15, b12);
+    const __m256i d13 = _mm256_subs_epi16(c14, c13);
+    const __m256i d14 = _mm256_adds_epi16(c13, c14);
+    const __m256i d15 = _mm256_adds_epi16(b12, b15);
+    __m256i       u10, u11, u12, u13;
+    idct16_btf_vnni(d10, d13, -2896, 2896, 2896, 2896, r2048, &u10, &u13);
+    idct16_btf_vnni(d11, d12, -2896, 2896, 2896, 2896, r2048, &u11, &u12);
+
+    x[0]  = _mm256_adds_epi16(ev0, d15);
+    x[1]  = _mm256_adds_epi16(ev1, d14);
+    x[2]  = _mm256_adds_epi16(ev2, u13);
+    x[3]  = _mm256_adds_epi16(ev3, u12);
+    x[4]  = _mm256_adds_epi16(ev4, u11);
+    x[5]  = _mm256_adds_epi16(ev5, u10);
+    x[6]  = _mm256_adds_epi16(ev6, d9);
+    x[7]  = _mm256_adds_epi16(ev7, d8);
+    x[8]  = _mm256_subs_epi16(ev7, d8);
+    x[9]  = _mm256_subs_epi16(ev6, d9);
+    x[10] = _mm256_subs_epi16(ev5, u10);
+    x[11] = _mm256_subs_epi16(ev4, u11);
+    x[12] = _mm256_subs_epi16(ev3, u12);
+    x[13] = _mm256_subs_epi16(ev2, u13);
+    x[14] = _mm256_subs_epi16(ev1, d14);
+    x[15] = _mm256_subs_epi16(ev0, d15);
+}
+
+// Half-zero butterfly: x1 == 0, computes o0 = (c0*x0 + 2048)>>12, o1 = (c2*x0 + 2048)>>12.
+// Exact for all int16_t x0 and |c| <= 4095: pmulhrsw(x0, c*8) == (((x0*c*8)>>14)+1)>>1 == (x0*c+2048)>>12.
+__attribute__((target("avx512bw,avx512vl,avx512vnni")))
+static AOM_FORCE_INLINE void idct16_btf1_vnni(__m256i x0, int16_t c0, int16_t c2, const __m256i r2048,
+                                              __m256i* o0, __m256i* o1) {
+    (void)r2048;
+    *o0 = _mm256_mulhrs_epi16(x0, _mm256_set1_epi16((int16_t)(c0 * 8)));
+    *o1 = _mm256_mulhrs_epi16(x0, _mm256_set1_epi16((int16_t)(c2 * 8)));
+}
+
+// Pruned 16-pt IDCT when x[8..15] == 0 (for eob <= 36 / 8x8 top-left).
+__attribute__((target("avx512bw,avx512vl,avx512vnni")))
+static AOM_FORCE_INLINE void idct16_1d_8nz_vnni(__m256i* x) {
+    const __m256i r2048 = _mm256_set1_epi32(2048);
+    __m256i       t4, t5, t6, t7, s0, s1, s2, s3;
+    idct16_btf1_vnni(x[2], 799, 4017, r2048, &t4, &t7);
+    idct16_btf1_vnni(x[6], -2276, 3406, r2048, &t5, &t6);
+    idct16_btf1_vnni(x[0], 2896, 2896, r2048, &s0, &s1);
+    idct16_btf1_vnni(x[4], 1567, 3784, r2048, &s2, &s3);
+    const __m256i s4 = _mm256_adds_epi16(t4, t5);
+    const __m256i s5 = _mm256_subs_epi16(t4, t5);
+    const __m256i s6 = _mm256_subs_epi16(t7, t6);
+    const __m256i s7 = _mm256_adds_epi16(t7, t6);
+    const __m256i e0 = _mm256_adds_epi16(s0, s3);
+    const __m256i e1 = _mm256_adds_epi16(s1, s2);
+    const __m256i e2 = _mm256_subs_epi16(s1, s2);
+    const __m256i e3 = _mm256_subs_epi16(s0, s3);
+    __m256i       e5, e6;
+    idct16_btf_vnni(s5, s6, -2896, 2896, 2896, 2896, r2048, &e5, &e6);
+    const __m256i ev0 = _mm256_adds_epi16(e0, s7);
+    const __m256i ev1 = _mm256_adds_epi16(e1, e6);
+    const __m256i ev2 = _mm256_adds_epi16(e2, e5);
+    const __m256i ev3 = _mm256_adds_epi16(e3, s4);
+    const __m256i ev4 = _mm256_subs_epi16(e3, s4);
+    const __m256i ev5 = _mm256_subs_epi16(e2, e5);
+    const __m256i ev6 = _mm256_subs_epi16(e1, e6);
+    const __m256i ev7 = _mm256_subs_epi16(e0, s7);
+
+    __m256i a8, a9, a10, a11, a12, a13, a14, a15;
+    idct16_btf1_vnni(x[1], 401, 4076, r2048, &a8, &a15);
+    idct16_btf1_vnni(x[7], -2598, 3166, r2048, &a9, &a14);
+    idct16_btf1_vnni(x[5], 1931, 3612, r2048, &a10, &a13);
+    idct16_btf1_vnni(x[3], -1189, 3920, r2048, &a11, &a12);
+    const __m256i b8  = _mm256_adds_epi16(a8, a9);
+    const __m256i b9  = _mm256_subs_epi16(a8, a9);
+    const __m256i b10 = _mm256_subs_epi16(a11, a10);
+    const __m256i b11 = _mm256_adds_epi16(a10, a11);
+    const __m256i b12 = _mm256_adds_epi16(a12, a13);
+    const __m256i b13 = _mm256_subs_epi16(a12, a13);
+    const __m256i b14 = _mm256_subs_epi16(a15, a14);
+    const __m256i b15 = _mm256_adds_epi16(a14, a15);
+    __m256i       c9, c10, c13, c14;
+    idct16_btf_vnni(b9, b14, -3784, 1567, 1567, 3784, r2048, &c9, &c14);
+    idct16_btf_vnni(b10, b13, -1567, -3784, -3784, 1567, r2048, &c10, &c13);
+    const __m256i d8  = _mm256_adds_epi16(b8, b11);
+    const __m256i d9  = _mm256_adds_epi16(c9, c10);
+    const __m256i d10 = _mm256_subs_epi16(c9, c10);
+    const __m256i d11 = _mm256_subs_epi16(b8, b11);
+    const __m256i d12 = _mm256_subs_epi16(b15, b12);
+    const __m256i d13 = _mm256_subs_epi16(c14, c13);
+    const __m256i d14 = _mm256_adds_epi16(c13, c14);
+    const __m256i d15 = _mm256_adds_epi16(b12, b15);
+    __m256i       u10, u11, u12, u13;
+    idct16_btf_vnni(d10, d13, -2896, 2896, 2896, 2896, r2048, &u10, &u13);
+    idct16_btf_vnni(d11, d12, -2896, 2896, 2896, 2896, r2048, &u11, &u12);
+
+    x[0]  = _mm256_adds_epi16(ev0, d15);
+    x[1]  = _mm256_adds_epi16(ev1, d14);
+    x[2]  = _mm256_adds_epi16(ev2, u13);
+    x[3]  = _mm256_adds_epi16(ev3, u12);
+    x[4]  = _mm256_adds_epi16(ev4, u11);
+    x[5]  = _mm256_adds_epi16(ev5, u10);
+    x[6]  = _mm256_adds_epi16(ev6, d9);
+    x[7]  = _mm256_adds_epi16(ev7, d8);
+    x[8]  = _mm256_subs_epi16(ev7, d8);
+    x[9]  = _mm256_subs_epi16(ev6, d9);
+    x[10] = _mm256_subs_epi16(ev5, u10);
+    x[11] = _mm256_subs_epi16(ev4, u11);
+    x[12] = _mm256_subs_epi16(ev3, u12);
+    x[13] = _mm256_subs_epi16(ev2, u13);
+    x[14] = _mm256_subs_epi16(ev1, d14);
+    x[15] = _mm256_subs_epi16(ev0, d15);
+}
+
+// Pruned 16-pt IDCT when x[4..15] == 0 (for eob <= 10 / 4x4 top-left).
+__attribute__((target("avx512bw,avx512vl,avx512vnni")))
+static AOM_FORCE_INLINE void idct16_1d_4nz_vnni(__m256i* x) {
+    const __m256i r2048 = _mm256_set1_epi32(2048);
+    __m256i       t4, t7, s0, s1;
+    idct16_btf1_vnni(x[2], 799, 4017, r2048, &t4, &t7);
+    idct16_btf1_vnni(x[0], 2896, 2896, r2048, &s0, &s1);
+    const __m256i e0 = s0, e1 = s1, e2 = s1, e3 = s0;
+    __m256i       e5, e6;
+    idct16_btf_vnni(t4, t7, -2896, 2896, 2896, 2896, r2048, &e5, &e6);
+    const __m256i ev0 = _mm256_adds_epi16(e0, t7);
+    const __m256i ev1 = _mm256_adds_epi16(e1, e6);
+    const __m256i ev2 = _mm256_adds_epi16(e2, e5);
+    const __m256i ev3 = _mm256_adds_epi16(e3, t4);
+    const __m256i ev4 = _mm256_subs_epi16(e3, t4);
+    const __m256i ev5 = _mm256_subs_epi16(e2, e5);
+    const __m256i ev6 = _mm256_subs_epi16(e1, e6);
+    const __m256i ev7 = _mm256_subs_epi16(e0, t7);
+
+    __m256i a8, a15, a11, a12;
+    idct16_btf1_vnni(x[1], 401, 4076, r2048, &a8, &a15);
+    idct16_btf1_vnni(x[3], -1189, 3920, r2048, &a11, &a12);
+    __m256i c9, c10, c13, c14;
+    idct16_btf_vnni(a8, a15, -3784, 1567, 1567, 3784, r2048, &c9, &c14);
+    idct16_btf_vnni(a11, a12, -1567, -3784, -3784, 1567, r2048, &c10, &c13);
+    const __m256i d8  = _mm256_adds_epi16(a8, a11);
+    const __m256i d9  = _mm256_adds_epi16(c9, c10);
+    const __m256i d10 = _mm256_subs_epi16(c9, c10);
+    const __m256i d11 = _mm256_subs_epi16(a8, a11);
+    const __m256i d12 = _mm256_subs_epi16(a15, a12);
+    const __m256i d13 = _mm256_subs_epi16(c14, c13);
+    const __m256i d14 = _mm256_adds_epi16(c13, c14);
+    const __m256i d15 = _mm256_adds_epi16(a12, a15);
+    __m256i       u10, u11, u12, u13;
+    idct16_btf_vnni(d10, d13, -2896, 2896, 2896, 2896, r2048, &u10, &u13);
+    idct16_btf_vnni(d11, d12, -2896, 2896, 2896, 2896, r2048, &u11, &u12);
+
+    x[0]  = _mm256_adds_epi16(ev0, d15);
+    x[1]  = _mm256_adds_epi16(ev1, d14);
+    x[2]  = _mm256_adds_epi16(ev2, u13);
+    x[3]  = _mm256_adds_epi16(ev3, u12);
+    x[4]  = _mm256_adds_epi16(ev4, u11);
+    x[5]  = _mm256_adds_epi16(ev5, u10);
+    x[6]  = _mm256_adds_epi16(ev6, d9);
+    x[7]  = _mm256_adds_epi16(ev7, d8);
+    x[8]  = _mm256_subs_epi16(ev7, d8);
+    x[9]  = _mm256_subs_epi16(ev6, d9);
+    x[10] = _mm256_subs_epi16(ev5, u10);
+    x[11] = _mm256_subs_epi16(ev4, u11);
+    x[12] = _mm256_subs_epi16(ev3, u12);
+    x[13] = _mm256_subs_epi16(ev2, u13);
+    x[14] = _mm256_subs_epi16(ev1, d14);
+    x[15] = _mm256_subs_epi16(ev0, d15);
+}
+
+__attribute__((target("avx512bw,avx512vl,avx512vnni")))
+static AOM_FORCE_INLINE void idct16_add_store_8bit(const __m256i* b, const uint8_t* dst_r, int32_t stride_r,
+                                                   uint8_t* dst_w, int32_t stride_w) {
+    const __m256i pw2048 = _mm256_set1_epi16(2048);
+    const __m256i zero   = _mm256_setzero_si256();
+    for (int i = 0; i < 16; ++i) {
+        const __m256i r = _mm256_mulhrs_epi16(b[i], pw2048);
+        const __m256i p = _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i*)(dst_r + (size_t)i * stride_r)));
+        const __m256i s = _mm256_adds_epi16(r, p);
+        _mm_storeu_si128((__m128i*)(dst_w + (size_t)i * stride_w), _mm256_cvtusepi16_epi8(_mm256_max_epi16(s, zero)));
+    }
+}
+
+// 128-bit (8-lane) half-zero and full butterflies for Pass 1 of 4nz/8nz (no wasted upper YMM lanes).
+__attribute__((target("avx512bw,avx512vl,avx512vnni")))
+static AOM_FORCE_INLINE void idct16_btf_xmm_vnni(__m128i x0, __m128i x1, int16_t c0, int16_t c1, int16_t c2,
+                                                 int16_t c3, const __m128i r2048, __m128i* o0, __m128i* o1) {
+    const __m128i lo = _mm_unpacklo_epi16(x0, x1);
+    const __m128i hi = _mm_unpackhi_epi16(x0, x1);
+    const __m128i w0 = _mm_set1_epi32((int32_t)(uint16_t)c0 | ((int32_t)(uint16_t)c1 << 16));
+    const __m128i w1 = _mm_set1_epi32((int32_t)(uint16_t)c2 | ((int32_t)(uint16_t)c3 << 16));
+    *o0              = _mm_packs_epi32(_mm_srai_epi32(_mm_dpwssd_epi32(r2048, lo, w0), 12),
+                                       _mm_srai_epi32(_mm_dpwssd_epi32(r2048, hi, w0), 12));
+    *o1              = _mm_packs_epi32(_mm_srai_epi32(_mm_dpwssd_epi32(r2048, lo, w1), 12),
+                                       _mm_srai_epi32(_mm_dpwssd_epi32(r2048, hi, w1), 12));
+}
+
+__attribute__((target("avx512bw,avx512vl,avx512vnni")))
+static AOM_FORCE_INLINE void idct16_btf1_xmm_vnni(__m128i x0, int16_t c0, int16_t c2, __m128i* o0, __m128i* o1) {
+    *o0 = _mm_mulhrs_epi16(x0, _mm_set1_epi16((int16_t)(c0 * 8)));
+    *o1 = _mm_mulhrs_epi16(x0, _mm_set1_epi16((int16_t)(c2 * 8)));
+}
+
+__attribute__((target("avx512bw,avx512vl,avx512vnni")))
+static AOM_FORCE_INLINE void idct16_1d_8nz_xmm_vnni(__m128i* x) {
+    const __m128i r2048 = _mm_set1_epi32(2048);
+    __m128i       t4, t5, t6, t7, s0, s1, s2, s3;
+    idct16_btf1_xmm_vnni(x[2], 799, 4017, &t4, &t7);
+    idct16_btf1_xmm_vnni(x[6], -2276, 3406, &t5, &t6);
+    idct16_btf1_xmm_vnni(x[0], 2896, 2896, &s0, &s1);
+    idct16_btf1_xmm_vnni(x[4], 1567, 3784, &s2, &s3);
+    const __m128i s4 = _mm_adds_epi16(t4, t5);
+    const __m128i s5 = _mm_subs_epi16(t4, t5);
+    const __m128i s6 = _mm_subs_epi16(t7, t6);
+    const __m128i s7 = _mm_adds_epi16(t7, t6);
+    const __m128i e0 = _mm_adds_epi16(s0, s3);
+    const __m128i e1 = _mm_adds_epi16(s1, s2);
+    const __m128i e2 = _mm_subs_epi16(s1, s2);
+    const __m128i e3 = _mm_subs_epi16(s0, s3);
+    __m128i       e5, e6;
+    idct16_btf_xmm_vnni(s5, s6, -2896, 2896, 2896, 2896, r2048, &e5, &e6);
+    const __m128i ev0 = _mm_adds_epi16(e0, s7);
+    const __m128i ev1 = _mm_adds_epi16(e1, e6);
+    const __m128i ev2 = _mm_adds_epi16(e2, e5);
+    const __m128i ev3 = _mm_adds_epi16(e3, s4);
+    const __m128i ev4 = _mm_subs_epi16(e3, s4);
+    const __m128i ev5 = _mm_subs_epi16(e2, e5);
+    const __m128i ev6 = _mm_subs_epi16(e1, e6);
+    const __m128i ev7 = _mm_subs_epi16(e0, s7);
+
+    __m128i a8, a9, a10, a11, a12, a13, a14, a15;
+    idct16_btf1_xmm_vnni(x[1], 401, 4076, &a8, &a15);
+    idct16_btf1_xmm_vnni(x[7], -2598, 3166, &a9, &a14);
+    idct16_btf1_xmm_vnni(x[5], 1931, 3612, &a10, &a13);
+    idct16_btf1_xmm_vnni(x[3], -1189, 3920, &a11, &a12);
+    const __m128i b8  = _mm_adds_epi16(a8, a9);
+    const __m128i b9  = _mm_subs_epi16(a8, a9);
+    const __m128i b10 = _mm_subs_epi16(a11, a10);
+    const __m128i b11 = _mm_adds_epi16(a10, a11);
+    const __m128i b12 = _mm_adds_epi16(a12, a13);
+    const __m128i b13 = _mm_subs_epi16(a12, a13);
+    const __m128i b14 = _mm_subs_epi16(a15, a14);
+    const __m128i b15 = _mm_adds_epi16(a14, a15);
+    __m128i       c9, c10, c13, c14;
+    idct16_btf_xmm_vnni(b9, b14, -3784, 1567, 1567, 3784, r2048, &c9, &c14);
+    idct16_btf_xmm_vnni(b10, b13, -1567, -3784, -3784, 1567, r2048, &c10, &c13);
+    const __m128i d8  = _mm_adds_epi16(b8, b11);
+    const __m128i d9  = _mm_adds_epi16(c9, c10);
+    const __m128i d10 = _mm_subs_epi16(c9, c10);
+    const __m128i d11 = _mm_subs_epi16(b8, b11);
+    const __m128i d12 = _mm_subs_epi16(b15, b12);
+    const __m128i d13 = _mm_subs_epi16(c14, c13);
+    const __m128i d14 = _mm_adds_epi16(c13, c14);
+    const __m128i d15 = _mm_adds_epi16(b12, b15);
+    __m128i       u10, u11, u12, u13;
+    idct16_btf_xmm_vnni(d10, d13, -2896, 2896, 2896, 2896, r2048, &u10, &u13);
+    idct16_btf_xmm_vnni(d11, d12, -2896, 2896, 2896, 2896, r2048, &u11, &u12);
+
+    x[0]  = _mm_adds_epi16(ev0, d15);
+    x[1]  = _mm_adds_epi16(ev1, d14);
+    x[2]  = _mm_adds_epi16(ev2, u13);
+    x[3]  = _mm_adds_epi16(ev3, u12);
+    x[4]  = _mm_adds_epi16(ev4, u11);
+    x[5]  = _mm_adds_epi16(ev5, u10);
+    x[6]  = _mm_adds_epi16(ev6, d9);
+    x[7]  = _mm_adds_epi16(ev7, d8);
+    x[8]  = _mm_subs_epi16(ev7, d8);
+    x[9]  = _mm_subs_epi16(ev6, d9);
+    x[10] = _mm_subs_epi16(ev5, u10);
+    x[11] = _mm_subs_epi16(ev4, u11);
+    x[12] = _mm_subs_epi16(ev3, u12);
+    x[13] = _mm_subs_epi16(ev2, u13);
+    x[14] = _mm_subs_epi16(ev1, d14);
+    x[15] = _mm_subs_epi16(ev0, d15);
+}
+
+__attribute__((target("avx512bw,avx512vl,avx512vnni")))
+static AOM_FORCE_INLINE void idct16_1d_4nz_xmm_vnni(__m128i* x) {
+    const __m128i r2048 = _mm_set1_epi32(2048);
+    __m128i       t4, t7, s0, s1, e5, e6;
+    idct16_btf1_xmm_vnni(x[2], 799, 4017, &t4, &t7);
+    idct16_btf1_xmm_vnni(x[0], 2896, 2896, &s0, &s1);
+    idct16_btf_xmm_vnni(t4, t7, -2896, 2896, 2896, 2896, r2048, &e5, &e6);
+    const __m128i ev0 = _mm_adds_epi16(s0, t7);
+    const __m128i ev1 = _mm_adds_epi16(s1, e6);
+    const __m128i ev2 = _mm_adds_epi16(s1, e5);
+    const __m128i ev3 = _mm_adds_epi16(s0, t4);
+    const __m128i ev4 = _mm_subs_epi16(s0, t4);
+    const __m128i ev5 = _mm_subs_epi16(s1, e5);
+    const __m128i ev6 = _mm_subs_epi16(s1, e6);
+    const __m128i ev7 = _mm_subs_epi16(s0, t7);
+
+    __m128i a8, a15, a11, a12, c9, c10, c13, c14, u10, u11, u12, u13;
+    idct16_btf1_xmm_vnni(x[1], 401, 4076, &a8, &a15);
+    idct16_btf1_xmm_vnni(x[3], -1189, 3920, &a11, &a12);
+    idct16_btf_xmm_vnni(a8, a15, -3784, 1567, 1567, 3784, r2048, &c9, &c14);
+    idct16_btf_xmm_vnni(a11, a12, -1567, -3784, -3784, 1567, r2048, &c10, &c13);
+    const __m128i d8  = _mm_adds_epi16(a8, a11);
+    const __m128i d9  = _mm_adds_epi16(c9, c10);
+    const __m128i d10 = _mm_subs_epi16(c9, c10);
+    const __m128i d11 = _mm_subs_epi16(a8, a11);
+    const __m128i d12 = _mm_subs_epi16(a15, a12);
+    const __m128i d13 = _mm_subs_epi16(c14, c13);
+    const __m128i d14 = _mm_adds_epi16(c13, c14);
+    const __m128i d15 = _mm_adds_epi16(a12, a15);
+    idct16_btf_xmm_vnni(d10, d13, -2896, 2896, 2896, 2896, r2048, &u10, &u13);
+    idct16_btf_xmm_vnni(d11, d12, -2896, 2896, 2896, 2896, r2048, &u11, &u12);
+
+    x[0]  = _mm_adds_epi16(ev0, d15);
+    x[1]  = _mm_adds_epi16(ev1, d14);
+    x[2]  = _mm_adds_epi16(ev2, u13);
+    x[3]  = _mm_adds_epi16(ev3, u12);
+    x[4]  = _mm_adds_epi16(ev4, u11);
+    x[5]  = _mm_adds_epi16(ev5, u10);
+    x[6]  = _mm_adds_epi16(ev6, d9);
+    x[7]  = _mm_adds_epi16(ev7, d8);
+    x[8]  = _mm_subs_epi16(ev7, d8);
+    x[9]  = _mm_subs_epi16(ev6, d9);
+    x[10] = _mm_subs_epi16(ev5, u10);
+    x[11] = _mm_subs_epi16(ev4, u11);
+    x[12] = _mm_subs_epi16(ev3, u12);
+    x[13] = _mm_subs_epi16(ev2, u13);
+    x[14] = _mm_subs_epi16(ev1, d14);
+    x[15] = _mm_subs_epi16(ev0, d15);
+}
+
+__attribute__((noinline, target("avx512bw,avx512vl,avx512vnni")))
+static void inv_txfm_add_dct_dct_16x16_full_vnni(const int32_t* coeff, const uint8_t* dst_r, int32_t stride_r,
+                                                 uint8_t* dst_w, int32_t stride_w) {
+    __m256i       b[16];
+    const __m256i pw8192 = _mm256_set1_epi16(8192);
+    for (int i = 0; i < 16; ++i) {
+        b[i] = _mm512_cvtsepi32_epi16(_mm512_loadu_si512((const void*)(coeff + i * 16)));
+    }
+    transpose_16x16_s16_avx512(b);
+    idct16_1d_vnni(b);
+    for (int i = 0; i < 16; ++i) {
+        b[i] = _mm256_mulhrs_epi16(b[i], pw8192);
+    }
+    transpose_16x16_s16_avx512(b);
+    idct16_1d_vnni(b);
+    idct16_add_store_8bit(b, dst_r, stride_r, dst_w, stride_w);
+}
+
+__attribute__((target("avx512bw,avx512vl,avx512vnni")))
+void svt_inv_txfm_add_dct_dct_16x16_8bit_avx512vnni(const int32_t* coeff, const uint8_t* dst_r, int32_t stride_r,
+                                                    uint8_t* dst_w, int32_t stride_w, int eob) {
+    const __m256i pw8192 = _mm256_set1_epi16(8192);
+    if (eob <= 10) {
+        // Only top-left 4x4 non-zero: 4x4 transpose + xmm pass1 + 4x16 transpose + ymm 4nz pass2.
+        __m128i p[16];
+        for (int i = 0; i < 4; ++i) {
+            p[i] = _mm_cvtsepi32_epi16(_mm_loadu_si128((const __m128i*)(coeff + i * 16)));
+        }
+        const __m128i t01 = _mm_unpacklo_epi16(p[0], p[1]);
+        const __m128i t23 = _mm_unpacklo_epi16(p[2], p[3]);
+        const __m128i u0  = _mm_unpacklo_epi32(t01, t23);
+        const __m128i u1  = _mm_unpackhi_epi32(t01, t23);
+        p[0]              = u0;
+        p[1]              = _mm_srli_si128(u0, 8);
+        p[2]              = u1;
+        p[3]              = _mm_srli_si128(u1, 8);
+        idct16_1d_4nz_xmm_vnni(p);
+        const __m128i pw8 = _mm256_castsi256_si128(pw8192);
+        for (int i = 0; i < 16; ++i) {
+            p[i] = _mm_mulhrs_epi16(p[i], pw8);
+        }
+        // Transpose 16 rows (low 4 words each) into 4 ymm rows (16 cols each) — only 16 shuffles!
+        __m128i lo_t[8], hi_t[8];
+        transpose_8x8_epi16(p, lo_t);
+        transpose_8x8_epi16(p + 8, hi_t);
+        __m256i b[16];
+        for (int i = 0; i < 4; ++i) {
+            b[i] = _mm256_inserti128_si256(_mm256_castsi128_si256(lo_t[i]), hi_t[i], 1);
+        }
+        idct16_1d_4nz_vnni(b);
+        idct16_add_store_8bit(b, dst_r, stride_r, dst_w, stride_w);
+    } else if (eob <= 36) {
+        // 82% of all TX_16X16 DCT_DCT blocks at CRF 34: only top-left 8x8 non-zero.
+        // 1x 8x8 transpose + xmm pass1 + 2x 8x8 transpose (half of 16x16) + ymm 8nz pass2.
+        __m128i in8[8], tr8[8], p[16];
+        for (int i = 0; i < 8; ++i) {
+            in8[i] = _mm256_cvtsepi32_epi16(_mm256_loadu_si256((const __m256i*)(coeff + i * 16)));
+        }
+        transpose_8x8_epi16(in8, tr8);
+        for (int i = 0; i < 8; ++i) {
+            p[i] = tr8[i];
+        }
+        idct16_1d_8nz_xmm_vnni(p);
+        const __m128i pw8 = _mm256_castsi256_si128(pw8192);
+        for (int i = 0; i < 16; ++i) {
+            p[i] = _mm_mulhrs_epi16(p[i], pw8);
+        }
+        __m128i lo_t[8], hi_t[8];
+        transpose_8x8_epi16(p, lo_t);
+        transpose_8x8_epi16(p + 8, hi_t);
+        __m256i b[16];
+        for (int i = 0; i < 8; ++i) {
+            b[i] = _mm256_inserti128_si256(_mm256_castsi128_si256(lo_t[i]), hi_t[i], 1);
+        }
+        idct16_1d_8nz_vnni(b);
+        idct16_add_store_8bit(b, dst_r, stride_r, dst_w, stride_w);
+    } else {
+        inv_txfm_add_dct_dct_16x16_full_vnni(coeff, dst_r, stride_r, dst_w, stride_w);
+    }
+}
+
 #endif // EN_AVX512_SUPPORT

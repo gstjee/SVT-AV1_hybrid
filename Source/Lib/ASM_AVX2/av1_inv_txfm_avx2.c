@@ -1954,6 +1954,8 @@ void svt_pack_and_transpose_16x16_avx512(const int32_t* dqcoeff_32, int16_t* dqc
 void svt_pack_and_transpose_32x32_avx512(const int32_t* dqcoeff_32, int16_t* dqcoeff_16);
 void svt_pack_and_transpose_16x32_avx512(const int32_t* dqcoeff_32, int16_t* dqcoeff_16);
 void svt_pack_and_transpose_32x16_avx512(const int32_t* dqcoeff_32, int16_t* dqcoeff_16);
+void svt_inv_txfm_add_dct_dct_16x16_8bit_avx512vnni(const int32_t* coeff, const uint8_t* dst_r, int32_t stride_r,
+                                                    uint8_t* dst_w, int32_t stride_w, int eob);
 #endif
 
 static void svt_pack_and_transpose_16x16(const TranLow* dqcoeff_32, int16_t* dqcoeff_16) {
@@ -2919,6 +2921,18 @@ void svt_dav1d_inv_txfm_add_avx2(const TranLow* dqcoeff, uint8_t* dst_r, int32_t
         dav1d_inv_txfm_dc_only_dct_avx2(dqcoeff[0], dst_r, stride_r, dst_w, stride_w, tx_size)) {
         return;
     }
+#if EN_AVX512_SUPPORT
+    if (svt_aom_use_avx512 && tx_size == TX_16X16 && txfm_param->tx_type == DCT_DCT) {
+        static int has_vnni = -1;
+        if (has_vnni < 0) {
+            has_vnni = __builtin_cpu_supports("avx512vnni") ? 1 : 0;
+        }
+        if (has_vnni) {
+            svt_inv_txfm_add_dct_dct_16x16_8bit_avx512vnni(dqcoeff, dst_r, stride_r, dst_w, stride_w, txfm_param->eob);
+            return;
+        }
+    }
+#endif
     DECLARE_ALIGNED(32, int16_t, dqcoeff_16[MAX_TX_SQUARE]);
 
     if (dst_r != dst_w) {
