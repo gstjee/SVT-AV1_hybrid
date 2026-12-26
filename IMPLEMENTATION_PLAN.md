@@ -2041,5 +2041,32 @@ All **6/6 SHA-256 PASS** on first compile (`--enable-avx512-tx-opt 1 --enable-cf
 - **FPS: `22.856 → 25.246` (110.45%, 10.45% faster — NEW RECORD FPS %!)**
 - **User CPU: `71.81 → 64.44s` (89.74%, 11.44% faster; `7.37s` saved — FIRST TIME <90% OF BASELINE & <64.5s MEDIAN! Best `64.32s`!)**
 
+## 53. `h_v2.28` — `ENABLE_STACK_PROTECTOR=OFF` (`-mno-avx` Kept ON) & Compiler/IDCT Experiments
+
+### Changes
+1. **`tools/hybrid_bench/build_hybrid.sh`:** added `-- -DENABLE_STACK_PROTECTOR=OFF` (keeps `-march=native -mno-avx`, `LTO=OFF`, `PGO=OFF`). Eliminates `fs:0x28` stack canaries across all targets (`stack_chk_fail=0`, `libSvtAv1Enc.so.4.3.1`: `9,179,976 → 9,118,480 B`, **`61,496 B` smaller**).
+   - *Note:* `OriginalBin_LTO_PGO_off` retains SVT-AV1's default `ENABLE_STACK_PROTECTOR=ON` (`stack_chk_fail=1`).
+2. **`Source/API/EbSvtAv1Enc.h`:** bumped `SVT_AV1_HYBRID_VERSION` to `h_v2.28`.
+
+### Controlled Isolated Experiments (all reverted after measurement)
+- **Dropping `-mno-avx` (`-march=native` full AVX/AVX2/AVX-512/FMA on `CODEC`):**
+  - 3-way 12W rotated bench (`H_10s` P5 CRF 34, `WARMUP=2`, `RUNS=6`):
+    - `h_v2.27` (`-mno-avx` ON, `SP` ON): `10.6900s` / `23.701 fps` / `65.16s` user
+    - `T1a` (`-mno-avx` OFF, `SP` ON): `10.8350s` (**101.36%**, **1.34% slower**) / `23.386 fps` (**98.67%**, **1.33% slower**) / `65.56s` user (**100.61%**, **0.61% slower**). Reverted.
+    - `T1b` (`-mno-avx` OFF, `SP` OFF): `10.5750s` (**98.92%**, **1.09% faster** vs `h_v2.27`, **2.46% faster** than `T1a`) / `23.935 fps` / `64.81s` user. Confirmed the gain came from `SP=OFF`, not dropping `-mno-avx`.
+- **Fused 32-bit AVX-512 `TX_16X16` `DCT_DCT` inverse transform** (reusing `highbd_inv_txfm_avx512.c`'s `idct16_col_avx512` + `transpose_16x16_avx512` + `vpmovusdb`):
+  - Passed 3/3 SHA-256 bit-exact on first build (`H_10s` CRF 12/34/55), **but** `SIGPROF` rose from `~710 → 875` (`537` + `204` + `133`, **~123%**, **~23% slower**) vs dav1d's 16-bit `eob`-pruned NASM AVX2. Reverted.
+
+### Bit-Exact Verification (`h_v2.28`)
+- **6/6 SHA-256 PASS** (`H_10s` CRF 12/34/55 + `testsrc2` CRF 18/34/50).
+- `lto_priv=0`, `vk_stage_prof=0`, `stack_chk_fail=0`.
+
+### Verified 12W Benchmark (`H_10s.y4m` only, Preset 5, CRF 34, `WARMUP=2`, `RUNS=6`)
+- PL1=PL2=`12000000` µW, `1889 → 1910 MHz`, `72.7 → 72.5°C` (`hyb r6` outlier replaced)
+- **Wall: `11.2750 → 10.2250s` (90.69%, 10.27% faster; best round `10.11s`)**
+- **FPS: `22.438 → 24.784` (110.45%, 10.45% faster — ties record FPS % at `72.7°C`!)**
+- **User CPU: `72.44 → 64.59s` (89.16%, 12.15% faster; `7.85s` saved — NEW RECORD, FIRST TIME >12% FASTER USER CPU!)**
+
+
 
 

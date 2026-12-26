@@ -25,7 +25,7 @@ else
     echo "[build_hybrid] Release configure + build (LTO=OFF, PGO=OFF, -j$JOBS)..."
     (
         cd "$BUILD_DIR"
-        CC=gcc CXX=g++ ./build.sh release --disable-lto --disable-pgo --jobs="$JOBS"
+        CC=gcc CXX=g++ ./build.sh release --disable-lto --disable-pgo --jobs="$JOBS" -- -DENABLE_STACK_PROTECTOR=OFF
     )
 fi
 
