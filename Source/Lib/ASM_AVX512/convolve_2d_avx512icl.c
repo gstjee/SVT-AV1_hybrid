@@ -869,7 +869,7 @@ static INLINE void sr_x_store_4x8_avx512(const __m512i res, uint8_t* const dst, 
     _mm_storel_epi64((__m128i*)(dst + 3 * dst_stride), _mm512_extracti32x4_epi32(p, 3));
 }
 
-static __attribute__((noinline, noclone, used)) void convolve_x_sr_w8_16_vnni(
+__attribute__((visibility("hidden"), noinline, noclone, used)) void convolve_x_sr_w8_16_vnni(
     const uint8_t* src, int32_t src_stride, uint8_t* dst, int32_t dst_stride, int32_t w, int32_t h,
     const InterpFilterParams* filter_params_x, const InterpFilterParams* filter_params_y, const int32_t subpel_x_q4,
     const int32_t subpel_y_q4, ConvolveParams* conv_params) {
@@ -979,7 +979,7 @@ __asm__(".text\n"
         "    jmp svt_av1_convolve_x_sr_avx512@PLT\n"
         ".size svt_av1_convolve_x_sr_avx512vnni, .-svt_av1_convolve_x_sr_avx512vnni\n");
 
-static __attribute__((noinline, noclone, used)) void jnt_convolve_x_w8_16_vnni(
+__attribute__((visibility("hidden"), noinline, noclone, used)) void jnt_convolve_x_w8_16_vnni(
     const uint8_t* src, int32_t src_stride, uint8_t* dst8, int32_t dst8_stride, int32_t w, int32_t h,
     const InterpFilterParams* filter_params_x, const InterpFilterParams* filter_params_y, const int32_t subpel_x_q4,
     const int32_t subpel_y_q4, ConvolveParams* conv_params) {

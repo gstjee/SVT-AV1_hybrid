@@ -2127,6 +2127,32 @@ All **6/6 SHA-256 PASS** on first compile (`--enable-avx512-tx-opt 1 --enable-cf
 - **FPS: `22.625 → 25.313` (111.88%, 11.88% faster — peak `25.572 fps`!)**
 - **User CPU: `71.21 → 63.01s` (88.48%, 13.01% faster; `8.20s` saved — FIRST TIME >13% FASTER USER CPU! Best round `62.80s`!)**
 
+## 56. `h_v2.31` — `vpmaddwd + vpaddd` in `inv16` Butterflies (Zero `r2048` Copy Spills)
+
+### Changes
+1. **`Source/Lib/ASM_AVX512/lowbd_fwd_txfm_small_avx512.c`:**
+   - Replaced `vpdpwssd` with `vpmaddwd + vpaddd` inside `idct16_btf_vnni` and `idct16_btf_xmm_vnni`. Because `vpdpwssd` overwrites its `rnd` accumulator, GCC had to emit `vmovdqa` copies of `r2048` on every single-pair butterfly:
+     - `svt_inv_txfm_add_dct_dct_16x16_8bit_avx512vnni`: `5,801 → 5,729 B`, `stack_refs` **`59 → 42`**, `vmovdqa` **`112 → 43`**.
+     - `inv_txfm_add_dct_dct_16x16_full_vnni`: `6,260 → 5,889 B` (`371 B` smaller), `insns` `1,172 → 1,100`, `stack_refs` **`125 → 37`**, `vmovdqa` **`177 → 62`**.
+2. **`Source/API/EbSvtAv1Enc.h`:** bumped `SVT_AV1_HYBRID_VERSION` to `h_v2.31`.
+
+### Reverted Experiments (Documented for Reference)
+- **4-wide unrolled `bc0_16` backward zero-skip** (`full_loop.c`, `update_coeff_eob_loop_2d_nz_noqm`): 6/6 PASS, `1,124 → 1,301` samples (**115.7%**, **15.7% slower** — frequent non-zeros in EOB scan).
+- **Direct `vpbroadcastw` filter setup** (`convolve_avx512.h`) + **1-uop `unpack+add` reduction** (`variance_window_avx512icl.c`): 6/6 PASS, eliminated hot stalls (`50`-sample `vshufi64x2`, `30`-sample `vphaddd`), flat overall (`59,686 → 59,970`).
+- **`svt_av1_fwd_txfm2d_16x16_N4_sub_dct_avx512vnni`**: 6/6 PASS, grew `1,941 B / 402 insns / 0 spills → 2,058 B / 424 insns / 13 spills` due to `vpdpwssd` `rnd` copies (`~200` samples are cold `src`/`pred` loads).
+- **16-bit `eob`-pruned `TX_16X32` `DCT_DCT` VNNI**: `TX_16X32` itself was only **`10` samples** (`0.017%`). The `96` samples in `16x32.main2` + `27` in `pass2_end` are shared NASM subroutines called by `TX_32X32`, `TX_32X16`, `TX_16X64`, `TX_64X32`, and `TX_64X64` (`~245` samples combined with `16x64`'s `75`). Reverted.
+
+### Bit-Exact Verification & `SIGPROF` Proof (`H_10s.y4m`, Preset 5, CRF 34)
+- **6/6 SHA-256 PASS** (`H_10s` CRF 12/34/55 + `testsrc2` CRF 18/34/50); `lto_priv=0`, `vk_stage_prof=0`, `stack_chk_fail=0`.
+- `inv_txfm_add_dct_dct_16x16_full_vnni`: **`76` (`h_v2.30`) → `54`** (**71.1%**, **40.7% faster**).
+- Combined `inv16` (`hot + full`): **`300 → 280`** (**93.3%**, **7.1% faster**).
+
+### Verified 12W Benchmark (`H_10s.y4m` only, Preset 5, CRF 34, `WARMUP=2`, `RUNS=6`)
+- PL1=PL2=`12000000` µW, `1906 → 1891 MHz`, `67.2 → 67.3°C` (`hyb r4` outlier replaced; `hyb r3` ran at `616%` cpu)
+- **Wall: `10.8450 → 9.7750s` (90.13%, 10.95% faster — FIRST TIME `<9.8s` median! Best round `9.66s`!)**
+- **FPS: `23.335 → 25.915` (111.05%, 11.05% faster — peak `26.239 fps`!)**
+- **User CPU: `71.32 → 63.15s` (88.54%, 12.94% faster; `8.17s` saved)**
+
 
 
 

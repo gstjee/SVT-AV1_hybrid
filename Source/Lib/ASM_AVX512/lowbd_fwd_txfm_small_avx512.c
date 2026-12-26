@@ -1638,10 +1638,10 @@ static AOM_FORCE_INLINE void idct16_btf_vnni(__m256i x0, __m256i x1, int16_t c0,
     const __m256i hi  = _mm256_unpackhi_epi16(x0, x1);
     const __m256i w0  = _mm256_set1_epi32((int32_t)(uint16_t)c0 | ((int32_t)(uint16_t)c1 << 16));
     const __m256i w1  = _mm256_set1_epi32((int32_t)(uint16_t)c2 | ((int32_t)(uint16_t)c3 << 16));
-    const __m256i t0l = _mm256_srai_epi32(_mm256_dpwssd_epi32(r2048, lo, w0), 12);
-    const __m256i t0h = _mm256_srai_epi32(_mm256_dpwssd_epi32(r2048, hi, w0), 12);
-    const __m256i t1l = _mm256_srai_epi32(_mm256_dpwssd_epi32(r2048, lo, w1), 12);
-    const __m256i t1h = _mm256_srai_epi32(_mm256_dpwssd_epi32(r2048, hi, w1), 12);
+    const __m256i t0l = _mm256_srai_epi32(_mm256_add_epi32(_mm256_madd_epi16(lo, w0), r2048), 12);
+    const __m256i t0h = _mm256_srai_epi32(_mm256_add_epi32(_mm256_madd_epi16(hi, w0), r2048), 12);
+    const __m256i t1l = _mm256_srai_epi32(_mm256_add_epi32(_mm256_madd_epi16(lo, w1), r2048), 12);
+    const __m256i t1h = _mm256_srai_epi32(_mm256_add_epi32(_mm256_madd_epi16(hi, w1), r2048), 12);
     *o0               = _mm256_packs_epi32(t0l, t0h);
     *o1               = _mm256_packs_epi32(t1l, t1h);
 }
@@ -1881,10 +1881,10 @@ static AOM_FORCE_INLINE void idct16_btf_xmm_vnni(__m128i x0, __m128i x1, int16_t
     const __m128i hi = _mm_unpackhi_epi16(x0, x1);
     const __m128i w0 = _mm_set1_epi32((int32_t)(uint16_t)c0 | ((int32_t)(uint16_t)c1 << 16));
     const __m128i w1 = _mm_set1_epi32((int32_t)(uint16_t)c2 | ((int32_t)(uint16_t)c3 << 16));
-    *o0              = _mm_packs_epi32(_mm_srai_epi32(_mm_dpwssd_epi32(r2048, lo, w0), 12),
-                                       _mm_srai_epi32(_mm_dpwssd_epi32(r2048, hi, w0), 12));
-    *o1              = _mm_packs_epi32(_mm_srai_epi32(_mm_dpwssd_epi32(r2048, lo, w1), 12),
-                                       _mm_srai_epi32(_mm_dpwssd_epi32(r2048, hi, w1), 12));
+    *o0              = _mm_packs_epi32(_mm_srai_epi32(_mm_add_epi32(_mm_madd_epi16(lo, w0), r2048), 12),
+                                       _mm_srai_epi32(_mm_add_epi32(_mm_madd_epi16(hi, w0), r2048), 12));
+    *o1              = _mm_packs_epi32(_mm_srai_epi32(_mm_add_epi32(_mm_madd_epi16(lo, w1), r2048), 12),
+                                       _mm_srai_epi32(_mm_add_epi32(_mm_madd_epi16(hi, w1), r2048), 12));
 }
 
 __attribute__((target("avx512bw,avx512vl,avx512vnni")))
