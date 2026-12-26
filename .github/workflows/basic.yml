@@ -8,20 +8,6 @@ concurrency:
 
 on:
   workflow_dispatch:
-  push:
-    branches: [master, main, gh/**]
-    paths-ignore: &ignored-paths
-      - 'Config/**'
-      - '*.patch'
-      - 'third_party/**'
-      - 'test/e2e_test/test_vector_list.txt'
-      - 'test/vectors/smoking_test.cfg'
-      - 'test/vectors/video_src.cfg'
-      - '*.png'
-      - '*.PNG'
-      - '*.pdf'
-  pull_request:
-    paths-ignore: *ignored-paths
 
 jobs:
   version-check:

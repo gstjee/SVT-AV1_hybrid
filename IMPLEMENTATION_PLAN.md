@@ -1,10 +1,11 @@
 # SVT-AV1 Vulkan Compute Hybrid Offload — Implementation Plan
 
-> **Repository:** `SVT-AV1/`  
+> **Repository:** `SVT-AV1_hybrid/`  
 > **Upstream Base:** `SVT-AV1 v4.3.1-g534665c` (commit `997cac9`)  
 > **Primary Target:** **Preset 5 (`--preset 5`) @ 1080p**, 100% **bit-exact** output vs. baseline  
-> **Baseline Binary:** `OriginalBin_LTO_PGO_off/SvtAv1EncApp` (built via `cd Build/linux && CC=gcc CXX=g++ ./build.sh release`, LTO=OFF, PGO=OFF)  
-> **Hybrid Output Dir:** `HybridBin/` (built with LTO=OFF, PGO=OFF to match baseline fairly)  
+> **Baseline Binary:** `OriginalBin_LTO_on_PGO_off/SvtAv1EncApp` (built from clean `997cac9` with `--enable-lto --disable-pgo`, default `ENABLE_STACK_PROTECTOR=ON`). *Historical `h_v0.x`–`h_v2.31` runs used `OriginalBin_LTO_PGO_off/` (LTO=OFF, PGO=OFF) at 12W TDP.*  
+> **Hybrid Output Dir:** `HybridBin/` (built with **`LTO=ON, PGO=OFF, ENABLE_STACK_PROTECTOR=OFF`** via `tools/hybrid_bench/build_hybrid.sh`; PGO dropped due to ~10.6 min build time and mixed target content).  
+> **TDP Lock (Benchmarks):** **15W** (`PL1=PL2=15000000` µW, `Tau=100s` via `cpuguard set 15 15 100 --override-conf`). Builds temporarily run `fan_yoga_gen6 level 7` + `cpuguard clear-override-conf-flag` and restore `fan_yoga_gen6 level 3` + 15W `cpuguard` on exit.  
 > **Hybrid Versioning:** `h_v*.*` (starting at `h_v0.1`), printed both in `--help` and alongside `SVT [version]: SVT-AV1 Encoder Lib ...` at runtime.
 
 ---
@@ -136,12 +137,14 @@
 ## 3. Versioning, Build, CLI & Feature Flag Rules
 
 ### 3.1 Build & Output Directories
-- **Baseline (read-only reference):** `OriginalBin_LTO_PGO_off/SvtAv1EncApp` + `libSvtAv1Enc.so*` (LTO=OFF, PGO=OFF).
-- **Hybrid build output:** `HybridBin/` (created and updated by our reusable build script, always using **LTO=OFF, PGO=OFF** so comparisons isolate hybrid GPU offload gains).
+- **Baseline (read-only reference):** `OriginalBin_LTO_on_PGO_off/SvtAv1EncApp` + `libSvtAv1Enc.so*` (`LTO=ON, PGO=OFF`, clean upstream `997cac9`). *(Legacy `OriginalBin_LTO_PGO_off/` kept for historical reference.)*
+- **Hybrid build output:** `HybridBin/` (created and updated by `tools/hybrid_bench/build_hybrid.sh`, using **`LTO=ON, PGO=OFF, ENABLE_STACK_PROTECTOR=OFF`**). **PGO=ON** is dropped (measured `637.37s` / `4.72×` slower build with no representative mixed training corpus).
   ```bash
-  # Example hybrid build (scripted in tools/hybrid_bench/build_hybrid.sh)
-  cd Build/linux && CC=gcc CXX=g++ ./build.sh release   # with -DSVT_AV1_VULKAN=ON (no LTO, no PGO)
-  # Copies Bin/Release/* -> HybridBin/
+  # Hybrid build (scripted in tools/hybrid_bench/build_hybrid.sh)
+  # Automatically sets fan level 7 + clears cpuguard override before build,
+  # then restores fan level 3 + 15W cpuguard (PL1=PL2=15W, Tau=100s) on exit.
+  ./tools/hybrid_bench/build_hybrid.sh         # clean configure + build
+  ./tools/hybrid_bench/build_hybrid.sh --inc   # incremental rebuild
   ```
 - **No `ffmpeg` dependency:** All encoding tests, benchmarks, and bit-exact checks run directly via `SvtAv1EncApp` (comparing output `.ivf` SHA-256/MD5, byte size, fps, and elapsed time).
 
@@ -185,14 +188,16 @@
 To eliminate redundant setup and token waste across iterations, keep all reusable build/test/benchmark scripts in:
 
 ```
-SVT-AV1/
-├── OriginalBin_LTO_PGO_off/     # Read-only baseline (LTO=OFF, PGO=OFF)
-├── HybridBin/                   # Latest hybrid build (LTO=OFF, PGO=OFF)
+SVT-AV1_hybrid/
+├── OriginalBin_LTO_on_PGO_off/  # Read-only baseline (LTO=ON, PGO=OFF, clean 997cac9)
+├── OriginalBin_LTO_PGO_off/     # Legacy baseline (LTO=OFF, PGO=OFF, h_v0.x–h_v2.31)
+├── HybridBin/                   # Latest hybrid build (LTO=ON, PGO=OFF, SP=OFF)
 ├── IMPLEMENTATION_PLAN.md       # This document
 └── tools/hybrid_bench/          # Reusable build, verify & benchmark suite
-    ├── build_hybrid.sh          # Builds Release (LTO=OFF, PGO=OFF) -> HybridBin/
-    ├── verify_bitexact.sh       # Runs baseline vs HybridBin (Preset 5, 1080p) & checks SHA-256 of .ivf
-    ├── bench_p5_1080p.sh        # Repeatable multi-run timing/FPS benchmark + delta % table
+    ├── build_hybrid.sh          # Builds Release (LTO=ON, PGO=OFF, SP=OFF) + fan/cpuguard hooks -> HybridBin/
+    ├── verify_bitexact.sh       # Runs OriginalBin_LTO_on_PGO_off vs HybridBin & checks SHA-256 of .ivf
+    ├── bench_p5_1080p.sh        # Interleaved 15W TDP-locked benchmark + delta % table
+    ├── prof/                    # LD_PRELOAD 1 kHz SIGPROF profiler suite
     ├── results.tsv              # Append-only log: date, h_v*, flags, clip, fps, delta%, sha256_match
     └── clips.conf               # Paths to local .y4m/.yuv test clips (no ffmpeg needed)
 ```
@@ -266,7 +271,61 @@ SVT-AV1/
 | Small per-block Vulkan submit latency exceeding AVX-512 speed | Batch full frame/plane/candidates per dispatch; disable any kernel that measures negative net gain at Preset 5 @ 1080p. |
 | `shaderFloat64 = false` precision mismatch | Never convert `double` solvers to `float32`; accumulate exact `int64` on iGPU and solve `double` on CPU. |
 | Cache coherency bugs on unified memory | Use `HOST_COHERENT \| HOST_CACHED` (`0x000f`) with explicit Vulkan pipeline barriers and fence waits before CPU reads. |
-| CMake/build flag drift vs baseline | Always invoke `tools/hybrid_bench/build_hybrid.sh` with LTO=OFF, PGO=OFF, Release, same compiler (`gcc`/`g++`). |
+| CMake/build flag drift vs baseline | Always invoke `tools/hybrid_bench/build_hybrid.sh` (`LTO=ON, PGO=OFF, ENABLE_STACK_PROTECTOR=OFF`, same `gcc`/`g++`). Compare against `OriginalBin_LTO_on_PGO_off/` at **15W TDP lock** (`PL1=PL2=15000000` µW, `Tau=100s`). |
+
+---
+
+## Tooling & Profiler Reference
+
+### Profiler Metrics: `SIGPROF` `samples` vs Probe `M`
+- **`SIGPROF` `samples`:** `prof_sigprof.c` arms a `1 ms` (`1,000,000 ns`, `1,000 Hz`) `CLOCK_THREAD_CPUTIME_ID` timer per thread and records the executing instruction pointer (`PC`) each tick. **1 sample ≈ 1 ms of CPU time** on one thread (normal run-to-run noise is roughly `10–30` samples per function).
+- **Probe `M`:** Used in earlier inline `RDTSC` cycle-counter probes (e.g., `OB simple = 6,538.1M` = `6,538.1 million` CPU cycles summed across all threads, **not** million calls). Note: earlier `_Atomic` loop probes could inflate inner-loop readings due to contention, which is why we switched to `SIGPROF` sampling.
+
+| Metric | Unit | Approximate Meaning at ~1.9–2.3 GHz |
+|---|---|---|
+| `SIGPROF` `samples` | 1 ms CPU ticks | `1,000 samples ≈ 1.0 s` total CPU time (all threads) |
+| Probe `M` | 1,000,000 CPU cycles | `1,900M ≈ 1.0 s` (12W) / `2,300M ≈ 1.0 s` (15W) total CPU time (all threads) |
+
+### Build, Verify & Benchmark Tools (`tools/hybrid_bench/`)
+- **`build_hybrid.sh`** — Builds SVT-AV1 Release with **`LTO=ON, PGO=OFF, ENABLE_STACK_PROTECTOR=OFF`** (`-march=native -mno-avx` preserved on `CODEC`) and copies binaries to `HybridBin/`. Automatically runs `fan_yoga_gen6 level 7` + `cpuguard clear-override-conf-flag` before build, and restores `fan_yoga_gen6 level 3` + `cpuguard set 15 15 100 --override-conf` + `sleep 2` on exit.
+  ```bash
+  ./tools/hybrid_bench/build_hybrid.sh           # clean configure + build
+  ./tools/hybrid_bench/build_hybrid.sh --inc     # fast incremental rebuild
+  ```
+- **`verify_bitexact.sh`** — Verifies bit-exact `.ivf` SHA-256 of `HybridBin` vs `OriginalBin_LTO_on_PGO_off` (override via `BASE_DIR=...`) on Preset 5.
+  ```bash
+  ./tools/hybrid_bench/verify_bitexact.sh CLIP_H10S
+  ./tools/hybrid_bench/verify_bitexact.sh CLIP_1080P --enable-cdef-hybrid 1
+  ```
+- **`bench_p5_1080p.sh`** — Interleaved Preset 5 benchmark (`OriginalBin_LTO_on_PGO_off` vs `HybridBin`, override via `BASE_DIR=...`) at **15W TDP lock** (`PL1=PL2=15000000` µW, `Tau=100s`), logging wall, fps, user/sys CPU, clocks, and max temp to `results.tsv`, plus `Time Taken`. In `Delta`, `wall` uses `-` for faster encoding time and `+` for slower (matching `user CPU`).
+  ```bash
+  WARMUP=2 RUNS=6 CRF=34 PRESET=5 LABEL="h_v2.32" \
+    ./tools/hybrid_bench/bench_p5_1080p.sh CLIP_H10S \
+    --enable-avx512-tx-opt 1 --enable-cfl-opt 1 --enable-optb-opt 1 --enable-intra-opt 1
+  ```
+- **`clips.conf`** — Clip path registry (`CLIP_H10S`, `CLIP_TESTSRC2`, `CLIP_1080P`, `CLIP_720P`) and default `PRESET`/`CRF`.
+- **`results.tsv`** — Tab-separated log of benchmark runs.
+
+### `SIGPROF` Profiler Suite (`tools/hybrid_bench/prof/`)
+- **`prof_sigprof.c`** — Hardened `LD_PRELOAD` 1 kHz `SIGPROF` sampler (`MAX_THREADS 256`, `timer_delete` cleanup, bounds-checked `g_nthreads`). Compiled automatically to `prof_sigprof.so` (gitignored).
+- **`profile_p5_1080p.sh`** — Compiles `prof_sigprof.so` if missing/stale, runs `SvtAv1EncApp` with `LD_PRELOAD` + `PROF_OUT`, symbolizes the output, and prints top N + `Time Taken`.
+  ```bash
+  LABEL="h_v232" CRF=34 PRESET=5 TOP_N=60 \
+    ./tools/hybrid_bench/prof/profile_p5_1080p.sh CLIP_H10S
+  ```
+- **`symbolize.py`** — Symbolizes raw `prof_*.txt` samples against `libSvtAv1Enc.so` / main binary (defaults to `HybridBin/SvtAv1EncApp` or `$PROF_MAIN_BIN`). Always run against the matching `.so` build.
+  ```bash
+  ./tools/hybrid_bench/prof/symbolize.py <prof_txt> [main_binary_path] [top_n]
+  ```
+- **`prof_diff.py`** — Compares two symbolized `.txt` reports using `% of baseline` and `faster`/`slower` wording (handles `new`/`gone` symbols).
+  ```bash
+  ./tools/hybrid_bench/prof/prof_diff.py <base_sym_txt> <new_sym_txt> [top_n]
+  ```
+- **`prof_disasm.py`** — Annotates `/usr/bin/objdump -d -M intel` disassembly of a symbol with `SIGPROF` hit counts, stack refs, `divs`, `div_hits`, and calls.
+  ```bash
+  ./tools/hybrid_bench/prof/prof_disasm.py <prof_txt> <symbol_name> [dso_path] [top_n]
+  ```
+- **`.gitignore`** — Ignores `*.so`, `prof_*.txt`, `sym_*.txt`, `*.out`, `__pycache__/`, and `*.pyc`.
 
 ---
 
@@ -1939,57 +1998,6 @@ All **6/6 SHA-256 PASS** on first compile (`--enable-avx512-tx-opt 1 --enable-cf
 - **User CPU: `71.68 → 64.57s` (90.08%, 11.01% faster; `7.11s` saved — FIRST TIME >11% faster user CPU!)**
 - **Single-run verify peak:** `26.437 fps` (`9.494s`).
 
-## 50. Tooling & Profiler Reference (`h_v2.25`)
-
-### Profiler Metrics: `SIGPROF` `samples` vs Probe `M`
-- **`SIGPROF` `samples`:** `prof_sigprof.c` arms a `1 ms` (`1,000,000 ns`, `1,000 Hz`) `CLOCK_THREAD_CPUTIME_ID` timer per thread and records the executing instruction pointer (`PC`) each tick. **1 sample ≈ 1 ms of CPU time** on one thread (normal run-to-run noise is roughly `10–30` samples per function).
-- **Probe `M`:** Used in earlier inline `RDTSC` cycle-counter probes (e.g., `OB simple = 6,538.1M` = `6,538.1 million` CPU cycles summed across all threads, **not** million calls). Note: earlier `_Atomic` loop probes could inflate inner-loop readings due to contention, which is why we switched to `SIGPROF` sampling.
-
-| Metric | Unit | Approximate Meaning at ~1.9 GHz |
-|---|---|---|
-| `SIGPROF` `samples` | 1 ms CPU ticks | `1,000 samples ≈ 1.0 s` total CPU time (all threads) |
-| Probe `M` | 1,000,000 CPU cycles | `1,900M ≈ 1.0 s` total CPU time (all threads) |
-
-### Build, Verify & Benchmark Tools (`tools/hybrid_bench/`)
-- **`build_hybrid.sh`** — Builds SVT-AV1 Release with `LTO=OFF`, `PGO=OFF` and copies binaries to `HybridBin/`.
-  ```bash
-  ./tools/hybrid_bench/build_hybrid.sh           # clean configure + build
-  ./tools/hybrid_bench/build_hybrid.sh --inc     # fast incremental rebuild
-  ```
-- **`verify_bitexact.sh`** — Verifies bit-exact `.ivf` SHA-256 of `HybridBin` vs `OriginalBin_LTO_PGO_off` on Preset 5.
-  ```bash
-  ./tools/hybrid_bench/verify_bitexact.sh CLIP_H10S
-  ./tools/hybrid_bench/verify_bitexact.sh CLIP_1080P --enable-cdef-hybrid 1
-  ```
-- **`bench_p5_1080p.sh`** — Interleaved Preset 5 benchmark (`OriginalBin_LTO_PGO_off` vs `HybridBin`) logging wall, fps, user/sys CPU, clocks, and max temp to `results.tsv`, plus `Time Taken`. In `Delta`, `wall` uses `-` for faster encoding time and `+` for slower (matching `user CPU`).
-  ```bash
-  WARMUP=2 RUNS=6 CRF=34 PRESET=5 LABEL="h_v2.25" \
-    ./tools/hybrid_bench/bench_p5_1080p.sh CLIP_H10S
-  ```
-- **`clips.conf`** — Clip path registry (`CLIP_H10S`, `CLIP_TESTSRC2`, `CLIP_1080P`, `CLIP_720P`) and default `PRESET`/`CRF`.
-- **`results.tsv`** — Tab-separated log of benchmark runs.
-
-### `SIGPROF` Profiler Suite (`tools/hybrid_bench/prof/`)
-- **`prof_sigprof.c`** — Hardened `LD_PRELOAD` 1 kHz `SIGPROF` sampler (`MAX_THREADS 256`, `timer_delete` cleanup, bounds-checked `g_nthreads`). Compiled automatically to `prof_sigprof.so` (gitignored).
-- **`profile_p5_1080p.sh`** — Compiles `prof_sigprof.so` if missing/stale, runs `SvtAv1EncApp` with `LD_PRELOAD` + `PROF_OUT`, symbolizes the output, and prints top 25 + `Time Taken`.
-  ```bash
-  LABEL="h_v225" CRF=34 PRESET=5 TOP_N=60 \
-    ./tools/hybrid_bench/prof/profile_p5_1080p.sh CLIP_H10S
-  ```
-- **`symbolize.py`** — Symbolizes raw `prof_*.txt` samples against `libSvtAv1Enc.so` / main binary (defaults to `HybridBin/SvtAv1EncApp` or `$PROF_MAIN_BIN`).
-  ```bash
-  ./tools/hybrid_bench/prof/symbolize.py <prof_txt> [main_binary_path] [top_n]
-  ```
-- **`prof_diff.py`** — Compares two symbolized `.txt` reports using `% of baseline` and `faster`/`slower` wording (handles `new`/`gone` symbols).
-  ```bash
-  ./tools/hybrid_bench/prof/prof_diff.py <base_sym_txt> <new_sym_txt> [top_n]
-  ```
-- **`prof_disasm.py`** — Annotates `/usr/bin/objdump -d -M intel` disassembly of a symbol with `SIGPROF` hit counts, stack refs, `divs`, `div_hits`, and calls.
-  ```bash
-  ./tools/hybrid_bench/prof/prof_disasm.py <prof_txt> <symbol_name>
-  ```
-- **`.gitignore`** — Ignores `*.so`, `prof_*.txt`, `sym_*.txt`, `*.out`, `__pycache__/`, and `*.pyc`.
-
 ## 51. `h_v2.26` — `optb` De-Inlining, `OptBSimpleNoqmCtx`, & Fast `refresh_nz_ctx_2d`
 
 ### Changes
@@ -2152,6 +2160,43 @@ All **6/6 SHA-256 PASS** on first compile (`--enable-avx512-tx-opt 1 --enable-cf
 - **Wall: `10.8450 → 9.7750s` (90.13%, 10.95% faster — FIRST TIME `<9.8s` median! Best round `9.66s`!)**
 - **FPS: `23.335 → 25.915` (111.05%, 11.05% faster — peak `26.239 fps`!)**
 - **User CPU: `71.32 → 63.15s` (88.54%, 12.94% faster; `8.17s` saved)**
+
+## 57. `h_v2.32` — Switch to `LTO=ON, PGO=OFF` Baseline & 15W TDP Lock
+
+### Changes
+1. **Build & Benchmark Transition (`LTO=ON, PGO=OFF` + 15W TDP Lock):**
+   - Built clean upstream baseline **`OriginalBin_LTO_on_PGO_off/`** from commit `997cac9` (`--enable-lto --disable-pgo`, default `ENABLE_STACK_PROTECTOR=ON`, `stack_chk_fail=1`, `8.0M`).
+   - Dropped `PGO=ON` after measuring clean build times: `LTO=OFF, PGO=OFF` = **`134.98s` (`2m 15s`)** vs `LTO=ON, PGO=ON` (`H_10s.y4m` training) = **`637.37s` (`10m 37s`, `472.2%`, `4.72×` slower)**, with no representative mixed training corpus.
+   - *(LTO linkage fix already amended into `h_v2.31` `7b11d6b`: changed `static` → `visibility("hidden")` on `convolve_x_sr_w8_16_vnni` and `jnt_convolve_x_w8_16_vnni` in `convolve_2d_avx512icl.c`.)*
+2. **`tools/hybrid_bench/build_hybrid.sh`:**
+   - Switched to `--enable-lto --disable-pgo` (keeps `-DENABLE_STACK_PROTECTOR=OFF`, `stack_chk_fail=0`).
+   - Added `fan_yoga_gen6 level 7` + `cpuguard clear-override-conf-flag` before build, and `EXIT`-trapped restore (`fan_yoga_gen6 level 3`, `cpuguard set 15 15 100 --override-conf`, `sleep 2`) after build.
+3. **`tools/hybrid_bench/bench_p5_1080p.sh` & `verify_bitexact.sh`:**
+   - Switched default `BASE_DIR` to `OriginalBin_LTO_on_PGO_off/` (overridable via `BASE_DIR=...`).
+4. **`Source/API/EbSvtAv1Enc.h`:** bumped `SVT_AV1_HYBRID_VERSION` to `h_v2.32`.
+5. **`IMPLEMENTATION_PLAN.md`:** updated baseline/build/TDP rules to `OriginalBin_LTO_on_PGO_off/` + 15W TDP lock, moved **Tooling & Profiler Reference** right after `§6. Risk Checklist`, removed `(h_v2.25)` from its heading, and updated its contents.
+
+### Verified 15W Benchmarks (`H_10s.y4m` only, Preset 5, CRF 34, `OriginalBin_LTO_on_PGO_off` vs `HybridBin`)
+- **Quick check (`WARMUP=1`, `RUNS=3`, `h_v2.31_lto_15w_quick`, `69s`):**
+  - PL1=PL2=`15000000` µW, `2303 → 2272 MHz`, `76.5 → 76.4°C`, 0 outliers, Bit-exact: YES
+  - Wall: `8.9200 → 8.0800s` (**90.58%**, **10.40% faster**); FPS: `28.458 → 31.519` (**110.76%**, **10.76% faster**); User CPU: `57.29 → 51.32s` (**89.58%**, **11.63% faster**, `5.97s` saved).
+- **Official 10-round benchmark (`WARMUP=2`, `RUNS=10`, `h_v2.32`, `204s`):**
+  - PL1=PL2=`15000000` µW, `2302 → 2309 MHz`, **`74.8 → 74.8°C`**, **0 outliers**, **Bit-exact: YES** (`be178d39abd6ba73...`), `vk_stage_prof=0`, `stack_chk_fail=0`
+  - **Wall: `8.7550 → 7.9350s` (90.63%, 10.33% faster; best round `7.87s`!)**
+  - **FPS: `28.995 → 32.035` (110.49%, 10.49% faster; peak `32.298 fps`!)**
+  - **User CPU: `56.60 → 50.70s` (89.58%, 11.64% faster; `5.90s` saved; best round `50.53s`!)**
+
+### Isolated Build-Flag Impact Reference (15W TDP, `H_10s.y4m`, Preset 5, CRF 34, `WARMUP=2`, `RUNS=6`)
+All comparisons bit-exact (`be178d39abd6ba73...`), `PL1=PL2=15000000` µW:
+
+| Comparison | Wall (`Base → New`) | FPS (`Base → New`) | User CPU (`Base → New`) |
+|---|---|---|---|
+| Clean `997cac9`: `LTO=ON` vs `LTO=OFF` (`PGO=OFF`, `SP=ON`) | `9.1450 → 8.8100s` (**96.34%**, **3.80% faster**) | `27.757 → 28.796` (**103.74%**, **3.74% faster**) | `58.46 → 56.48s` (**96.62%**, **3.50% faster**, `1.98s` saved) |
+| Clean `997cac9`: `SP=OFF` vs `SP=ON` (`LTO=ON`, `PGO=OFF`) | `9.0250 → 8.9500s` (**99.17%**, **0.84% faster**) | `28.150 → 28.401` (**100.89%**, **0.89% faster**) | `57.12 → 56.61s` (**99.11%**, **0.90% faster**, `0.51s` saved) |
+| `HybridBin h_v2.32`: `LTO=ON` vs `LTO=OFF` (`PGO=OFF`, `SP=OFF`) | `8.9450 → 8.6950s` (**97.21%**, **2.88% faster**) | `28.337 → 29.203` (**103.05%**, **3.05% faster**) | `56.93 → 55.45s` (**97.40%**, **2.67% faster**, `1.48s` saved) |
+| Clean `997cac9`: `PGO=ON` vs `PGO=OFF` (`LTO=ON`, `SP=ON`) | `8.9000 → 8.6200s` (**96.85%**, **3.25% faster**) | `28.524 → 29.481` (**103.36%**, **3.36% faster**) | `56.50 → 55.07s` (**97.46%**, **2.61% faster**, `1.44s` saved) |
+
+Overall takeaway: **`LTO=ON`** gives **2.7–3.8% faster** consistently across both clean and hybrid builds; **`ENABLE_STACK_PROTECTOR=OFF`** adds **~0.9% faster** (`0.51s` User CPU); **`PGO=ON`** (dropped due to `4.72×` slower clean build time and lack of mixed training corpus) adds **2.6–3.4% faster** (`1.44s` User CPU) on the same clip.
 
 
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Verify bit-exact .ivf output of HybridBin vs OriginalBin_LTO_PGO_off on Preset 5.
+# Verify bit-exact .ivf output of HybridBin vs OriginalBin_LTO_on_PGO_off on Preset 5.
 # Usage:
 #   ./tools/hybrid_bench/verify_bitexact.sh [clip_key_or_path] [extra hybrid flags...]
 # Example:
@@ -12,7 +12,7 @@ REPO_ROOT="$(cd "$BENCH_DIR/../.." && pwd)"
 # shellcheck source=/dev/null
 source "$BENCH_DIR/clips.conf"
 
-BASE_DIR="$REPO_ROOT/OriginalBin_LTO_PGO_off"
+BASE_DIR="${BASE_DIR:-$REPO_ROOT/OriginalBin_LTO_on_PGO_off}"
 HYB_DIR="$REPO_ROOT/HybridBin"
 TMP_DIR="$BENCH_DIR/tmp_verify"
 mkdir -p "$TMP_DIR"
