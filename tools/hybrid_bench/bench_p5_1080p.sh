@@ -10,7 +10,7 @@ set -euo pipefail
 #   ./tools/hybrid_bench/bench_p5_1080p.sh [clip_key_or_path] [extra hybrid flags...]
 # Clip keys: CLIP_H10S (default), CLIP_TESTSRC2, CLIP_1080P, CLIP_720P, or absolute path
 # Env overrides:
-#   BASE_DIR=... HYB_DIR=... NO_LOG=1 RUNS=4 WARMUP=2 CRF=34 KEYINT="" PRESET=5 FRAMES="" LABEL="h_v1.0"
+#   BASE_DIR=... HYB_DIR=... HYB_TAR=dist/svt-av1-hybrid-static.tar.gz NO_LOG=1 RUNS=4 WARMUP=2 CRF=34 KEYINT="" PRESET=5 FRAMES="" LABEL="h_v1.0"
 
 BENCH_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$BENCH_DIR/../.." && pwd)"
@@ -21,10 +21,29 @@ source "$BENCH_DIR/power_env.sh"
 
 BASE_DIR="${BASE_DIR:-$REPO_ROOT/OriginalBin_LTO_on_PGO_off}"
 HYB_DIR="${HYB_DIR:-$REPO_ROOT/HybridBin}"
+HYB_TAR="${HYB_TAR:-}"
 NO_LOG="${NO_LOG:-0}"
 RESULTS="$BENCH_DIR/results.tsv"
 TMP_DIR="$BENCH_DIR/tmp_bench"
 mkdir -p "$TMP_DIR"
+
+if [[ -n "$HYB_TAR" ]]; then
+    if [[ ! -f "$HYB_TAR" ]]; then
+        echo "[bench] ERROR: HYB_TAR not found: $HYB_TAR" >&2
+        exit 1
+    fi
+    HYB_TAR_DIR="$TMP_DIR/hyb_tar_extract"
+    HYB_TAR_FLAT="$TMP_DIR/hyb_tar_flat"
+    rm -rf "$HYB_TAR_DIR" "$HYB_TAR_FLAT"
+    mkdir -p "$HYB_TAR_DIR" "$HYB_TAR_FLAT"
+    tar -xzf "$HYB_TAR" -C "$HYB_TAR_DIR"
+    cp -a "$HYB_TAR_DIR/bin/SvtAv1EncApp" "$HYB_TAR_FLAT/"
+    if compgen -G "$HYB_TAR_DIR/lib/libSvtAv1Enc.so*" >/dev/null; then
+        cp -a "$HYB_TAR_DIR"/lib/libSvtAv1Enc.so* "$HYB_TAR_FLAT/"
+    fi
+    HYB_DIR="$HYB_TAR_FLAT"
+    echo "[bench] Using dist tarball: $HYB_TAR"
+fi
 
 CLIP_ARG="${1:-CLIP_H10S}"
 if [[ $# -gt 0 ]]; then shift; fi
@@ -60,7 +79,7 @@ fi
 
 power_env_save
 echo "[bench] Setting fan level 3 and cpuguard 15 15 100 --override-conf..."
-trap 'power_env_restore 0' EXIT
+trap 'rm -rf "$TMP_DIR"; power_env_restore 0' EXIT
 fan_yoga_gen6 level 3 >/dev/null
 cpuguard set 15 15 100 --override-conf >/dev/null
 sleep 2

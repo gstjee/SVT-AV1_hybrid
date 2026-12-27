@@ -760,7 +760,7 @@ typedef struct config_description_s {
 /**********************************
  * Config Entry Array
  **********************************/
-ConfigDescription config_entry_hybrid[] = {
+ConfigDescription config_entry_vulkan_hybrid[] = {
     {ENABLE_VK_HYBRID_TOKEN, "Master Vulkan compute hybrid offload switch, default is 0 [0-1]"},
     {ENABLE_CDEF_HYBRID_TOKEN, "Offload CDEF strength search to Vulkan iGPU (bit-exact 8-bit 4:2:0 SB64), default is 0 [0-1]"},
     {ENABLE_PA_HYBRID_TOKEN, "Offload picture analysis downsample/SEA/var to Vulkan iGPU [stub], default is 0 [0-1]"},
@@ -774,6 +774,9 @@ ConfigDescription config_entry_hybrid[] = {
     {ENABLE_WARP_HYBRID_TOKEN, "Offload warped motion affine batch eval to Vulkan iGPU [stub], default is 0 [0-1]"},
     {ENABLE_POST_HYBRID_TOKEN, "Offload format convert/super-res/metrics to Vulkan iGPU [stub], default is 0 [0-1]"},
     {VK_HYBRID_STATS_TOKEN, "Print per-stage Vulkan GPU timings & dispatch stats, default is 0 [0-1]"},
+    {NULL, NULL}};
+
+ConfigDescription config_entry_cpu_simd_opt[] = {
     {ENABLE_AVX512_TX_OPT_TOKEN, "Enable native AVX-512BW/VL quantize, lowbd int16 txfms, nz_ctx, err, satd, sad16/32 & var32x8/64x16 (bit-exact 8-bit), default is 0 [0-1]"},
     {ENABLE_CFL_OPT_TOKEN, "Enable CfL redundancy elimination (DC/winner UV_LOOP reuse) + fused AVX-512 CfL residual (bit-exact 8-bit), default is 0 [0-1]"},
     {ENABLE_OPTB_OPT_TOKEN, "Enable bit-exact RDOQ optimize_b fast paths (inline get_eob_cost, eob==1 DC fast path, rdmult div removal, streamlined eob_loop), default is 0 [0-1]"},
@@ -1913,7 +1916,11 @@ uint32_t get_help(int32_t argc, char* const argv[]) {
         "Usage: SvtAv1EncApp <options> <-b dst_filename> -i src_filename   [hybrid %s]\n"
         "\n",
         SVT_AV1_HYBRID_VERSION);
-    print_options("Vulkan Hybrid Options (" SVT_AV1_HYBRID_VERSION ")", config_entry_hybrid);
+    printf(
+        "\nRecommended Performance Flags:\n"
+        "    --enable-avx512-tx-opt 1 --enable-cfl-opt 1 --enable-optb-opt 1 --enable-intra-opt 1\n");
+    print_options("Vulkan Hybrid Options", config_entry_vulkan_hybrid);
+    print_options("CPU & SIMD Optimization Options", config_entry_cpu_simd_opt);
     printf(
         "\nExamples:\n"
         "Multi-pass encode (VBR):\n"

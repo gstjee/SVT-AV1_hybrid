@@ -805,10 +805,12 @@ static EbErrorType load_default_buffer_configuration_settings(SequenceControlSet
         scs->static_config.use_cpu_flags &= cpu_flags_to_use;
         SVT_INFO("[asm level on system : up to %s]\n", get_asm_level_name_str(cpu_flags));
         SVT_INFO("[asm level selected : up to %s]\n", get_asm_level_name_str(scs->static_config.use_cpu_flags));
+        SVT_INFO("[recommended perf flags : --enable-avx512-tx-opt 1 --enable-cfl-opt 1 --enable-optb-opt 1 --enable-intra-opt 1]\n");
 #else
         scs->static_config.use_cpu_flags &= 0;
         SVT_INFO("[asm level on system : up to %s]\n", get_asm_level_name_str(0));
         SVT_INFO("[asm level selected : up to %s]\n", get_asm_level_name_str(scs->static_config.use_cpu_flags));
+        SVT_INFO("[recommended perf flags : --enable-avx512-tx-opt 1 --enable-cfl-opt 1 --enable-optb-opt 1 --enable-intra-opt 1]\n");
 #endif
     }
     return return_error;

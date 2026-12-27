@@ -964,6 +964,15 @@ __attribute__((visibility("hidden"), noinline, noclone, used)) void convolve_x_s
         conv_params);
 }
 
+__attribute__((visibility("hidden"), noinline, noclone, used)) void convolve_x_sr_fallback_vnni(
+    const uint8_t* src, int32_t src_stride, uint8_t* dst, int32_t dst_stride, int32_t w, int32_t h,
+    const InterpFilterParams* filter_params_x, const InterpFilterParams* filter_params_y, const int32_t subpel_x_q4,
+    const int32_t subpel_y_q4, ConvolveParams* conv_params) {
+    svt_av1_convolve_x_sr_avx512(
+        src, src_stride, dst, dst_stride, w, h, filter_params_x, filter_params_y, subpel_x_q4, subpel_y_q4,
+        conv_params);
+}
+
 __asm__(".text\n"
         ".p2align 4\n"
         ".globl svt_av1_convolve_x_sr_avx512vnni\n"
@@ -976,7 +985,7 @@ __asm__(".text\n"
         "    and $1, %r10d\n"
         "    or  %r10d, %eax\n"
         "    je  convolve_x_sr_w8_16_vnni\n"
-        "    jmp svt_av1_convolve_x_sr_avx512@PLT\n"
+        "    jmp convolve_x_sr_fallback_vnni\n"
         ".size svt_av1_convolve_x_sr_avx512vnni, .-svt_av1_convolve_x_sr_avx512vnni\n");
 
 __attribute__((visibility("hidden"), noinline, noclone, used)) void jnt_convolve_x_w8_16_vnni(
@@ -1109,6 +1118,15 @@ __attribute__((visibility("hidden"), noinline, noclone, used)) void jnt_convolve
     }
 }
 
+__attribute__((visibility("hidden"), noinline, noclone, used)) void jnt_convolve_x_fallback_vnni(
+    const uint8_t* src, int32_t src_stride, uint8_t* dst8, int32_t dst8_stride, int32_t w, int32_t h,
+    const InterpFilterParams* filter_params_x, const InterpFilterParams* filter_params_y, const int32_t subpel_x_q4,
+    const int32_t subpel_y_q4, ConvolveParams* conv_params) {
+    svt_av1_jnt_convolve_x_avx512(
+        src, src_stride, dst8, dst8_stride, w, h, filter_params_x, filter_params_y, subpel_x_q4, subpel_y_q4,
+        conv_params);
+}
+
 __asm__(".text\n"
         ".p2align 4\n"
         ".globl svt_av1_jnt_convolve_x_avx512vnni\n"
@@ -1121,7 +1139,7 @@ __asm__(".text\n"
         "    and $1, %r10d\n"
         "    or  %r10d, %eax\n"
         "    je  jnt_convolve_x_w8_16_vnni\n"
-        "    jmp svt_av1_jnt_convolve_x_avx512@PLT\n"
+        "    jmp jnt_convolve_x_fallback_vnni\n"
         ".size svt_av1_jnt_convolve_x_avx512vnni, .-svt_av1_jnt_convolve_x_avx512vnni\n");
 
 #endif // EN_AVX512_SUPPORT

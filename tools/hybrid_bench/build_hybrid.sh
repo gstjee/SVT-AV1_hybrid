@@ -145,6 +145,7 @@ if [[ "$DIST" -eq 1 ]]; then
             "${pgo_cmake[@]}" \
             -DENABLE_STACK_PROTECTOR=OFF \
             -DCMAKE_SKIP_RPATH=ON \
+            -DCMAKE_INSTALL_LIBDIR=lib \
             -DCMAKE_INSTALL_PREFIX="$prefix"
 
         cmake --build "$bdir" --target RunPGO --parallel "$JOBS"
@@ -206,7 +207,10 @@ else
     echo "[build_hybrid] $BUILD_SUBDIR configure + build ($LTO_FLAG ${PGO_FLAGS[*]}, -j$JOBS)..."
     (
         cd "$BUILD_DIR"
-        CC=gcc CXX=g++ ./build.sh "$BUILD_MODE" "$LTO_FLAG" "${PGO_FLAGS[@]}" --jobs="$JOBS" -- -DENABLE_STACK_PROTECTOR=OFF
+        CC=gcc CXX=g++ ./build.sh "$BUILD_MODE" "$LTO_FLAG" "${PGO_FLAGS[@]}" --jobs="$JOBS" -- \
+            -DENABLE_STACK_PROTECTOR=OFF \
+            -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+            -DCMAKE_INSTALL_RPATH='$ORIGIN'
     )
     if [[ "$ENABLE_PGO" -eq 1 && "$PGO_NEEDS_CACHE_SAVE" -eq 1 && -d "$TARGET_BUILD_DIR/objective-1-fast" ]]; then
         mkdir -p "$PGO_CACHE_DIR"
@@ -218,6 +222,7 @@ fi
 rm -rf "$OUT_BIN_DIR"
 mkdir -p "$OUT_BIN_DIR"
 cp -a "$BIN_SRC_DIR/." "$OUT_BIN_DIR/"
+rm -f "$OUT_BIN_DIR/libSvtAv1Enc.a"
 
 echo "[build_hybrid] Installed to $OUT_BIN_DIR:"
-LD_LIBRARY_PATH="$OUT_BIN_DIR" "$OUT_BIN_DIR/SvtAv1EncApp" --version
+"$OUT_BIN_DIR/SvtAv1EncApp" --version

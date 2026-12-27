@@ -167,6 +167,7 @@ target_link_libraries(SvtAv1Enc PUBLIC  "$<BUILD_INTERFACE:${PLATFORM_LIBS}>"
                                 PRIVATE "$<INSTALL_INTERFACE:${PLATFORM_LIBS}>")
 if(SVT_AV1_HAVE_VULKAN)
     target_link_libraries(SvtAv1Enc PRIVATE ${Vulkan_LIBRARIES})
+    list(APPEND PC_LIBS_PRIVATE -lvulkan)
 endif()
 
 file(GLOB API_HEADERS ${PROJECT_SOURCE_DIR}/Source/API/*.h)
