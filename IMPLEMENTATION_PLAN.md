@@ -2292,6 +2292,26 @@ Overall takeaway: **`LTO=ON`** gives **2.7–3.8% faster** consistently across b
   - **FPS:** `22.045 → 23.947` (**108.63%** of baseline, **8.63% faster**)
   - **User CPU:** `72.49 → 66.12s` (**91.22%** of baseline, **9.63% faster**, **`6.37s` saved**)
 
+## 63. `h_v2.38` — AVX-512BW 10-bit `highbd_quantize_fp` & `highbd_quantize_b`
+
+### Changes
+1. **`Source/Lib/ASM_AVX512/av1_quantize_avx512.c` (`svt_av1_highbd_quantize_fp_avx512`, `svt_aom_highbd_quantize_b_avx512`):**
+   - Added 16-wide `int32` AVX-512BW kernels (`2×` AVX2 width) with exact `mm512_mul_shift_epi32` and `mm512_sign_epi32_mask`.
+   - Added an all-zero early-skip branch to `hbd_quantize_fp_16` (bypassing 64-bit multiplies, shifts, sign flips, and `iscan` loads on zero blocks) and kept `hbd_quantize_b_16`'s zbin early-skip.
+2. **`Source/Lib/Codec/aom_dsp_rtcd.h`, `Source/Lib/Codec/aom_dsp_rtcd.c`:**
+   - Declared and bound `svt_aom_highbd_quantize_b` and `svt_av1_highbd_quantize_fp` inside `svt_aom_enable_avx512_tx_opt()` under `CONFIG_ENABLE_HIGH_BIT_DEPTH` and `EB_CPU_FLAGS_AVX512BW | EB_CPU_FLAGS_AVX512VL`.
+3. **`Source/API/EbSvtAv1Enc.h`:** bumped `SVT_AV1_HYBRID_VERSION` to `"h_v2.38"`.
+
+### Bit-Exact Verification & 15W Interleaved Benchmark (`H_10s.y4m` + `testsrc2`, Preset 5, `--output-depth 10`)
+- **Bit-exact SHA-256:** **4/4 10-bit PASS** (`H_10s` CRF 24/32/36 + `testsrc2` CRF 34).
+- `SIGPROF` (`h_v2.37` vs `h_v2.38`, `--output-depth 10`, `drops=0`):
+  - `svt_av1_highbd_quantize_fp`: **`595` (`avx2`) → `315` (`avx512`, `816 B`, `0` stack refs)** (**1.89× faster**).
+  - `svt_aom_highbd_quantize_b`: **`191` (`avx2`) → `97` (`avx512`, `992 B`, `0` stack refs)** (**1.97× faster**).
+- **10-bit `h_v2.38` (`H_10s.y4m`, CRF 34, `--output-depth 10`, `WARMUP=2`, `RUNS=6`, 15W TDP):** `2331 → 2307 MHz`, `75.1 → 75.1°C`, **0 outliers**, **Bit-exact: YES** (`fd47462b023a6b38...`).
+  - **Wall:** `11.4850 → 10.5600s` (**91.95%** of baseline, **8.76% faster**; best round `10.52s`)
+  - **FPS:** `22.071 → 24.038` (**108.91%** of baseline, **8.91% faster**; peak `24.113 fps`)
+  - **User CPU:** `72.38 → 65.72s` (**90.81%** of baseline, **10.12% faster**, **`6.66s` saved**)
+
 
 
 

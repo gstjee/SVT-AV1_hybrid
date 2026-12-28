@@ -768,4 +768,197 @@ int32_t svt_av1_compute_cul_level_avx512(const int16_t* const scan, const int32_
     return _mm512_reduce_add_epi32(_mm512_add_epi32(sum0, sum1));
 }
 
+// ---------------------------------------------------------------------------
+// High-bitdepth (10-bit/12-bit) AVX-512BW quantizers (16 int32 coeffs/iter).
+// Adds an all-zero early-skip branch to quantize_fp and doubles AVX2 width.
+// ---------------------------------------------------------------------------
+
+static INLINE __m512i mm512_mul_shift_epi32(__m512i x, __m512i y, int shift) {
+    __m512i       prod_lo = _mm512_srli_epi64(_mm512_mul_epi32(x, y), (unsigned int)shift);
+    const __m512i x_hi    = _mm512_srli_epi64(x, 32);
+    const __m512i y_hi    = _mm512_srli_epi64(y, 32);
+    __m512i       prod_hi = _mm512_srli_epi64(_mm512_mul_epi32(x_hi, y_hi), (unsigned int)shift);
+    prod_hi               = _mm512_slli_epi64(prod_hi, 32);
+    return _mm512_mask_blend_epi32(0xAAAA, prod_lo, prod_hi);
+}
+
+static INLINE uint16_t quant_gather_eob_32_512(__m512i eob) {
+    return (uint16_t)_mm512_reduce_max_epi32(eob);
+}
+
+static INLINE void hbd_quantize_fp_16(__m512i round, __m512i quant, __m512i dequant, __m512i c,
+                                      const int16_t* iscan_ptr, int log_scale, TranLow* qcoeff, TranLow* dqcoeff,
+                                      __m512i* eob) {
+    const __m512i   abs_c  = _mm512_abs_epi32(c);
+    const __m512i   abs_s  = _mm512_slli_epi32(abs_c, (unsigned int)(1 + log_scale));
+    const __mmask16 nzmask = _mm512_cmpge_epi32_mask(abs_s, dequant);
+
+    if (!nzmask) {
+        const __m512i zero = _mm512_setzero_si512();
+        _mm512_storeu_si512((__m512i*)qcoeff, zero);
+        _mm512_storeu_si512((__m512i*)dqcoeff, zero);
+        return;
+    }
+
+    __m512i q  = _mm512_add_epi32(abs_c, round);
+    q          = mm512_mul_shift_epi32(q, quant, 16 - log_scale);
+    __m512i dq = _mm512_srai_epi32(_mm512_mullo_epi32(q, dequant), (unsigned int)log_scale);
+
+    q  = mm512_sign_epi32_mask(q, c, nzmask);
+    dq = mm512_sign_epi32_mask(dq, c, nzmask);
+
+    _mm512_storeu_si512((__m512i*)qcoeff, q);
+    _mm512_storeu_si512((__m512i*)dqcoeff, dq);
+
+    const __mmask16 nz_dq = _mm512_test_epi32_mask(dq, dq);
+    if (nz_dq) {
+        const __m512i isc = _mm512_cvtepi16_epi32(_mm256_loadu_si256((const __m256i*)iscan_ptr));
+        const __m512i cur = _mm512_maskz_add_epi32(nz_dq, isc, _mm512_set1_epi32(1));
+        *eob              = _mm512_max_epi32(*eob, cur);
+    }
+}
+
+void svt_av1_highbd_quantize_fp_avx512(const TranLow* coeff_ptr, intptr_t n_coeffs, const int16_t* zbin_ptr,
+                                       const int16_t* round_ptr, const int16_t* quant_ptr,
+                                       const int16_t* quant_shift_ptr, TranLow* qcoeff_ptr, TranLow* dqcoeff_ptr,
+                                       const int16_t* dequant_ptr, uint16_t* eob_ptr, const int16_t* scan,
+                                       const int16_t* iscan, int16_t log_scale) {
+    (void)scan;
+    (void)zbin_ptr;
+    (void)quant_shift_ptr;
+    assert(n_coeffs >= 16 && (n_coeffs & 15) == 0);
+
+    __m128i round16 = _mm_loadu_si128((const __m128i*)round_ptr);
+    if (log_scale) {
+        const __m128i round_scale = _mm_set1_epi16((int16_t)(1 << (15 - log_scale)));
+        round16                   = _mm_mulhrs_epi16(round16, round_scale);
+    }
+    const int32_t r_dc    = (uint16_t)_mm_extract_epi16(round16, 0);
+    const int32_t r_ac    = (uint16_t)_mm_extract_epi16(round16, 1);
+    const int32_t q_dc    = (uint16_t)quant_ptr[0];
+    const int32_t q_ac    = (uint16_t)quant_ptr[1];
+    const int32_t d_dc    = (uint16_t)dequant_ptr[0];
+    const int32_t d_ac    = (uint16_t)dequant_ptr[1];
+    __m512i       round   = _mm512_mask_set1_epi32(_mm512_set1_epi32(r_ac), 1, r_dc);
+    __m512i       quant   = _mm512_mask_set1_epi32(_mm512_set1_epi32(q_ac), 1, q_dc);
+    __m512i       dequant = _mm512_mask_set1_epi32(_mm512_set1_epi32(d_ac), 1, d_dc);
+    __m512i       eob     = _mm512_setzero_si512();
+
+    __m512i coeff = _mm512_loadu_si512((const __m512i*)coeff_ptr);
+    hbd_quantize_fp_16(round, quant, dequant, coeff, iscan, log_scale, qcoeff_ptr, dqcoeff_ptr, &eob);
+
+    n_coeffs -= 16;
+    if (n_coeffs > 0) {
+        round   = _mm512_set1_epi32(r_ac);
+        quant   = _mm512_set1_epi32(q_ac);
+        dequant = _mm512_set1_epi32(d_ac);
+        do {
+            coeff_ptr += 16;
+            qcoeff_ptr += 16;
+            dqcoeff_ptr += 16;
+            iscan += 16;
+            coeff = _mm512_loadu_si512((const __m512i*)coeff_ptr);
+            hbd_quantize_fp_16(round, quant, dequant, coeff, iscan, log_scale, qcoeff_ptr, dqcoeff_ptr, &eob);
+            n_coeffs -= 16;
+        } while (n_coeffs > 0);
+    }
+
+    *eob_ptr = quant_gather_eob_32_512(eob);
+}
+
+static INLINE void hbd_quantize_b_16(__m512i zbin, __m512i round, __m512i quant, __m512i dequant, __m512i qshift,
+                                     __m512i c, const int16_t* iscan_ptr, int shift_dq, TranLow* qcoeff,
+                                     TranLow* dqcoeff, __m512i* eob) {
+    const __m512i   abs_c  = _mm512_abs_epi32(c);
+    const __mmask16 nzmask = _mm512_cmpge_epi32_mask(abs_c, zbin);
+
+    if (!nzmask) {
+        const __m512i zero = _mm512_setzero_si512();
+        _mm512_storeu_si512((__m512i*)qcoeff, zero);
+        _mm512_storeu_si512((__m512i*)dqcoeff, zero);
+        return;
+    }
+
+    __m512i q  = _mm512_add_epi32(abs_c, round);
+    q          = _mm512_add_epi32(mm512_mul_shift_epi32(q, quant, 16), q);
+    q          = mm512_mul_shift_epi32(q, qshift, 16 - shift_dq);
+    __m512i dq = _mm512_srli_epi32(_mm512_mullo_epi32(q, dequant), (unsigned int)shift_dq);
+
+    q  = mm512_sign_epi32_mask(q, c, nzmask);
+    dq = mm512_sign_epi32_mask(dq, c, nzmask);
+
+    _mm512_storeu_si512((__m512i*)qcoeff, q);
+    _mm512_storeu_si512((__m512i*)dqcoeff, dq);
+
+    const __mmask16 nz_dq = _mm512_test_epi32_mask(dq, dq);
+    if (nz_dq) {
+        const __m512i isc = _mm512_cvtepi16_epi32(_mm256_loadu_si256((const __m256i*)iscan_ptr));
+        const __m512i cur = _mm512_maskz_add_epi32(nz_dq, isc, _mm512_set1_epi32(1));
+        *eob              = _mm512_max_epi32(*eob, cur);
+    }
+}
+
+void svt_aom_highbd_quantize_b_avx512(const TranLow* coeff_ptr, intptr_t n_coeffs, const int16_t* zbin_ptr,
+                                      const int16_t* round_ptr, const int16_t* quant_ptr,
+                                      const int16_t* quant_shift_ptr, TranLow* qcoeff_ptr, TranLow* dqcoeff_ptr,
+                                      const int16_t* dequant_ptr, uint16_t* eob_ptr, const int16_t* scan,
+                                      const int16_t* iscan, const QmVal* qm_ptr, const QmVal* iqm_ptr,
+                                      const int32_t log_scale) {
+    (void)qm_ptr;
+    (void)iqm_ptr;
+    (void)scan;
+    assert(n_coeffs >= 16 && (n_coeffs & 15) == 0);
+
+    int32_t z_dc = zbin_ptr[0], z_ac = zbin_ptr[1];
+    int32_t r_dc = round_ptr[0], r_ac = round_ptr[1];
+    if (log_scale) {
+        z_dc = (int32_t)((uint16_t)(zbin_ptr[0] + log_scale) >> log_scale);
+        z_ac = (int32_t)((uint16_t)(zbin_ptr[1] + log_scale) >> log_scale);
+        r_dc = (int32_t)((uint16_t)(round_ptr[0] + log_scale) >> log_scale);
+        r_ac = (int32_t)((uint16_t)(round_ptr[1] + log_scale) >> log_scale);
+        // match sign extension of _mm256_cvtepi16_epi32 on uint16 shifted result
+        z_dc = (int16_t)z_dc;
+        z_ac = (int16_t)z_ac;
+        r_dc = (int16_t)r_dc;
+        r_ac = (int16_t)r_ac;
+    }
+    const int32_t q_dc  = quant_ptr[0];
+    const int32_t q_ac  = quant_ptr[1];
+    const int32_t d_dc  = dequant_ptr[0];
+    const int32_t d_ac  = dequant_ptr[1];
+    const int32_t qs_dc = quant_shift_ptr[0];
+    const int32_t qs_ac = quant_shift_ptr[1];
+
+    __m512i zbin    = _mm512_mask_set1_epi32(_mm512_set1_epi32(z_ac), 1, z_dc);
+    __m512i round   = _mm512_mask_set1_epi32(_mm512_set1_epi32(r_ac), 1, r_dc);
+    __m512i quant   = _mm512_mask_set1_epi32(_mm512_set1_epi32(q_ac), 1, q_dc);
+    __m512i dequant = _mm512_mask_set1_epi32(_mm512_set1_epi32(d_ac), 1, d_dc);
+    __m512i qshift  = _mm512_mask_set1_epi32(_mm512_set1_epi32(qs_ac), 1, qs_dc);
+    __m512i eob     = _mm512_setzero_si512();
+
+    __m512i coeff = _mm512_loadu_si512((const __m512i*)coeff_ptr);
+    hbd_quantize_b_16(zbin, round, quant, dequant, qshift, coeff, iscan, log_scale, qcoeff_ptr, dqcoeff_ptr, &eob);
+
+    n_coeffs -= 16;
+    if (n_coeffs > 0) {
+        zbin    = _mm512_set1_epi32(z_ac);
+        round   = _mm512_set1_epi32(r_ac);
+        quant   = _mm512_set1_epi32(q_ac);
+        dequant = _mm512_set1_epi32(d_ac);
+        qshift  = _mm512_set1_epi32(qs_ac);
+        do {
+            coeff_ptr += 16;
+            qcoeff_ptr += 16;
+            dqcoeff_ptr += 16;
+            iscan += 16;
+            coeff = _mm512_loadu_si512((const __m512i*)coeff_ptr);
+            hbd_quantize_b_16(
+                zbin, round, quant, dequant, qshift, coeff, iscan, log_scale, qcoeff_ptr, dqcoeff_ptr, &eob);
+            n_coeffs -= 16;
+        } while (n_coeffs > 0);
+    }
+
+    *eob_ptr = quant_gather_eob_32_512(eob);
+}
+
 #endif // EN_AVX512_SUPPORT
