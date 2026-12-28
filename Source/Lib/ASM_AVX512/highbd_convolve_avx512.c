@@ -561,4 +561,141 @@ void svt_av1_highbd_jnt_convolve_2d_copy_avx512(const uint16_t* src, int32_t src
     }
 }
 
+void svt_av1_highbd_convolve_x_sr_avx512(const uint16_t* src, int32_t src_stride, uint16_t* dst, int32_t dst_stride,
+                                         int32_t w, int32_t h, const InterpFilterParams* filter_params_x,
+                                         const InterpFilterParams* filter_params_y, const int32_t subpel_x_q4,
+                                         const int32_t subpel_y_q4, ConvolveParams* conv_params, int32_t bd) {
+    if (w < 16 || (w & 15)) {
+        svt_av1_highbd_convolve_x_sr_avx2(src,
+                                          src_stride,
+                                          dst,
+                                          dst_stride,
+                                          w,
+                                          h,
+                                          filter_params_x,
+                                          filter_params_y,
+                                          subpel_x_q4,
+                                          subpel_y_q4,
+                                          conv_params,
+                                          bd);
+        return;
+    }
+
+    const int32_t         fo_horiz = filter_params_x->taps / 2 - 1;
+    const uint16_t* const src_ptr  = src - fo_horiz;
+    const int32_t         bits     = FILTER_BITS - conv_params->round_0;
+    (void)filter_params_y;
+    (void)subpel_y_q4;
+
+    assert(bd + FILTER_BITS + 2 - conv_params->round_0 <= 16);
+    assert(bits >= 0);
+
+    __m512i coeffs_x[4];
+    prepare_coeffs_8tap_avx512(filter_params_x, subpel_x_q4, coeffs_x);
+
+    const __m512i round_const_x    = _mm512_set1_epi32((1 << conv_params->round_0) >> 1);
+    const __m128i round_shift_x    = _mm_cvtsi32_si128(conv_params->round_0);
+    const __m512i round_const_bits = _mm512_set1_epi32((1 << bits) >> 1);
+    const __m128i round_shift_bits = _mm_cvtsi32_si128(bits);
+    const __m256i clp_pxl          = _mm256_set1_epi16((int16_t)(bd == 10 ? 1023 : (bd == 12 ? 4095 : 255)));
+    const __m256i zero256          = _mm256_setzero_si256();
+
+    for (int32_t i = 0; i < h; ++i) {
+        const uint16_t* sp = src_ptr + i * src_stride;
+        uint16_t*       dp = dst + i * dst_stride;
+        for (int32_t j = 0; j < w; j += 16) {
+            const uint16_t* row = sp + j;
+            __m512i         s[4];
+            s[0] = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_loadu_si256((const __m256i*)(row + 0))),
+                                      _mm256_loadu_si256((const __m256i*)(row + 1)),
+                                      1);
+            s[1] = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_loadu_si256((const __m256i*)(row + 2))),
+                                      _mm256_loadu_si256((const __m256i*)(row + 3)),
+                                      1);
+            s[2] = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_loadu_si256((const __m256i*)(row + 4))),
+                                      _mm256_loadu_si256((const __m256i*)(row + 5)),
+                                      1);
+            s[3] = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_loadu_si256((const __m256i*)(row + 6))),
+                                      _mm256_loadu_si256((const __m256i*)(row + 7)),
+                                      1);
+
+            __m512i res = convolve16_8tap_avx512(s, coeffs_x);
+            res         = _mm512_sra_epi32(_mm512_add_epi32(res, round_const_x), round_shift_x);
+            res         = _mm512_sra_epi32(_mm512_add_epi32(res, round_const_bits), round_shift_bits);
+
+            const __m256i e   = _mm512_castsi512_si256(res);
+            const __m256i o   = _mm512_extracti64x4_epi64(res, 1);
+            const __m256i ep  = _mm256_packs_epi32(e, e);
+            const __m256i op  = _mm256_packs_epi32(o, o);
+            __m256i       out = _mm256_unpacklo_epi16(ep, op);
+            out               = _mm256_max_epi16(_mm256_min_epi16(out, clp_pxl), zero256);
+            _mm256_storeu_si256((__m256i*)(dp + j), out);
+        }
+    }
+}
+
+void svt_aom_highbd_blend_a64_mask_avx512(uint8_t* dst_8, uint32_t dst_stride, const uint8_t* src0_8,
+                                          uint32_t src0_stride, const uint8_t* src1_8, uint32_t src1_stride,
+                                          const uint8_t* mask, uint32_t mask_stride, int w, int h, int subx, int suby,
+                                          int bd) {
+    if ((bd != 8 && bd != 10) || subx || suby || w < 8 || (w & 7) || (h & 3)) {
+        svt_aom_highbd_blend_a64_mask_8bit_sse4_1(
+            dst_8, dst_stride, src0_8, src0_stride, src1_8, src1_stride, mask, mask_stride, w, h, subx, suby, bd);
+        return;
+    }
+
+    uint16_t*       dst  = (uint16_t*)dst_8;
+    const uint16_t* src0 = (const uint16_t*)src0_8;
+    const uint16_t* src1 = (const uint16_t*)src1_8;
+
+    if (w >= 32) {
+        const __m512i max_a = _mm512_set1_epi16(AOM_BLEND_A64_MAX_ALPHA);
+        const __m512i zero  = _mm512_setzero_si512();
+        do {
+            for (int c = 0; c < w; c += 32) {
+                const __m512i m0  = _mm512_cvtepu8_epi16(_mm256_loadu_si256((const __m256i*)(mask + c)));
+                const __m512i m1  = _mm512_sub_epi16(max_a, m0);
+                const __m512i s0  = _mm512_loadu_si512(src0 + c);
+                const __m512i s1  = _mm512_loadu_si512(src1 + c);
+                const __m512i sum = _mm512_add_epi16(_mm512_mullo_epi16(s0, m0), _mm512_mullo_epi16(s1, m1));
+                _mm512_storeu_si512(dst + c, _mm512_avg_epu16(_mm512_srli_epi16(sum, AOM_BLEND_A64_ROUND_BITS - 1), zero));
+            }
+            dst += dst_stride;
+            src0 += src0_stride;
+            src1 += src1_stride;
+            mask += mask_stride;
+        } while (--h);
+    } else if (w == 16) {
+        const __m256i max_a = _mm256_set1_epi16(AOM_BLEND_A64_MAX_ALPHA);
+        const __m256i zero  = _mm256_setzero_si256();
+        do {
+            const __m256i m0  = _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i*)mask));
+            const __m256i m1  = _mm256_sub_epi16(max_a, m0);
+            const __m256i s0  = _mm256_loadu_si256((const __m256i*)src0);
+            const __m256i s1  = _mm256_loadu_si256((const __m256i*)src1);
+            const __m256i sum = _mm256_add_epi16(_mm256_mullo_epi16(s0, m0), _mm256_mullo_epi16(s1, m1));
+            _mm256_storeu_si256((__m256i*)dst, _mm256_avg_epu16(_mm256_srli_epi16(sum, AOM_BLEND_A64_ROUND_BITS - 1), zero));
+            dst += dst_stride;
+            src0 += src0_stride;
+            src1 += src1_stride;
+            mask += mask_stride;
+        } while (--h);
+    } else { // w == 8
+        const __m128i max_a = _mm_set1_epi16(AOM_BLEND_A64_MAX_ALPHA);
+        const __m128i zero  = _mm_setzero_si128();
+        do {
+            const __m128i m0  = _mm_cvtepu8_epi16(_mm_loadl_epi64((const __m128i*)mask));
+            const __m128i m1  = _mm_sub_epi16(max_a, m0);
+            const __m128i s0  = _mm_loadu_si128((const __m128i*)src0);
+            const __m128i s1  = _mm_loadu_si128((const __m128i*)src1);
+            const __m128i sum = _mm_add_epi16(_mm_mullo_epi16(s0, m0), _mm_mullo_epi16(s1, m1));
+            _mm_storeu_si128((__m128i*)dst, _mm_avg_epu16(_mm_srli_epi16(sum, AOM_BLEND_A64_ROUND_BITS - 1), zero));
+            dst += dst_stride;
+            src0 += src0_stride;
+            src1 += src1_stride;
+            mask += mask_stride;
+        } while (--h);
+    }
+}
+
 #endif // EN_AVX512_SUPPORT

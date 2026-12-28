@@ -1086,24 +1086,9 @@ static AOM_FORCE_INLINE void highbd_dr_prediction_z1_16xn_internal_avx2(int32_t 
         res1 = _mm256_inserti128_si256(res[0], _mm256_castsi256_si128(res[1]),
                                        1); // 16 16bit values
 
-        __m256i base_inc256 = _mm256_setr_epi16(base,
-                                                base + 1,
-                                                base + 2,
-                                                base + 3,
-                                                base + 4,
-                                                base + 5,
-                                                base + 6,
-                                                base + 7,
-                                                base + 8,
-                                                base + 9,
-                                                base + 10,
-                                                base + 11,
-                                                base + 12,
-                                                base + 13,
-                                                base + 14,
-                                                base + 15);
-        __m256i mask256     = _mm256_cmpgt_epi16(max_base_x256, base_inc256);
-        dstvec[r]           = _mm256_blendv_epi8(a_mbase_x, res1, mask256);
+        const __m256i ramp16  = _mm256_setr_epi16(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+        const __m256i mask256 = _mm256_cmpgt_epi16(_mm256_set1_epi16((int16_t)(max_base_x - base)), ramp16);
+        dstvec[r]             = _mm256_blendv_epi8(a_mbase_x, res1, mask256);
         x += dx;
     }
 }
@@ -1187,25 +1172,9 @@ static AOM_FORCE_INLINE void highbd_dr_prediction_z1_32xn_internal_avx2(int32_t 
                 }
                 res1                = _mm256_inserti128_si256(res[0], _mm256_castsi256_si128(res[1]),
                                                               1); // 16 16bit values
-                __m256i base_inc256 = _mm256_setr_epi16(base + j,
-                                                        base + j + 1,
-                                                        base + j + 2,
-                                                        base + j + 3,
-                                                        base + j + 4,
-                                                        base + j + 5,
-                                                        base + j + 6,
-                                                        base + j + 7,
-                                                        base + j + 8,
-                                                        base + j + 9,
-                                                        base + j + 10,
-                                                        base + j + 11,
-                                                        base + j + 12,
-                                                        base + j + 13,
-                                                        base + j + 14,
-                                                        base + j + 15);
-
-                __m256i mask256 = _mm256_cmpgt_epi16(max_base_x256, base_inc256);
-                res1            = _mm256_blendv_epi8(a_mbase_x, res1, mask256);
+                const __m256i ramp16  = _mm256_setr_epi16(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+                const __m256i mask256 = _mm256_cmpgt_epi16(_mm256_set1_epi16((int16_t)mdif), ramp16);
+                res1                  = _mm256_blendv_epi8(a_mbase_x, res1, mask256);
             }
             if (!j) {
                 dstvec[r] = res1;
@@ -1305,25 +1274,9 @@ static void highbd_dr_prediction_z1_64xn_avx2(int32_t N, uint16_t* dst, ptrdiff_
                 }
                 __m256i res1        = _mm256_inserti128_si256(res[0], _mm256_castsi256_si128(res[1]),
                                                               1); // 16 16bit values
-                __m256i base_inc256 = _mm256_setr_epi16(base + j,
-                                                        base + j + 1,
-                                                        base + j + 2,
-                                                        base + j + 3,
-                                                        base + j + 4,
-                                                        base + j + 5,
-                                                        base + j + 6,
-                                                        base + j + 7,
-                                                        base + j + 8,
-                                                        base + j + 9,
-                                                        base + j + 10,
-                                                        base + j + 11,
-                                                        base + j + 12,
-                                                        base + j + 13,
-                                                        base + j + 14,
-                                                        base + j + 15);
-
-                __m256i mask256 = _mm256_cmpgt_epi16(max_base_x256, base_inc256);
-                res1            = _mm256_blendv_epi8(a_mbase_x, res1, mask256);
+                const __m256i ramp16  = _mm256_setr_epi16(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+                const __m256i mask256 = _mm256_cmpgt_epi16(_mm256_set1_epi16((int16_t)mdif), ramp16);
+                res1                  = _mm256_blendv_epi8(a_mbase_x, res1, mask256);
                 _mm256_storeu_si256((__m256i*)(dst + j), res1);
             }
         }

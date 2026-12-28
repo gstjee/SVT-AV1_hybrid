@@ -2472,6 +2472,30 @@ Overall takeaway: **`LTO=ON`** gives **2.7–3.8% faster** consistently across b
   - **FPS:** `28.708 → 31.769` (**110.66%** of baseline, **10.66% faster**; peak `31.934 fps`)
   - **User CPU:** `56.84 → 50.76s` (**89.30%** of baseline, **11.98% faster**, **`6.08s` saved**)
 
+## 71. `h_v2.46` — `highbd_dr_prediction_z1` STLF Fix, `highbd_convolve_x_sr_avx512` & `highbd_blend_a64_mask_avx512`
+
+### Changes
+1. **`Source/Lib/ASM_AVX2/intra_pred_intrin_avx2.c`:**
+   - Replaced `_mm256_setr_epi16(base, base+1, ..., base+15)` in `highbd_dr_prediction_z1_{16,32,64}xn_avx2` with a constant `ramp16` vector and `_mm256_cmpgt_epi16(_mm256_set1_epi16(max_base_x - base - j), ramp16)`, eliminating 16 scalar stack stores and 16 `vpinsrw` store-to-load forwarding stalls per row.
+2. **`Source/Lib/ASM_AVX512/highbd_convolve_avx512.c`:**
+   - Added `svt_av1_highbd_convolve_x_sr_avx512` (16-pixel ZMM horizontal 8-tap reusing `convolve16_8tap_avx512`, AVX2 fallback for `w < 16 || (w & 15)`).
+   - Added `svt_aom_highbd_blend_a64_mask_avx512` (32/16/8-wide fast paths for `bd == 8/10`, unsubsampled `w >= 8`, SSE4.1 fallback otherwise).
+3. **`Source/Lib/Codec/common_dsp_rtcd.h`, `Source/Lib/Codec/common_dsp_rtcd.c`:**
+   - Declared and bound both kernels inside `svt_aom_enable_common_avx512_tx_opt()` under `CONFIG_ENABLE_HIGH_BIT_DEPTH` and `EB_CPU_FLAGS_AVX512BW | EB_CPU_FLAGS_AVX512VL`.
+4. **`Source/API/EbSvtAv1Enc.h`:** bumped `SVT_AV1_HYBRID_VERSION` to `"h_v2.46"`.
+
+### Bit-Exact Verification & 15W Interleaved Benchmark (`H_10s.y4m` + `testsrc2`, Preset 5, `--output-depth 10`)
+- **Bit-exact SHA-256:** **4/4 10-bit PASS** (`H_10s` CRF 24/32/36 + `testsrc2` CRF 34).
+- `SIGPROF` (`h_v2.45b` `50,605` → `h_v2.46`, `drops=0`):
+  - `highbd_dr_prediction_z1_16xn_avx2`: **`132` (`784 B`) → `51` (`496 B`)** (**2.59× faster**, STLF stall eliminated).
+  - `svt_aom_highbd_blend_a64_mask`: **`117` (`sse4_1`) → `62` (`avx512`, `672 B`)** (**1.89× faster**, `blend_a64_mask_b10_w8n_sse4_1`: `0` samples).
+  - `svt_av1_highbd_convolve_x_sr`: **`122` (`avx2`, `816 B`) → `108` (`avx512`, `560 B`, `0` stack refs)** (**1.13× faster**; 35.2% on first load).
+  - Combined: **`371 → 221` (`1.68×` faster)**. All three left the Top 120, leaving **zero SSE\* symbols** in Top 120.
+- **10-bit `h_v2.46` (`H_10s.y4m`, CRF 34, `--output-depth 10`, `WARMUP=2`, `RUNS=6`, 15W TDP):** `2323 → 2297 MHz`, `73.2 → 72.8°C`, **Bit-exact: YES** (`fd47462b023a6b38...`; `hyb r6` replaced attempt 1).
+  - **Wall:** `11.3350 → 10.1500s` (**89.55%** of baseline, **11.67% faster**; best round `10.13s`)
+  - **FPS:** `22.354 → 25.023` (**111.94%** of baseline, **11.94% faster**; peak `25.045 fps`)
+  - **User CPU:** `71.96 → 63.79s` (**88.65%** of baseline, **12.81% faster**, **`8.17s` saved**)
+
 
 
 
