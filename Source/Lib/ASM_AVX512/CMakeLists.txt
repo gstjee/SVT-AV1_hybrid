@@ -57,6 +57,7 @@ set(all_files
     filterintra_avx512icl.c
     highbd_fwd_txfm_AVX512.c
     highbd_convolve_avx512.c
+    highbd_dlf_avx512.c
     lowbd_fwd_txfm2d_avx512.c
     lowbd_fwd_txfm_small_avx512.c
     highbd_intra_pred_avx512.c

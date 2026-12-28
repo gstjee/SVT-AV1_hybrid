@@ -2375,6 +2375,31 @@ Overall takeaway: **`LTO=ON`** gives **2.7–3.8% faster** consistently across b
   - **FPS:** `22.019 → 24.235` (**110.06%** of baseline, **10.06% faster**; peak `24.321 fps`)
   - **User CPU:** `72.29 → 65.07s` (**90.01%** of baseline, **11.10% faster**, **`7.22s` saved**)
 
+## 67. `h_v2.42` — AVX-512VL 10-bit DLF (`lpf_vertical_14`, `lpf_horizontal_14`, `lpf_vertical_6`, `lpf_horizontal_6`) with Early-Exits
+
+### Changes
+1. **`Source/Lib/ASM_AVX512/highbd_dlf_avx512.c` (new, registered in `Source/Lib/ASM_AVX512/CMakeLists.txt`):**
+   - Implemented `svt_aom_highbd_lpf_vertical_14_avx512` (256-bit YMM 4×16 load/transpose + 32-XMM-register core + `__mmask8` early-exits + 4×4 partial store path when `!k_flat`).
+   - Implemented `svt_aom_highbd_lpf_horizontal_14_avx512` (deferred `p[4..6]`/`q[4..6]` loads only when `k_flat != 0`, conditional 2/3/6-row stores).
+   - Implemented `svt_aom_highbd_lpf_vertical_6_avx512` and `svt_aom_highbd_lpf_horizontal_6_avx512` (`__mmask8` early-exits, 4×4 partial back-transpose & store on `s-2..s+1`).
+   - Replaced SSE2 `subs_epu16`/`cmpeq`/`xor` masks with EVEX `_mm_cmple_epu16_mask`/`_mm_cmpgt_epu16_mask`, `_mm_abs_epi16(_mm_sub_epi16(...))`, and `_mm_mask_mov_epi16` blends, skipping `filter4` when all masked lanes are flat and skipping `filter8`/`filter16` when masks are empty.
+2. **`Source/Lib/Codec/common_dsp_rtcd.h`, `Source/Lib/Codec/common_dsp_rtcd.c`:**
+   - Declared and bound all four DLF kernels inside `svt_aom_enable_common_avx512_tx_opt()` under `CONFIG_ENABLE_HIGH_BIT_DEPTH` and `EB_CPU_FLAGS_AVX512BW | EB_CPU_FLAGS_AVX512VL`.
+3. **`Source/API/EbSvtAv1Enc.h`:** bumped `SVT_AV1_HYBRID_VERSION` to `"h_v2.42"`.
+
+### Bit-Exact Verification & 15W Interleaved Benchmark (`H_10s.y4m` + `testsrc2`, Preset 5, `--output-depth 10`)
+- **Bit-exact SHA-256:** **4/4 10-bit PASS** (`H_10s` CRF 24/32/36 + `testsrc2` CRF 34).
+- `SIGPROF` (`h_v2.41` vs `h_v2.42`, `--output-depth 10`, `51,208 → 47,568` samples, `drops=0`):
+  - `svt_aom_highbd_lpf_vertical_14`: **`326` (`sse2`, `3,248 B`, `65` stack refs) → `204` (`avx512`, `2,112 B`, `6` stack refs)** (**1.60× faster**; 44.6% of remaining hits on first load).
+  - `svt_aom_highbd_lpf_horizontal_14`: **`171` (`sse2`, `2,912 B`, `61` stack refs) → `94` (`avx512`, `2,336 B`, `42` stack refs)** (**1.82× faster**).
+  - `svt_aom_highbd_lpf_vertical_6`: **`156` (`sse2`, `1,280 B`, `0` stack refs) → `115` (`avx512`, `800 B`, `0` stack refs)** (**1.36× faster**; 27.8% of remaining hits on first load).
+  - `svt_aom_highbd_lpf_horizontal_6`: **`66` (`sse2`, `1,056 B`) → `65` (`avx512`, `800 B`)** (flat).
+  - Top 3 combined: **`653 → 413` (`1.58×` faster)**.
+- **10-bit `h_v2.42` (`H_10s.y4m`, CRF 34, `--output-depth 10`, `WARMUP=2`, `RUNS=6`, 15W TDP):** `2341 → 2356 MHz`, `74.2 → 74.2°C`, **0 outliers**, **Bit-exact: YES** (`fd47462b023a6b38...`).
+  - **Wall:** `11.5150 → 10.4600s` (**90.84%** of baseline, **10.09% faster**; best round `10.43s`)
+  - **FPS:** `22.024 → 24.261` (**110.16%** of baseline, **10.16% faster**; peak `24.334 fps`)
+  - **User CPU:** `72.35 → 64.93s` (**89.75%** of baseline, **11.42% faster**, **`7.42s` saved**)
+
 
 
 
