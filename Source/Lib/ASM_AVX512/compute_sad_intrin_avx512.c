@@ -5062,6 +5062,63 @@ void svt_sad_loop_kernel_avx512_intrin(uint8_t*  src, // input parameter, source
     *y_search_center = (int16_t)best_y;
 }
 
+// Zero-spill AVX-512 16-wide any-height SAD (eliminates red-zone stride reloads inside switch).
+static __attribute__((noinline)) uint32_t compute16x_m_sad_anyh_avx512_intrin(const uint8_t* src, uint32_t src_stride,
+                                                                            const uint8_t* ref, uint32_t ref_stride,
+                                                                            uint32_t height) {
+    uint32_t y     = height;
+    __m512i  sad64 = _mm512_setzero_si512();
+
+    while (y >= 4) {
+        const __m128i s0  = _mm_loadu_si128((const __m128i*)src);
+        const __m128i r0  = _mm_loadu_si128((const __m128i*)ref);
+        src += src_stride;
+        ref += ref_stride;
+        const __m256i s01 = _mm256_inserti128_si256(
+            _mm256_castsi128_si256(s0), _mm_loadu_si128((const __m128i*)src), 1);
+        const __m256i r01 = _mm256_inserti128_si256(
+            _mm256_castsi128_si256(r0), _mm_loadu_si128((const __m128i*)ref), 1);
+        src += src_stride;
+        ref += ref_stride;
+        const __m128i s2  = _mm_loadu_si128((const __m128i*)src);
+        const __m128i r2  = _mm_loadu_si128((const __m128i*)ref);
+        src += src_stride;
+        ref += ref_stride;
+        const __m256i s23 = _mm256_inserti128_si256(
+            _mm256_castsi128_si256(s2), _mm_loadu_si128((const __m128i*)src), 1);
+        const __m256i r23 = _mm256_inserti128_si256(
+            _mm256_castsi128_si256(r2), _mm_loadu_si128((const __m128i*)ref), 1);
+        src += src_stride;
+        ref += ref_stride;
+        const __m512i s = _mm512_inserti64x4(_mm512_castsi256_si512(s01), s23, 1);
+        const __m512i r = _mm512_inserti64x4(_mm512_castsi256_si512(r01), r23, 1);
+        sad64           = _mm512_add_epi32(sad64, _mm512_sad_epu8(s, r));
+        y -= 4;
+    }
+
+    __m256i sad = _mm256_add_epi32(_mm512_castsi512_si256(sad64), _mm512_extracti64x4_epi64(sad64, 1));
+    while (y >= 2) {
+        const __m128i s0 = _mm_loadu_si128((const __m128i*)src);
+        const __m128i r0 = _mm_loadu_si128((const __m128i*)ref);
+        src += src_stride;
+        ref += ref_stride;
+        const __m256i s = _mm256_inserti128_si256(_mm256_castsi128_si256(s0), _mm_loadu_si128((const __m128i*)src), 1);
+        const __m256i r = _mm256_inserti128_si256(_mm256_castsi128_si256(r0), _mm_loadu_si128((const __m128i*)ref), 1);
+        src += src_stride;
+        ref += ref_stride;
+        sad = _mm256_add_epi32(sad, _mm256_sad_epu8(s, r));
+        y -= 2;
+    }
+
+    __m128i sum = _mm_add_epi32(_mm256_castsi256_si128(sad), _mm256_extracti128_si256(sad, 1));
+    if (y) {
+        sum = _mm_add_epi32(sum,
+                            _mm_sad_epu8(_mm_loadu_si128((const __m128i*)src), _mm_loadu_si128((const __m128i*)ref)));
+    }
+    sum = _mm_add_epi32(sum, _mm_srli_si128(sum, 8));
+    return (uint32_t)_mm_cvtsi128_si32(sum);
+}
+
 uint32_t svt_nxm_sad_kernel_helper_avx512(const uint8_t* src, uint32_t src_stride, const uint8_t* ref,
                                           uint32_t ref_stride, uint32_t height, uint32_t width) {
     uint32_t nxm_sad = 0;
@@ -5074,7 +5131,7 @@ uint32_t svt_nxm_sad_kernel_helper_avx512(const uint8_t* src, uint32_t src_strid
         nxm_sad = svt_compute8x_m_sad_avx2_intrin(src, src_stride, ref, ref_stride, height, width);
         break;
     case 16:
-        nxm_sad = svt_compute16x_m_sad_avx2_intrin(src, src_stride, ref, ref_stride, height, width);
+        nxm_sad = compute16x_m_sad_anyh_avx512_intrin(src, src_stride, ref, ref_stride, height);
         break;
     case 24:
         nxm_sad = svt_compute24x_m_sad_avx2_intrin(src, src_stride, ref, ref_stride, height, width);

@@ -155,18 +155,12 @@ uint64_t svt_handle_transform64x64_N2_N4_avx2(int32_t* output) {
 }
 
 static INLINE __m128i compute_sum(__m256i* in, __m256i* prev_in) {
-    const __m256i zero    = _mm256_setzero_si256();
+    const __m256i ones    = _mm256_set1_epi8(1);
     const __m256i round_2 = _mm256_set1_epi16(2);
-    __m256i       prev_in_lo, in_lo, sum_;
-
-    prev_in_lo = _mm256_unpacklo_epi8(*prev_in, zero);
-    *prev_in   = _mm256_unpackhi_epi8(*prev_in, zero);
-    in_lo      = _mm256_unpacklo_epi8(*in, zero);
-    *in        = _mm256_unpackhi_epi8(*in, zero);
-
-    sum_ = _mm256_add_epi16(_mm256_hadd_epi16(prev_in_lo, *prev_in), _mm256_hadd_epi16(in_lo, *in));
-    sum_ = _mm256_add_epi16(sum_, round_2);
-    sum_ = _mm256_srli_epi16(sum_, 2);
+    const __m256i p_sum   = _mm256_maddubs_epi16(*prev_in, ones);
+    const __m256i i_sum   = _mm256_maddubs_epi16(*in, ones);
+    __m256i       sum_    = _mm256_add_epi16(_mm256_add_epi16(p_sum, i_sum), round_2);
+    sum_                  = _mm256_srli_epi16(sum_, 2);
 
     return _mm_packus_epi16(_mm256_castsi256_si128(sum_), _mm256_extracti128_si256(sum_, 0x1));
 }

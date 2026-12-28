@@ -2228,6 +2228,26 @@ Overall takeaway: **`LTO=ON`** gives **2.7–3.8% faster** consistently across b
 - **FPS:** `28.594 → 31.741` (**111.00%** of baseline, **11.00% faster**)
 - **User CPU:** `57.15 → 51.02s` (**89.28%** of baseline, **12.01% faster**, `6.13s` saved)
 
+## 60. `h_v2.35` — `vpmaddubsw` `downsample_2d` & Zero-Spill AVX-512 `compute16x_m_sad_anyh`
+
+### Changes
+1. **`Source/Lib/ASM_AVX2/transforms_intrin_avx2.c` (`compute_sum`):**
+   - Replaced 4× `unpacklo/hi_epi8` + 2× microcoded `vphaddw` in `svt_aom_downsample_2d_avx2` with 2× `vpmaddubsw` by `[1, 1]` (applies to both `decim_step == 2` and `4`).
+   - Size `1,200 B → 1,120 B`, `SIGPROF` share `0.24% → 0.20%` (**81.6%** of `h_v2.33` share, **22.6% faster** relative share).
+2. **`Source/Lib/ASM_AVX512/compute_sad_intrin_avx512.c` (`svt_nxm_sad_kernel_helper_avx512`):**
+   - Replaced `case 16` AVX2 call with zero-spill `noinline` `compute16x_m_sad_anyh_avx512_intrin` (`384 B`, advancing `src`/`ref` row-by-row to eliminate red-zone stride reloads).
+   - `svt_nxm_sad_kernel_helper_avx512` shrank to `704 B` with `0` stack refs; combined `nxm_sad + compute16` share dropped `0.91%` (`h_v2.33`) → `0.80%` (`h_v2.35`).
+3. **Reverted:** `svt_lbd_fwd_txfm2d_32x32_dct_avx512` stage-1 fusion grew `3,360 B → 4,400 B` (`stack_refs 176 → 218`, share `1.04% → 1.07%`).
+4. **`Source/API/EbSvtAv1Enc.h`:** bumped `SVT_AV1_HYBRID_VERSION` to `"h_v2.35"`.
+
+### Bit-Exact Verification & 15W Interleaved Benchmark (`H_10s.y4m` + `testsrc2`, Preset 5)
+- **Bit-exact SHA-256:** **6/6 PASS** (`H_10s` CRF 24/32/36 + `testsrc2` CRF 24/32/36).
+- **15W TDP (`H_10s.y4m`, CRF 34, `WARMUP=2`, `RUNS=6`):** `2327 → 2318 MHz`, `75.2 → 75.2°C`, **Bit-exact: YES** (`be178d39abd6ba73...`; `base r3`/`r6` outliers replaced).
+  - **Wall:** `8.9150 → 8.0500s` (**90.30%** of baseline, **10.75% faster**)
+  - **FPS:** `28.437 → 31.586` (**111.08%** of baseline, **11.08% faster**)
+  - **User CPU:** `57.17 → 50.97s` (**89.16%** of baseline, **12.16% faster**, `6.20s` saved)
+
+
 
 
 
