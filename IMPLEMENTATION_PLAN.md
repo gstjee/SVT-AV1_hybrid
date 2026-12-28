@@ -2354,6 +2354,27 @@ Overall takeaway: **`LTO=ON`** gives **2.7–3.8% faster** consistently across b
   - **FPS:** `22.158 → 24.112` (**108.82%** of baseline, **8.82% faster**; peak `24.288 fps`)
   - **User CPU:** `72.01 → 65.11s` (**90.40%** of baseline, **10.62% faster**, **`6.90s` saved**)
 
+## 66. `h_v2.41` — AVX-512BW/VL 10-bit `highbd_wiener_convolve_add_src` & `cdef_filter_block_4xn_16`
+
+### Changes
+1. **`Source/Lib/ASM_AVX512/wiener_convolve_avx512.c`:**
+   - Added `svt_av1_highbd_wiener_convolve_add_src_avx512` (32-pixel-wide ZMM horizontal and vertical filters with AVX2 fallback for `w < 32 || (w & 31)`).
+2. **`Source/Lib/ASM_AVX512/cdef_block_avx512.c`, `Source/Lib/ASM_AVX2/cdef_block_avx2.c`:**
+   - Added `svt_cdef_filter_block_4xn_16_avx512vl` (single-pass 256-bit AVX-512VL kernel handling 4:2:0 chroma `BLOCK_4X4` and `BLOCK_4X8`) and `svt_cdef_filter_block_4x8_16_avx512`, dispatched from `cdef_block_avx2.c` when `svt_cdef_filter_block_8bit == svt_cdef_filter_block_8bit_avx512`.
+3. **`Source/Lib/Codec/common_dsp_rtcd.h`, `Source/Lib/Codec/common_dsp_rtcd.c`:**
+   - Declared all three functions and bound `svt_av1_highbd_wiener_convolve_add_src` under `CONFIG_ENABLE_RESTORATION` / `CONFIG_ENABLE_HIGH_BIT_DEPTH` and `EB_CPU_FLAGS_AVX512BW | EB_CPU_FLAGS_AVX512VL`.
+4. **`Source/API/EbSvtAv1Enc.h`:** bumped `SVT_AV1_HYBRID_VERSION` to `"h_v2.41"`.
+
+### Bit-Exact Verification & 15W Interleaved Benchmark (`H_10s.y4m` + `testsrc2`, Preset 5, `--output-depth 10`)
+- **Bit-exact SHA-256:** **4/4 10-bit PASS** (`H_10s` CRF 24/32/36 + `testsrc2` CRF 34).
+- `SIGPROF` (`h_v2.40` vs `h_v2.41`, `--output-depth 10`, `51,208` samples, `drops=0`):
+  - `svt_av1_highbd_wiener_convolve_add_src`: **`421` (`avx2`) → `255` (`avx512`, `1,168 B`, `9` stack refs)** (**1.65× faster**, zero AVX2 fallbacks).
+  - `svt_cdef_filter_block_4xn_16`: **`459` (`avx2`, `2,336 B`, `61` stack refs) → `393` (`avx512vl`, `1,936 B`, `17` stack refs)** (**1.17× faster**, zero AVX2 fallbacks).
+- **10-bit `h_v2.41` (`H_10s.y4m`, CRF 34, `--output-depth 10`, `WARMUP=2`, `RUNS=6`, 15W TDP):** `2301 → 2320 MHz`, `75.1 → 75.2°C`, **0 outliers**, **Bit-exact: YES** (`fd47462b023a6b38...`).
+  - **Wall:** `11.5100 → 10.4800s` (**91.05%** of baseline, **9.83% faster**; best round `10.44s`)
+  - **FPS:** `22.019 → 24.235` (**110.06%** of baseline, **10.06% faster**; peak `24.321 fps`)
+  - **User CPU:** `72.29 → 65.07s` (**90.01%** of baseline, **11.10% faster**, **`7.22s` saved**)
+
 
 
 

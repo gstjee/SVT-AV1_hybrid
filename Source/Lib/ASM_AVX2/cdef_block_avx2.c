@@ -1183,6 +1183,26 @@ void svt_cdef_filter_block_avx2(uint8_t* dst8, uint16_t* dst16, int32_t dstride,
                                              subsampling_factor);
             }
         } else if (bsize == BLOCK_4X8) {
+#if EN_AVX512_SUPPORT
+            if (svt_cdef_filter_block_8bit == svt_cdef_filter_block_8bit_avx512) {
+                if (subsampling_factor == 1) {
+                    svt_cdef_filter_block_4x8_16_avx512(
+                        dst16, dstride, in, pri_strength, sec_strength, dir, pri_damping, sec_damping, coeff_shift);
+                } else {
+                    svt_cdef_filter_block_4xn_16_avx512vl(dst16,
+                                                          dstride,
+                                                          in,
+                                                          pri_strength,
+                                                          sec_strength,
+                                                          dir,
+                                                          pri_damping,
+                                                          sec_damping,
+                                                          coeff_shift,
+                                                          8,
+                                                          subsampling_factor);
+                }
+            } else
+#endif
             svt_cdef_filter_block_4xn_16_avx2(dst16,
                                               dstride,
                                               in,
@@ -1208,6 +1228,21 @@ void svt_cdef_filter_block_avx2(uint8_t* dst8, uint16_t* dst16, int32_t dstride,
                                               subsampling_factor);
         } else {
             assert(bsize == BLOCK_4X4);
+#if EN_AVX512_SUPPORT
+            if (svt_cdef_filter_block_8bit == svt_cdef_filter_block_8bit_avx512) {
+                svt_cdef_filter_block_4xn_16_avx512vl(dst16,
+                                                      dstride,
+                                                      in,
+                                                      pri_strength,
+                                                      sec_strength,
+                                                      dir,
+                                                      pri_damping,
+                                                      sec_damping,
+                                                      coeff_shift,
+                                                      4,
+                                                      1);
+            } else
+#endif
             svt_cdef_filter_block_4xn_16_avx2(dst16,
                                               dstride,
                                               in,

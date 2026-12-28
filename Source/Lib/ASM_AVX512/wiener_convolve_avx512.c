@@ -1027,4 +1027,124 @@ void svt_av1_wiener_convolve_add_src_avx512(const uint8_t* const src, const ptrd
     }
 }
 
+void svt_av1_highbd_wiener_convolve_add_src_avx512(const uint8_t* const src, const ptrdiff_t src_stride,
+                                                   uint8_t* const dst, const ptrdiff_t dst_stride,
+                                                   const int16_t* const filter_x, const int16_t* const filter_y,
+                                                   const int32_t w, const int32_t h,
+                                                   const ConvolveParams* const conv_params, const int32_t bd) {
+    if (w < 32 || (w & 31)) {
+        svt_av1_highbd_wiener_convolve_add_src_avx2(
+            src, src_stride, dst, dst_stride, filter_x, filter_y, w, h, conv_params, bd);
+        return;
+    }
+    assert(bd + FILTER_BITS - conv_params->round_0 + 2 <= 16);
+
+    const uint16_t* const src16 = CONVERT_TO_SHORTPTR(src);
+    uint16_t* const       dst16 = CONVERT_TO_SHORTPTR(dst);
+
+    DECLARE_ALIGNED(64, uint16_t, temp[(MAX_SB_SIZE + SUBPEL_TAPS - 1) * MAX_SB_SIZE]);
+    const int32_t         center_tap = ((SUBPEL_TAPS - 1) / 2);
+    const uint16_t* const src_ptr    = src16 - center_tap * src_stride - center_tap;
+
+    const __m128i zero_128 = _mm_setzero_si128();
+    const __m512i zero_512 = _mm512_setzero_si512();
+    const __m128i offset   = _mm_insert_epi16(zero_128, 1 << FILTER_BITS, 3);
+
+    /* Horizontal filter (32 pixels/step) */
+    {
+        const int32_t intermediate_height = h + SUBPEL_TAPS - 1;
+        const __m512i clamp_high_ep       = _mm512_set1_epi16((int16_t)(WIENER_CLAMP_LIMIT(conv_params->round_0, bd) - 1));
+        const __m128i coeffs_x            = _mm_add_epi16(xx_loadu_128(filter_x), offset);
+        const __m128i coeffs_0123         = _mm_unpacklo_epi32(coeffs_x, coeffs_x);
+        const __m128i coeffs_4567         = _mm_unpackhi_epi32(coeffs_x, coeffs_x);
+        const __m512i coeffs_01           = _mm512_broadcast_i32x4(_mm_unpacklo_epi64(coeffs_0123, coeffs_0123));
+        const __m512i coeffs_23           = _mm512_broadcast_i32x4(_mm_unpackhi_epi64(coeffs_0123, coeffs_0123));
+        const __m512i coeffs_45           = _mm512_broadcast_i32x4(_mm_unpacklo_epi64(coeffs_4567, coeffs_4567));
+        const __m512i coeffs_67           = _mm512_broadcast_i32x4(_mm_unpackhi_epi64(coeffs_4567, coeffs_4567));
+        const __m512i round_const =
+            _mm512_set1_epi32((1 << (conv_params->round_0 - 1)) + (1 << (bd + FILTER_BITS - 1)));
+        const int32_t r0 = conv_params->round_0;
+
+        for (int32_t i = 0; i < intermediate_height; ++i) {
+            const uint16_t* sp = src_ptr + i * src_stride;
+            uint16_t*       tp = temp + i * MAX_SB_SIZE;
+            for (int32_t j = 0; j < w; j += 32) {
+                const uint16_t* src_ij = sp + j;
+                const __m512i   s0     = _mm512_loadu_si512((const __m512i*)(src_ij + 0));
+                const __m512i   s1     = _mm512_loadu_si512((const __m512i*)(src_ij + 1));
+                const __m512i   s2     = _mm512_loadu_si512((const __m512i*)(src_ij + 2));
+                const __m512i   s3     = _mm512_loadu_si512((const __m512i*)(src_ij + 3));
+                const __m512i   s4     = _mm512_loadu_si512((const __m512i*)(src_ij + 4));
+                const __m512i   s5     = _mm512_loadu_si512((const __m512i*)(src_ij + 5));
+                const __m512i   s6     = _mm512_loadu_si512((const __m512i*)(src_ij + 6));
+                const __m512i   s7     = _mm512_loadu_si512((const __m512i*)(src_ij + 7));
+
+                const __m512i e_sum =
+                    _mm512_add_epi32(_mm512_add_epi32(_mm512_madd_epi16(s0, coeffs_01), _mm512_madd_epi16(s4, coeffs_45)),
+                                     _mm512_add_epi32(_mm512_madd_epi16(s2, coeffs_23), _mm512_madd_epi16(s6, coeffs_67)));
+                const __m512i o_sum =
+                    _mm512_add_epi32(_mm512_add_epi32(_mm512_madd_epi16(s1, coeffs_01), _mm512_madd_epi16(s5, coeffs_45)),
+                                     _mm512_add_epi32(_mm512_madd_epi16(s3, coeffs_23), _mm512_madd_epi16(s7, coeffs_67)));
+                const __m512i res_even = _mm512_srai_epi32(_mm512_add_epi32(e_sum, round_const), (unsigned int)r0);
+                const __m512i res_odd  = _mm512_srai_epi32(_mm512_add_epi32(o_sum, round_const), (unsigned int)r0);
+
+                __m512i res = _mm512_packs_epi32(res_even, res_odd);
+                res         = _mm512_min_epi16(_mm512_max_epi16(res, zero_512), clamp_high_ep);
+                _mm512_store_si512((__m512i*)(tp + j), res);
+            }
+        }
+    }
+
+    /* Vertical filter (32 pixels/step) */
+    {
+        const __m512i clamp_high  = _mm512_set1_epi16((int16_t)((1 << bd) - 1));
+        const __m128i coeffs_y    = _mm_add_epi16(xx_loadu_128(filter_y), offset);
+        const __m128i coeffs_0123 = _mm_unpacklo_epi32(coeffs_y, coeffs_y);
+        const __m128i coeffs_4567 = _mm_unpackhi_epi32(coeffs_y, coeffs_y);
+        const __m512i coeffs_01   = _mm512_broadcast_i32x4(_mm_unpacklo_epi64(coeffs_0123, coeffs_0123));
+        const __m512i coeffs_23   = _mm512_broadcast_i32x4(_mm_unpackhi_epi64(coeffs_0123, coeffs_0123));
+        const __m512i coeffs_45   = _mm512_broadcast_i32x4(_mm_unpacklo_epi64(coeffs_4567, coeffs_4567));
+        const __m512i coeffs_67   = _mm512_broadcast_i32x4(_mm_unpackhi_epi64(coeffs_4567, coeffs_4567));
+        const __m512i round_const =
+            _mm512_set1_epi32((1 << (conv_params->round_1 - 1)) - (1 << (bd + conv_params->round_1 - 1)));
+        const int32_t r1 = conv_params->round_1;
+
+        for (int32_t i = 0; i < h; ++i) {
+            const uint16_t* tp = temp + i * MAX_SB_SIZE;
+            uint16_t*       dp = dst16 + i * dst_stride;
+            for (int32_t j = 0; j < w; j += 32) {
+                const uint16_t* tij = tp + j;
+                const __m512i   d0  = _mm512_load_si512((const __m512i*)(tij + 0 * MAX_SB_SIZE));
+                const __m512i   d1  = _mm512_load_si512((const __m512i*)(tij + 1 * MAX_SB_SIZE));
+                const __m512i   d2  = _mm512_load_si512((const __m512i*)(tij + 2 * MAX_SB_SIZE));
+                const __m512i   d3  = _mm512_load_si512((const __m512i*)(tij + 3 * MAX_SB_SIZE));
+                const __m512i   d4  = _mm512_load_si512((const __m512i*)(tij + 4 * MAX_SB_SIZE));
+                const __m512i   d5  = _mm512_load_si512((const __m512i*)(tij + 5 * MAX_SB_SIZE));
+                const __m512i   d6  = _mm512_load_si512((const __m512i*)(tij + 6 * MAX_SB_SIZE));
+                const __m512i   d7  = _mm512_load_si512((const __m512i*)(tij + 7 * MAX_SB_SIZE));
+
+                const __m512i res_even =
+                    _mm512_add_epi32(_mm512_add_epi32(_mm512_madd_epi16(_mm512_unpacklo_epi16(d0, d1), coeffs_01),
+                                                      _mm512_madd_epi16(_mm512_unpacklo_epi16(d2, d3), coeffs_23)),
+                                     _mm512_add_epi32(_mm512_madd_epi16(_mm512_unpacklo_epi16(d4, d5), coeffs_45),
+                                                      _mm512_madd_epi16(_mm512_unpacklo_epi16(d6, d7), coeffs_67)));
+                const __m512i res_odd =
+                    _mm512_add_epi32(_mm512_add_epi32(_mm512_madd_epi16(_mm512_unpackhi_epi16(d0, d1), coeffs_01),
+                                                      _mm512_madd_epi16(_mm512_unpackhi_epi16(d2, d3), coeffs_23)),
+                                     _mm512_add_epi32(_mm512_madd_epi16(_mm512_unpackhi_epi16(d4, d5), coeffs_45),
+                                                      _mm512_madd_epi16(_mm512_unpackhi_epi16(d6, d7), coeffs_67)));
+
+                const __m512i rlo = _mm512_srai_epi32(
+                    _mm512_add_epi32(_mm512_unpacklo_epi32(res_even, res_odd), round_const), (unsigned int)r1);
+                const __m512i rhi = _mm512_srai_epi32(
+                    _mm512_add_epi32(_mm512_unpackhi_epi32(res_even, res_odd), round_const), (unsigned int)r1);
+
+                __m512i out = _mm512_packs_epi32(rlo, rhi);
+                out         = _mm512_min_epi16(_mm512_max_epi16(out, zero_512), clamp_high);
+                _mm512_storeu_si512((__m512i*)(dp + j), out);
+            }
+        }
+    }
+}
+
 #endif // EN_AVX512_SUPPORT

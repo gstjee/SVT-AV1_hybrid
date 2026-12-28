@@ -176,4 +176,201 @@ void svt_cdef_filter_block_8xn_16_avx512(const uint16_t* const in, const int32_t
         _mm_storeu_si128((__m128i*)&dst[(i + 3 * subsampling_factor) * dstride], _mm512_extracti32x4_epi32(res, 3));
     }
 }
+
+static INLINE __m512i loadu_u16_4x8_avx512(const uint16_t* const src) {
+    return _mm512_set_epi64(*(const int64_t*)(src + 7 * CDEF_BSTRIDE),
+                            *(const int64_t*)(src + 6 * CDEF_BSTRIDE),
+                            *(const int64_t*)(src + 5 * CDEF_BSTRIDE),
+                            *(const int64_t*)(src + 4 * CDEF_BSTRIDE),
+                            *(const int64_t*)(src + 3 * CDEF_BSTRIDE),
+                            *(const int64_t*)(src + 2 * CDEF_BSTRIDE),
+                            *(const int64_t*)(src + 1 * CDEF_BSTRIDE),
+                            *(const int64_t*)(src + 0 * CDEF_BSTRIDE));
+}
+
+// Single-pass 512-bit ZMM kernel for 4x8 16-bit CDEF blocks (subsampling_factor == 1).
+void svt_cdef_filter_block_4x8_16_avx512(uint16_t* dst, int32_t dstride, const uint16_t* in, int32_t pri_strength,
+                                         int32_t sec_strength, int32_t dir, int32_t pri_damping, int32_t sec_damping,
+                                         int32_t coeff_shift) {
+    const int32_t  po1          = svt_aom_eb_cdef_directions[dir][0];
+    const int32_t  po2          = svt_aom_eb_cdef_directions[dir][1];
+    const int32_t  s1o1         = svt_aom_eb_cdef_directions[(dir + 2)][0];
+    const int32_t  s1o2         = svt_aom_eb_cdef_directions[(dir + 2)][1];
+    const int32_t  s2o1         = svt_aom_eb_cdef_directions[(dir - 2)][0];
+    const int32_t  s2o2         = svt_aom_eb_cdef_directions[(dir - 2)][1];
+    const int32_t* pri_taps     = svt_aom_eb_cdef_pri_taps[(pri_strength >> coeff_shift) & 1];
+    const int32_t* sec_taps     = svt_aom_eb_cdef_sec_taps[(pri_strength >> coeff_shift) & 1];
+    const __m512i  large        = _mm512_set1_epi16(CDEF_VERY_LARGE);
+    const __m512i  pri_str_v    = _mm512_set1_epi16((int16_t)pri_strength);
+    const __m512i  sec_str_v    = _mm512_set1_epi16((int16_t)sec_strength);
+    const __m512i  zero         = _mm512_setzero_si512();
+
+    if (pri_strength) {
+        pri_damping = AOMMAX(0, pri_damping - get_msb(pri_strength));
+    }
+    if (sec_strength) {
+        sec_damping = AOMMAX(0, sec_damping - get_msb(sec_strength));
+    }
+    const __m128i pri_d = _mm_cvtsi32_si128(pri_damping);
+    const __m128i sec_d = _mm_cvtsi32_si128(sec_damping);
+
+    const __m512i row = loadu_u16_4x8_avx512(in);
+    __m512i       max = row, min = row, sum = zero;
+
+#define CDEF4X8_PRI(OFF, TAP)                                                                 \
+    do {                                                                                      \
+        const __m512i p0 = loadu_u16_4x8_avx512(in + (OFF));                                  \
+        const __m512i p1 = loadu_u16_4x8_avx512(in - (OFF));                                  \
+        max              = _mm512_mask_max_epi16(max, _mm512_cmpneq_epi16_mask(p0, large), p0, max); \
+        max              = _mm512_mask_max_epi16(max, _mm512_cmpneq_epi16_mask(p1, large), p1, max); \
+        min              = _mm512_min_epi16(_mm512_min_epi16(min, p0), p1);                   \
+        const __m512i q0 = constrain16_avx512(p0, row, pri_str_v, pri_d);                     \
+        const __m512i q1 = constrain16_avx512(p1, row, pri_str_v, pri_d);                     \
+        sum = _mm512_add_epi16(sum, _mm512_mullo_epi16(_mm512_set1_epi16((int16_t)(TAP)), _mm512_add_epi16(q0, q1))); \
+    } while (0)
+
+#define CDEF4X8_SEC(O1, O2, TAP)                                                              \
+    do {                                                                                      \
+        const __m512i p0 = loadu_u16_4x8_avx512(in + (O1));                                   \
+        const __m512i p1 = loadu_u16_4x8_avx512(in - (O1));                                   \
+        const __m512i p2 = loadu_u16_4x8_avx512(in + (O2));                                   \
+        const __m512i p3 = loadu_u16_4x8_avx512(in - (O2));                                   \
+        max              = _mm512_mask_max_epi16(max, _mm512_cmpneq_epi16_mask(p0, large), p0, max); \
+        max              = _mm512_mask_max_epi16(max, _mm512_cmpneq_epi16_mask(p1, large), p1, max); \
+        max              = _mm512_mask_max_epi16(max, _mm512_cmpneq_epi16_mask(p2, large), p2, max); \
+        max              = _mm512_mask_max_epi16(max, _mm512_cmpneq_epi16_mask(p3, large), p3, max); \
+        min              = _mm512_min_epi16(_mm512_min_epi16(_mm512_min_epi16(min, p0), p1), _mm512_min_epi16(p2, p3)); \
+        const __m512i q0 = constrain16_avx512(p0, row, sec_str_v, sec_d);                     \
+        const __m512i q1 = constrain16_avx512(p1, row, sec_str_v, sec_d);                     \
+        const __m512i q2 = constrain16_avx512(p2, row, sec_str_v, sec_d);                     \
+        const __m512i q3 = constrain16_avx512(p3, row, sec_str_v, sec_d);                     \
+        sum = _mm512_add_epi16(sum, _mm512_mullo_epi16(_mm512_set1_epi16((int16_t)(TAP)),     \
+                                                       _mm512_add_epi16(_mm512_add_epi16(q0, q1), _mm512_add_epi16(q2, q3)))); \
+    } while (0)
+
+    CDEF4X8_PRI(po1, pri_taps[0]);
+    CDEF4X8_PRI(po2, pri_taps[1]);
+    CDEF4X8_SEC(s1o1, s2o1, sec_taps[0]);
+    CDEF4X8_SEC(s1o2, s2o2, sec_taps[1]);
+
+#undef CDEF4X8_PRI
+#undef CDEF4X8_SEC
+
+    const __mmask32 mask = _mm512_cmpgt_epi16_mask(zero, sum);
+    sum                  = _mm512_mask_add_epi16(sum, mask, sum, _mm512_set1_epi16(-1));
+    __m512i res          = _mm512_add_epi16(row, _mm512_srai_epi16(_mm512_add_epi16(sum, _mm512_set1_epi16(8)), 4));
+    res                  = _mm512_min_epi16(_mm512_max_epi16(res, min), max);
+
+    const __m256i lo = _mm512_castsi512_si256(res);
+    const __m256i hi = _mm512_extracti64x4_epi64(res, 1);
+    *(uint64_t*)(dst + 0 * dstride) = (uint64_t)_mm256_extract_epi64(lo, 0);
+    *(uint64_t*)(dst + 1 * dstride) = (uint64_t)_mm256_extract_epi64(lo, 1);
+    *(uint64_t*)(dst + 2 * dstride) = (uint64_t)_mm256_extract_epi64(lo, 2);
+    *(uint64_t*)(dst + 3 * dstride) = (uint64_t)_mm256_extract_epi64(lo, 3);
+    *(uint64_t*)(dst + 4 * dstride) = (uint64_t)_mm256_extract_epi64(hi, 0);
+    *(uint64_t*)(dst + 5 * dstride) = (uint64_t)_mm256_extract_epi64(hi, 1);
+    *(uint64_t*)(dst + 6 * dstride) = (uint64_t)_mm256_extract_epi64(hi, 2);
+    *(uint64_t*)(dst + 7 * dstride) = (uint64_t)_mm256_extract_epi64(hi, 3);
+}
+
+static INLINE __m256i loadu_u16_4x4_avx512vl(const uint16_t* const src, const int32_t stride) {
+    return _mm256_set_epi64x(*(const int64_t*)(src + 3 * stride),
+                             *(const int64_t*)(src + 2 * stride),
+                             *(const int64_t*)(src + 1 * stride),
+                             *(const int64_t*)(src + 0 * stride));
+}
+
+static INLINE __m256i constrain16_avx512vl(const __m256i in0, const __m256i in1, const __m256i threshold,
+                                           const __m128i damping) {
+    const __m256i diff = _mm256_sub_epi16(in0, in1);
+    const __m256i sign = _mm256_srai_epi16(diff, 15);
+    const __m256i a    = _mm256_abs_epi16(diff);
+    const __m256i l    = _mm256_srl_epi16(a, damping);
+    const __m256i s    = _mm256_subs_epu16(threshold, l);
+    const __m256i m    = _mm256_min_epi16(a, s);
+    return _mm256_xor_si256(_mm256_add_epi16(sign, m), sign);
+}
+
+// Single-pass 256-bit AVX-512VL kernel for 4x4 (and 4x8 subsampling_factor=2) 16-bit CDEF blocks.
+void svt_cdef_filter_block_4xn_16_avx512vl(uint16_t* dst, int32_t dstride, const uint16_t* in, int32_t pri_strength,
+                                           int32_t sec_strength, int32_t dir, int32_t pri_damping, int32_t sec_damping,
+                                           int32_t coeff_shift, uint8_t height, uint8_t subsampling_factor) {
+    const int32_t  po1       = svt_aom_eb_cdef_directions[dir][0];
+    const int32_t  po2       = svt_aom_eb_cdef_directions[dir][1];
+    const int32_t  s1o1      = svt_aom_eb_cdef_directions[(dir + 2)][0];
+    const int32_t  s1o2      = svt_aom_eb_cdef_directions[(dir + 2)][1];
+    const int32_t  s2o1      = svt_aom_eb_cdef_directions[(dir - 2)][0];
+    const int32_t  s2o2      = svt_aom_eb_cdef_directions[(dir - 2)][1];
+    const int32_t* pri_taps  = svt_aom_eb_cdef_pri_taps[(pri_strength >> coeff_shift) & 1];
+    const int32_t* sec_taps  = svt_aom_eb_cdef_sec_taps[(pri_strength >> coeff_shift) & 1];
+    const __m256i  large     = _mm256_set1_epi16(CDEF_VERY_LARGE);
+    const __m256i  pri_str_v = _mm256_set1_epi16((int16_t)pri_strength);
+    const __m256i  sec_str_v = _mm256_set1_epi16((int16_t)sec_strength);
+    const __m256i  zero      = _mm256_setzero_si256();
+    const int32_t  istride   = (int32_t)subsampling_factor * CDEF_BSTRIDE;
+
+    if (pri_strength) {
+        pri_damping = AOMMAX(0, pri_damping - get_msb(pri_strength));
+    }
+    if (sec_strength) {
+        sec_damping = AOMMAX(0, sec_damping - get_msb(sec_strength));
+    }
+    const __m128i pri_d = _mm_cvtsi32_si128(pri_damping);
+    const __m128i sec_d = _mm_cvtsi32_si128(sec_damping);
+
+    for (uint32_t i = 0; i < height; i += (4u * subsampling_factor)) {
+        const uint16_t* ip  = in + i * CDEF_BSTRIDE;
+        const __m256i   row = loadu_u16_4x4_avx512vl(ip, istride);
+        __m256i         max = row, min = row, sum = zero;
+
+#define CDEF4X4_PRI(OFF, TAP)                                                                    \
+    do {                                                                                         \
+        const __m256i p0 = loadu_u16_4x4_avx512vl(ip + (OFF), istride);                          \
+        const __m256i p1 = loadu_u16_4x4_avx512vl(ip - (OFF), istride);                          \
+        max              = _mm256_mask_max_epi16(max, _mm256_cmpneq_epi16_mask(p0, large), p0, max); \
+        max              = _mm256_mask_max_epi16(max, _mm256_cmpneq_epi16_mask(p1, large), p1, max); \
+        min              = _mm256_min_epi16(_mm256_min_epi16(min, p0), p1);                      \
+        const __m256i q0 = constrain16_avx512vl(p0, row, pri_str_v, pri_d);                      \
+        const __m256i q1 = constrain16_avx512vl(p1, row, pri_str_v, pri_d);                      \
+        sum = _mm256_add_epi16(sum, _mm256_mullo_epi16(_mm256_set1_epi16((int16_t)(TAP)), _mm256_add_epi16(q0, q1))); \
+    } while (0)
+
+#define CDEF4X4_SEC(O1, O2, TAP)                                                                 \
+    do {                                                                                         \
+        const __m256i p0 = loadu_u16_4x4_avx512vl(ip + (O1), istride);                           \
+        const __m256i p1 = loadu_u16_4x4_avx512vl(ip - (O1), istride);                           \
+        const __m256i p2 = loadu_u16_4x4_avx512vl(ip + (O2), istride);                           \
+        const __m256i p3 = loadu_u16_4x4_avx512vl(ip - (O2), istride);                           \
+        max              = _mm256_mask_max_epi16(max, _mm256_cmpneq_epi16_mask(p0, large), p0, max); \
+        max              = _mm256_mask_max_epi16(max, _mm256_cmpneq_epi16_mask(p1, large), p1, max); \
+        max              = _mm256_mask_max_epi16(max, _mm256_cmpneq_epi16_mask(p2, large), p2, max); \
+        max              = _mm256_mask_max_epi16(max, _mm256_cmpneq_epi16_mask(p3, large), p3, max); \
+        min              = _mm256_min_epi16(_mm256_min_epi16(_mm256_min_epi16(min, p0), p1), _mm256_min_epi16(p2, p3)); \
+        const __m256i q0 = constrain16_avx512vl(p0, row, sec_str_v, sec_d);                      \
+        const __m256i q1 = constrain16_avx512vl(p1, row, sec_str_v, sec_d);                      \
+        const __m256i q2 = constrain16_avx512vl(p2, row, sec_str_v, sec_d);                      \
+        const __m256i q3 = constrain16_avx512vl(p3, row, sec_str_v, sec_d);                      \
+        sum = _mm256_add_epi16(sum, _mm256_mullo_epi16(_mm256_set1_epi16((int16_t)(TAP)),        \
+                                                       _mm256_add_epi16(_mm256_add_epi16(q0, q1), _mm256_add_epi16(q2, q3)))); \
+    } while (0)
+
+        CDEF4X4_PRI(po1, pri_taps[0]);
+        CDEF4X4_PRI(po2, pri_taps[1]);
+        CDEF4X4_SEC(s1o1, s2o1, sec_taps[0]);
+        CDEF4X4_SEC(s1o2, s2o2, sec_taps[1]);
+
+#undef CDEF4X4_PRI
+#undef CDEF4X4_SEC
+
+        const __mmask16 mask = _mm256_cmpgt_epi16_mask(zero, sum);
+        sum                  = _mm256_mask_add_epi16(sum, mask, sum, _mm256_set1_epi16(-1));
+        __m256i res          = _mm256_add_epi16(row, _mm256_srai_epi16(_mm256_add_epi16(sum, _mm256_set1_epi16(8)), 4));
+        res                  = _mm256_min_epi16(_mm256_max_epi16(res, min), max);
+
+        *(uint64_t*)(dst + (i + 0u * subsampling_factor) * dstride) = (uint64_t)_mm256_extract_epi64(res, 0);
+        *(uint64_t*)(dst + (i + 1u * subsampling_factor) * dstride) = (uint64_t)_mm256_extract_epi64(res, 1);
+        *(uint64_t*)(dst + (i + 2u * subsampling_factor) * dstride) = (uint64_t)_mm256_extract_epi64(res, 2);
+        *(uint64_t*)(dst + (i + 3u * subsampling_factor) * dstride) = (uint64_t)_mm256_extract_epi64(res, 3);
+    }
+}
 #endif // EN_AVX512_SUPPORT
