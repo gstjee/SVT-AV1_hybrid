@@ -546,6 +546,7 @@ void svt_aom_setup_common_rtcd_internal(EbCpuFlags flags) {
 #endif
     SET_SSE41(svt_av1_filter_intra_edge, svt_av1_filter_intra_edge_c, svt_av1_filter_intra_edge_sse4_1);
     SET_SSE41(svt_av1_upsample_intra_edge, svt_av1_upsample_intra_edge_c, svt_av1_upsample_intra_edge_sse4_1);
+    SET_ONLY_C(svt_av1_upsample_intra_edge_high, svt_av1_upsample_intra_edge_high_c);
 #if CONFIG_ENABLE_INTER_COMPOUND
     SET_SSE41_AVX2(svt_av1_build_compound_diffwtd_mask_d16, svt_av1_build_compound_diffwtd_mask_d16_c, svt_av1_build_compound_diffwtd_mask_d16_sse4_1, svt_av1_build_compound_diffwtd_mask_d16_avx2);
 #endif
@@ -1164,6 +1165,7 @@ void svt_aom_setup_common_rtcd_internal(EbCpuFlags flags) {
 #endif
     SET_NEON(svt_av1_filter_intra_edge, svt_av1_filter_intra_edge_c, svt_av1_filter_intra_edge_neon);
     SET_NEON(svt_av1_upsample_intra_edge, svt_av1_upsample_intra_edge_c, svt_av1_upsample_intra_edge_neon);
+    SET_ONLY_C(svt_av1_upsample_intra_edge_high, svt_av1_upsample_intra_edge_high_c);
 #if CONFIG_ENABLE_INTER_COMPOUND && CONFIG_ENABLE_COMPOUND_TYPES
     SET_NEON(svt_av1_build_compound_diffwtd_mask_d16, svt_av1_build_compound_diffwtd_mask_d16_c, svt_av1_build_compound_diffwtd_mask_d16_neon);
 #endif
@@ -1751,6 +1753,7 @@ void svt_aom_setup_common_rtcd_internal(EbCpuFlags flags) {
 #endif
     SET_ONLY_C(svt_av1_filter_intra_edge, svt_av1_filter_intra_edge_c);
     SET_ONLY_C(svt_av1_upsample_intra_edge, svt_av1_upsample_intra_edge_c);
+    SET_ONLY_C(svt_av1_upsample_intra_edge_high, svt_av1_upsample_intra_edge_high_c);
 #if CONFIG_ENABLE_INTER_COMPOUND
     SET_ONLY_C(svt_av1_build_compound_diffwtd_mask_d16, svt_av1_build_compound_diffwtd_mask_d16_c);
 #endif
@@ -2394,6 +2397,7 @@ void svt_aom_enable_common_avx512_tx_opt(EbCpuFlags flags) {
         svt_av1_highbd_jnt_convolve_2d_copy        = svt_av1_highbd_jnt_convolve_2d_copy_avx512;
         svt_aom_highbd_blend_a64_mask              = svt_aom_highbd_blend_a64_mask_avx512;
         svt_av1_filter_intra_edge_high             = svt_av1_filter_intra_edge_high_avx512;
+        svt_av1_upsample_intra_edge_high           = svt_av1_upsample_intra_edge_high_avx512;
         svt_full_distortion_kernel16_bits          = svt_full_distortion_kernel16_bits_avx512;
         svt_residual_kernel16bit                   = svt_residual_kernel16bit_avx512;
         svt_aom_highbd_lpf_horizontal_14           = svt_aom_highbd_lpf_horizontal_14_avx512;

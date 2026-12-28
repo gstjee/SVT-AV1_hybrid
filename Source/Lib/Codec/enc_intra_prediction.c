@@ -51,8 +51,6 @@ static void build_intra_predictors(const MacroBlockD* xd, uint8_t* top_neigh_arr
     const uint8_t* left_ref   = left_neigh_array; //CHKN ref - 1;
     DECLARE_ALIGNED(32, uint8_t, left_data[MAX_TX_SIZE * 2 + 48]);
     DECLARE_ALIGNED(32, uint8_t, above_data[MAX_TX_SIZE * 2 + 48]);
-    memset(left_data, 0x80, sizeof(left_data));
-    memset(above_data, 0x80, sizeof(above_data));
     uint8_t* const above_row = above_data + 32;
     uint8_t* const left_col  = left_data + 32;
 
@@ -241,8 +239,6 @@ static void build_intra_predictors_high(const MacroBlockD* xd,
 
     DECLARE_ALIGNED(16, uint16_t, left_data[MAX_TX_SIZE * 2 + 32]);
     DECLARE_ALIGNED(16, uint16_t, above_data[MAX_TX_SIZE * 2 + 32]);
-    memset(left_data, 0x80, sizeof(left_data));
-    memset(above_data, 0x80, sizeof(above_data));
     uint16_t* const above_row       = above_data + 16;
     uint16_t* const left_col        = left_data + 16;
     const int32_t   txwpx           = tx_size_wide[tx_size];
@@ -411,14 +407,12 @@ static void build_intra_predictors_high(const MacroBlockD* xd,
             upsample_above = svt_aom_use_intra_edge_upsample(txwpx, txhpx, p_angle - 90, filt_type);
             if (need_above && upsample_above) {
                 const int32_t n_px = txwpx + (need_right ? txhpx : 0);
-                //av1_upsample_intra_edge_high(above_row, n_px, bd);// AMIR : to be replaced by optimized code
-                svt_av1_upsample_intra_edge_high_c(above_row, n_px, bd);
+                svt_av1_upsample_intra_edge_high(above_row, n_px, bd);
             }
             upsample_left = svt_aom_use_intra_edge_upsample(txhpx, txwpx, p_angle - 180, filt_type);
             if (need_left && upsample_left) {
                 const int32_t n_px = txhpx + (need_bottom ? txwpx : 0);
-                //av1_upsample_intra_edge_high(left_col, n_px, bd);// AMIR: to be replaced by optimized code
-                svt_av1_upsample_intra_edge_high_c(left_col, n_px, bd);
+                svt_av1_upsample_intra_edge_high(left_col, n_px, bd);
             }
         }
         svt_aom_highbd_dr_predictor(

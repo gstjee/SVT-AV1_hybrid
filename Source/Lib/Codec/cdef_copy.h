@@ -138,6 +138,9 @@ static inline void svt_aom_copy_rect(uint16_t* dst, int dstride, const uint16_t*
     case 40:
         CDEF_RECT16_CW_2(80);
         return;
+    case 48:
+        CDEF_RECT16_CW_2(96);
+        return;
     case 64:
         CDEF_RECT16_CW_2(128);
         return;

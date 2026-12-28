@@ -17,6 +17,7 @@
 #include "intra_prediction.h"
 #include "md_process.h"
 #include "common_dsp_rtcd.h"
+#include "neighbor_arrays.h"
 
 // clang-format off
 // Weights are quadratic from '1' to '1 / BlockSize', scaled by
@@ -2554,15 +2555,11 @@ void svt_aom_highbd_filter_intra_predictor(uint16_t* dst, ptrdiff_t stride, TxSi
 
     assert(bw <= 32 && bh <= 32);
 
-    // The initialization is just for silencing Jenkins static analysis warnings
-    for (int r = 0; r < bh + 1; ++r) {
-        memset(buffer[r], 0, (bw + 1) * sizeof(buffer[0][0]));
-    }
-
     for (int r = 0; r < bh; ++r) {
         buffer[r + 1][0] = left[r];
     }
-    svt_memcpy(buffer[0], &above[-1], (bw + 1) * sizeof(buffer[0][0]));
+    svt_aom_na_memcpy_small(
+        (uint8_t*)buffer[0], (const uint8_t*)&above[-1], (uint32_t)((bw + 1) * sizeof(buffer[0][0])));
 
     for (int r = 1; r < bh + 1; r += 2) {
         for (int c = 1; c < bw + 1; c += 4) {
@@ -2589,7 +2586,7 @@ void svt_aom_highbd_filter_intra_predictor(uint16_t* dst, ptrdiff_t stride, TxSi
     }
 
     for (int r = 0; r < bh; ++r) {
-        svt_memcpy(dst, &buffer[r + 1][1], bw * sizeof(dst[0]));
+        svt_aom_na_memcpy_small((uint8_t*)dst, (const uint8_t*)&buffer[r + 1][1], (uint32_t)(bw * sizeof(dst[0])));
         dst += stride;
     }
 }

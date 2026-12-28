@@ -43,6 +43,7 @@
 #include "adaptive_mv_pred.h"
 #include "segmentation.h"
 #include "bitstream_unit.h"
+#include "neighbor_arrays.h"
 #include "vk_stage_prof.h"
 
 #define INIT_BIT_EST 6000
@@ -5421,7 +5422,8 @@ static void init_tx_cand_bf(ModeDecisionCandidateBuffer* cand_bf, ModeDecisionCo
                     uint16_t* src = &(((uint16_t*)cand_bf->pred->y_buffer)[block_index]);
                     uint16_t* dst = &(((uint16_t*)ctx->cand_bf_tx_depth_1->pred->y_buffer)[block_index]);
                     for (int i = 0; i < ctx->blk_geom->bheight; i++) {
-                        memcpy(dst, src, ctx->blk_geom->bwidth * sizeof(uint16_t));
+                        svt_aom_na_memcpy_small(
+                            (uint8_t*)dst, (const uint8_t*)src, (uint32_t)(ctx->blk_geom->bwidth * sizeof(uint16_t)));
                         src += cand_bf->pred->y_stride;
                         dst += ctx->cand_bf_tx_depth_1->pred->y_stride;
                     }
@@ -5432,7 +5434,8 @@ static void init_tx_cand_bf(ModeDecisionCandidateBuffer* cand_bf, ModeDecisionCo
                     int16_t* dst = &(((int16_t*)ctx->cand_bf_tx_depth_1->residual->y_buffer)[block_index]);
 
                     for (int i = 0; i < ctx->blk_geom->bheight; i++) {
-                        memcpy(dst, src, ctx->blk_geom->bwidth << 1);
+                        svt_aom_na_memcpy_small(
+                            (uint8_t*)dst, (const uint8_t*)src, (uint32_t)(ctx->blk_geom->bwidth << 1));
                         src += cand_bf->residual->y_stride;
                         dst += ctx->cand_bf_tx_depth_1->residual->y_stride;
                     }
@@ -5443,7 +5446,7 @@ static void init_tx_cand_bf(ModeDecisionCandidateBuffer* cand_bf, ModeDecisionCo
                     EbByte src = &(cand_bf->pred->y_buffer[block_index]);
                     EbByte dst = &(ctx->cand_bf_tx_depth_1->pred->y_buffer[block_index]);
                     for (int i = 0; i < ctx->blk_geom->bheight; i++) {
-                        memcpy(dst, src, ctx->blk_geom->bwidth);
+                        svt_aom_na_memcpy_small(dst, src, (uint32_t)ctx->blk_geom->bwidth);
                         src += cand_bf->pred->y_stride;
                         dst += ctx->cand_bf_tx_depth_1->pred->y_stride;
                     }
@@ -5454,7 +5457,8 @@ static void init_tx_cand_bf(ModeDecisionCandidateBuffer* cand_bf, ModeDecisionCo
                     int16_t* dst = &(((int16_t*)ctx->cand_bf_tx_depth_1->residual->y_buffer)[block_index]);
 
                     for (int i = 0; i < ctx->blk_geom->bheight; i++) {
-                        memcpy(dst, src, ctx->blk_geom->bwidth << 1);
+                        svt_aom_na_memcpy_small(
+                            (uint8_t*)dst, (const uint8_t*)src, (uint32_t)(ctx->blk_geom->bwidth << 1));
                         src += cand_bf->residual->y_stride;
                         dst += ctx->cand_bf_tx_depth_1->residual->y_stride;
                     }
@@ -5474,7 +5478,8 @@ static void init_tx_cand_bf(ModeDecisionCandidateBuffer* cand_bf, ModeDecisionCo
                     uint16_t* dst = &(((uint16_t*)ctx->cand_bf_tx_depth_2->pred->y_buffer)[block_index]);
 
                     for (int i = 0; i < ctx->blk_geom->bheight; i++) {
-                        memcpy(dst, src, ctx->blk_geom->bwidth * sizeof(uint16_t));
+                        svt_aom_na_memcpy_small(
+                            (uint8_t*)dst, (const uint8_t*)src, (uint32_t)(ctx->blk_geom->bwidth * sizeof(uint16_t)));
                         src += cand_bf->pred->y_stride;
                         dst += ctx->cand_bf_tx_depth_2->pred->y_stride;
                     }
@@ -5485,7 +5490,8 @@ static void init_tx_cand_bf(ModeDecisionCandidateBuffer* cand_bf, ModeDecisionCo
                     int16_t* dst = &(((int16_t*)ctx->cand_bf_tx_depth_2->residual->y_buffer)[block_index]);
 
                     for (int i = 0; i < ctx->blk_geom->bheight; i++) {
-                        memcpy(dst, src, ctx->blk_geom->bwidth << 1);
+                        svt_aom_na_memcpy_small(
+                            (uint8_t*)dst, (const uint8_t*)src, (uint32_t)(ctx->blk_geom->bwidth << 1));
                         src += cand_bf->residual->y_stride;
                         dst += ctx->cand_bf_tx_depth_2->residual->y_stride;
                     }
@@ -5496,7 +5502,7 @@ static void init_tx_cand_bf(ModeDecisionCandidateBuffer* cand_bf, ModeDecisionCo
                     EbByte src = &(cand_bf->pred->y_buffer[block_index]);
                     EbByte dst = &(ctx->cand_bf_tx_depth_2->pred->y_buffer[block_index]);
                     for (int i = 0; i < ctx->blk_geom->bheight; i++) {
-                        memcpy(dst, src, ctx->blk_geom->bwidth);
+                        svt_aom_na_memcpy_small(dst, src, (uint32_t)ctx->blk_geom->bwidth);
                         src += cand_bf->pred->y_stride;
                         dst += ctx->cand_bf_tx_depth_2->pred->y_stride;
                     }
@@ -5507,7 +5513,8 @@ static void init_tx_cand_bf(ModeDecisionCandidateBuffer* cand_bf, ModeDecisionCo
                     int16_t* dst = &(((int16_t*)ctx->cand_bf_tx_depth_2->residual->y_buffer)[block_index]);
 
                     for (int i = 0; i < ctx->blk_geom->bheight; i++) {
-                        memcpy(dst, src, ctx->blk_geom->bwidth << 1);
+                        svt_aom_na_memcpy_small(
+                            (uint8_t*)dst, (const uint8_t*)src, (uint32_t)(ctx->blk_geom->bwidth << 1));
                         src += cand_bf->residual->y_stride;
                         dst += ctx->cand_bf_tx_depth_2->residual->y_stride;
                     }
@@ -5533,7 +5540,8 @@ void update_tx_cand_bf(ModeDecisionCandidateBuffer* cand_bf, ModeDecisionContext
             uint16_t* src = &(((uint16_t*)ctx->cand_bf_tx_depth_1->pred->y_buffer)[block_index]);
             uint16_t* dst = &(((uint16_t*)cand_bf->pred->y_buffer)[block_index]);
             for (int i = 0; i < ctx->blk_geom->bheight; i++) {
-                memcpy(dst, src, ctx->blk_geom->bwidth * sizeof(uint16_t));
+                svt_aom_na_memcpy_small(
+                    (uint8_t*)dst, (const uint8_t*)src, (uint32_t)(ctx->blk_geom->bwidth * sizeof(uint16_t)));
                 src += ctx->cand_bf_tx_depth_1->pred->y_stride;
                 dst += cand_bf->pred->y_stride;
             }
@@ -5541,7 +5549,7 @@ void update_tx_cand_bf(ModeDecisionCandidateBuffer* cand_bf, ModeDecisionContext
             EbByte src = &(ctx->cand_bf_tx_depth_1->pred->y_buffer[block_index]);
             EbByte dst = &(cand_bf->pred->y_buffer[block_index]);
             for (int i = 0; i < ctx->blk_geom->bheight; i++) {
-                memcpy(dst, src, ctx->blk_geom->bwidth);
+                svt_aom_na_memcpy_small(dst, src, (uint32_t)ctx->blk_geom->bwidth);
                 src += ctx->cand_bf_tx_depth_1->pred->y_stride;
                 dst += cand_bf->pred->y_stride;
             }
@@ -5570,7 +5578,8 @@ void update_tx_cand_bf(ModeDecisionCandidateBuffer* cand_bf, ModeDecisionContext
             uint16_t* src = &(((uint16_t*)ctx->cand_bf_tx_depth_2->pred->y_buffer)[block_index]);
             uint16_t* dst = &(((uint16_t*)cand_bf->pred->y_buffer)[block_index]);
             for (int i = 0; i < ctx->blk_geom->bheight; i++) {
-                memcpy(dst, src, ctx->blk_geom->bwidth * sizeof(uint16_t));
+                svt_aom_na_memcpy_small(
+                    (uint8_t*)dst, (const uint8_t*)src, (uint32_t)(ctx->blk_geom->bwidth * sizeof(uint16_t)));
                 src += ctx->cand_bf_tx_depth_2->pred->y_stride;
                 dst += cand_bf->pred->y_stride;
             }
@@ -5578,7 +5587,7 @@ void update_tx_cand_bf(ModeDecisionCandidateBuffer* cand_bf, ModeDecisionContext
             EbByte src = &(ctx->cand_bf_tx_depth_2->pred->y_buffer[block_index]);
             EbByte dst = &(cand_bf->pred->y_buffer[block_index]);
             for (int i = 0; i < ctx->blk_geom->bheight; i++) {
-                memcpy(dst, src, ctx->blk_geom->bwidth);
+                svt_aom_na_memcpy_small(dst, src, (uint32_t)ctx->blk_geom->bwidth);
                 src += ctx->cand_bf_tx_depth_2->pred->y_stride;
                 dst += cand_bf->pred->y_stride;
             }

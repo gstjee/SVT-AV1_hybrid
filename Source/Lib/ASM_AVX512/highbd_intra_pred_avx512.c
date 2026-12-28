@@ -12,6 +12,7 @@
 #include "definitions.h"
 
 #if EN_AVX512_SUPPORT
+#include <assert.h>
 #include <immintrin.h>
 #include "highbd_intrapred_sse2.h"
 #include "common_dsp_rtcd.h"
@@ -1581,5 +1582,33 @@ void svt_av1_filter_intra_edge_high_avx512(uint16_t* p, int32_t sz, int32_t stre
         out += 32;
         len -= n_out;
     }
+}
+void svt_av1_upsample_intra_edge_high_avx512(uint16_t* p, int32_t sz, int32_t bd) {
+    assert(sz <= MAX_UPSAMPLE_SZ);
+    const uint16_t  p_last = p[sz - 1];
+    const uint16_t  p_m1   = p[-1];
+    uint16_t        in[24];
+    const __mmask16 k_sz = (sz == 16) ? 0xFFFFu : (uint16_t)((1u << sz) - 1u);
+    const __m256i   last = _mm256_set1_epi16((int16_t)p_last);
+    in[0]                = p_m1;
+    in[1]                = p_m1;
+    _mm256_storeu_si256((__m256i*)(in + 2), _mm256_mask_loadu_epi16(last, k_sz, p));
+    in[sz + 2] = p_last;
+    in[18]     = p_last;
+
+    const __m512i v0   = _mm512_cvtepu16_epi32(_mm256_loadu_si256((const __m256i*)(in + 0)));
+    const __m512i v1   = _mm512_cvtepu16_epi32(_mm256_loadu_si256((const __m256i*)(in + 1)));
+    const __m512i v2   = _mm512_cvtepu16_epi32(_mm256_loadu_si256((const __m256i*)(in + 2)));
+    const __m512i v3   = _mm512_cvtepu16_epi32(_mm256_loadu_si256((const __m256i*)(in + 3)));
+    const __m512i mid  = _mm512_add_epi32(v1, v2);
+    const __m512i mid9 = _mm512_add_epi32(_mm512_slli_epi32(mid, 3), mid);
+    const __m512i edge = _mm512_add_epi32(v0, v3);
+    __m512i       s    = _mm512_srai_epi32(_mm512_add_epi32(_mm512_sub_epi32(mid9, edge), _mm512_set1_epi32(8)), 4);
+    s                  = _mm512_max_epi32(s, _mm512_setzero_si512());
+    s                  = _mm512_min_epi32(s, _mm512_set1_epi32((1 << bd) - 1));
+    // Little-endian pair { (uint16_t)s, (uint16_t)v2 } writes p[2*i-1], p[2*i] directly.
+    const __m512i out = _mm512_or_si512(s, _mm512_slli_epi32(v2, 16));
+    p[-2]             = p_m1;
+    _mm512_mask_storeu_epi32(p - 1, k_sz, out);
 }
 #endif

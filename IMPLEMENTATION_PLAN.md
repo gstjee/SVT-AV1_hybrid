@@ -2567,6 +2567,51 @@ Overall takeaway: **`LTO=ON`** gives **2.7–3.8% faster** consistently across b
   - **FPS:** `28.554 → 31.647` (**110.83%** of baseline, **10.83% faster**; peak `31.759 fps`)
   - **User CPU:** `57.12 → 51.05s` (**89.37%** of baseline, **11.89% faster**, **`6.07s` saved**)
 
+---
+
+## 74. `h_v2.49` — Dead `memset` Removal, `upsample_intra_edge_high` AVX-512 & Remaining `memcpy` Inlining
+
+### Findings (Evidence-First Audit)
+- Tracing `memset@plt` on 60 frames (10-bit Preset 5 CRF 34) revealed **`8,731,713` calls (`3.34 GB`)**, of which **`7,110,966` calls (`81.4%`, `2.28 GB`)** were just two dead `memset(left_data/above_data, 0x80, 320)` lines at the top of `build_intra_predictors_high` (and similarly in 8-bit `build_intra_predictors`), since every sample read by intra prediction is explicitly populated afterward.
+- Remaining top `memcpy`/`svt_memcpy` call sites in 60 frames:
+  - `build_intra_predictors_high` (`svt_aom_highbd_filter_intra_predictor`): `1.32M` calls (`38.9 MB`) plus a dead 33-row `memset(buffer[r], 0, ...)` loop.
+  - `perform_tx_partitioning` (`init_tx_cand_bf` / `update_tx_cand_bf`): `1.26M` calls (`54.1 MB`).
+  - `svt_av1_upsample_intra_edge_high_c`: `0.86M` calls (`18.8 MB`, no SIMD implementation).
+  - `cdef_seg_search` (`svt_aom_copy_rect`, `h = 48` / `96 B`): `0.19M` calls (`18.2 MB`).
+
+### Changes
+1. **`Source/Lib/Codec/enc_intra_prediction.c`:**
+   - Removed dead `memset(left_data/above_data, 0x80, ...)` calls from both `build_intra_predictors_high` and `build_intra_predictors`.
+   - Switched `svt_av1_upsample_intra_edge_high_c` call sites to RTCD `svt_av1_upsample_intra_edge_high`.
+2. **`Source/Lib/ASM_AVX512/highbd_intra_pred_avx512.c`, `Source/Lib/Codec/common_dsp_rtcd.{h,c}`:**
+   - Added `svt_av1_upsample_intra_edge_high_avx512` (single masked load, 32-bit ZMM filter, packed `{s, v2}` masked store for all `sz <= 16`; zero loop, zero stack copy, zero `memcpy@plt`; unit-tested **9,600/9,600** PASS across `bd=8,10,12`, `sz=1..16`).
+3. **`Source/Lib/Codec/intra_prediction.c`:**
+   - Removed the dead Jenkins `memset` loop in `svt_aom_highbd_filter_intra_predictor` and replaced its `svt_memcpy` calls with inline `svt_aom_na_memcpy_small`.
+4. **`Source/Lib/Codec/product_coding_loop.c`:**
+   - Replaced per-row `memcpy` calls in `init_tx_cand_bf` and `update_tx_cand_bf` with `svt_aom_na_memcpy_small`.
+5. **`Source/Lib/Codec/cdef_copy.h`:**
+   - Added `case 48: CDEF_RECT16_CW_2(96); return;` to `svt_aom_copy_rect`.
+6. **`Source/API/EbSvtAv1Enc.h`:** bumped `SVT_AV1_HYBRID_VERSION` to `"h_v2.49"`.
+
+### Measured Profile Reduction, Verification & 15W Interleaved Benchmark
+- **60-frame libc call counts (`h_v2.47 → h_v2.48 → h_v2.49`):**
+  - `memcpy`/`memmove`: `25,891,910 → 5,082,202 → 4,318,580` (**6.0× fewer calls**).
+  - `memset`: `8,731,713 (3.34 GB) → 1,620,748 (1.07 GB)` (**5.39× fewer calls**, `2.28 GB` dead writes eliminated).
+- **`SIGPROF` shares (`sym_h_v248_10b.txt → sym_h_v249_10b.txt`):**
+  - `libc.so.6` total: **`1.73% → 1.55%`** (down from **`2.88%`** in `h_v2.47`).
+  - `__memset_evex_unaligned_erms`: **`0.48% → 0.31%`** (**1.58× smaller**).
+  - `build_intra_predictors_high`: **`1.36% → 1.21%`**.
+  - `__memmove_evex_unaligned_erms`: **`0.55% → 0.52%`** (down from **`1.65%`** in `h_v2.47`).
+- **Bit-exact SHA-256:** **8/8 PASS** with all 4 hybrid flags enabled (4× 10-bit + 4× 8-bit on `H_10s` CRF 24/32/36 and `testsrc2` CRF 34).
+- **10-bit `h_v2.49_10b` (`H_10s.y4m`, Preset 5, CRF 34, `--output-depth 10`, `WARMUP=2`, `RUNS=6`, 15W TDP):** `2340 → 2346 MHz`, `74.1 → 73.7°C`, **Bit-exact: YES** (`fd47462b023a6b38...`; `hyb r2, r4` replaced attempt 1).
+  - **Wall:** `11.4500 → 10.2250s` (**89.30%** of baseline, **11.98% faster**; best round `10.16s`)
+  - **FPS:** `22.126 → 24.809` (**112.13%** of baseline, **12.13% faster**; peak `24.973 fps`)
+  - **User CPU:** `72.15 → 63.71s` (**88.30%** of baseline, **13.25% faster**, **`8.44s` saved** — new 10-bit best; best round `63.41s`)
+- **8-bit `h_v2.49_8b` (`H_10s.y4m`, Preset 5, CRF 34, `WARMUP=2`, `RUNS=6`, 15W TDP):** `2299 → 2335 MHz`, `74.2 → 74.2°C`, **Bit-exact: YES** (`be178d39abd6ba73...`; `base r5` replaced attempt 1).
+  - **Wall:** `8.9050 → 8.0100s` (**89.95%** of baseline, **11.17% faster**; best round `7.98s` — new 8-bit best)
+  - **FPS:** `28.512 → 31.716` (**111.24%** of baseline, **11.24% faster**; peak `31.818 fps` — new 8-bit best)
+  - **User CPU:** `57.01 → 50.88s` (**89.26%** of baseline, **12.03% faster**, **`6.13s` saved** — new 8-bit best)
+
 
 
 
