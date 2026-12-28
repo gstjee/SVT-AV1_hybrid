@@ -458,9 +458,10 @@ int svt_av1_find_best_sub_pixel_tree_pruned(void* ictx, MacroBlockD* xd, const s
         if (ms_params->skip_diag_refinement && iter < QUARTER_PEL) {
             org_error = MIN(org_error, besterr);
         }
-        int32_t deviation = (int32_t)((((int64_t)MAX(besterr, 1) - (int64_t)MAX(prev_besterr, 1)) * 100) /
-                                      (int64_t)MAX(prev_besterr, 1));
-        if (deviation >= ms_params->round_dev_th) {
+        const int64_t prev_err = (int64_t)MAX(prev_besterr, 1);
+        const int64_t dev_num  = ((int64_t)MAX(besterr, 1) - prev_err) * 100;
+        const int     dev_th   = ms_params->round_dev_th;
+        if (dev_th > 0 ? (dev_num >= (int64_t)dev_th * prev_err) : (dev_num > (int64_t)(dev_th - 1) * prev_err)) {
             return besterr;
         }
     }

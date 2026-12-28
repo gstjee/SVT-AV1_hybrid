@@ -1755,7 +1755,9 @@ static AOM_INLINE void tpl_model_update_b(PictureParentControlSet* ref_pcs_ptr, 
     const int grid_pos_col_base = ref_pos_col & ~(bw - 1);
 
     const int64_t cur_dep_dist = tpl_stats_ptr->recrf_dist - tpl_stats_ptr->srcrf_dist;
-    const int64_t mc_dep_dist  = tpl_stats_ptr->mc_dep_dist * cur_dep_dist / tpl_stats_ptr->recrf_dist;
+    const int64_t mc_dep_dist  = (tpl_stats_ptr->mc_dep_dist && cur_dep_dist)
+        ? (tpl_stats_ptr->mc_dep_dist * cur_dep_dist / tpl_stats_ptr->recrf_dist)
+        : 0;
     const int64_t tot_dep_dist = cur_dep_dist + mc_dep_dist;
     const int64_t delta_rate   = tpl_stats_ptr->recrf_rate - tpl_stats_ptr->srcrf_rate;
     const int64_t mc_dep_rate  = pcs->tpl_ctrls.compute_rate
@@ -1775,17 +1777,19 @@ static AOM_INLINE void tpl_model_update_b(PictureParentControlSet* ref_pcs_ptr, 
             const int64_t add_rate     = tpl_div_pow2_trunc_i64(tot_dep_rate * overlap_area, pix_log2);
             assert(overlap_area >= 0);
 
-            if (mi_width == step && mi_height == step) {
-                TplStats* const dst = ref_stats[(ref_mi_row >> shift) * tpl_stride + (ref_mi_col >> shift)];
-                dst->mc_dep_dist += add_dist;
-                dst->mc_dep_rate += add_rate;
-            } else {
-                for (int idy = 0; idy < mi_height; idy += step) {
-                    TplStats** const row_ptr = ref_stats + ((ref_mi_row + idy) >> shift) * tpl_stride;
-                    for (int idx = 0; idx < mi_width; idx += step) {
-                        TplStats* const dst = row_ptr[(ref_mi_col + idx) >> shift];
-                        dst->mc_dep_dist += add_dist;
-                        dst->mc_dep_rate += add_rate;
+            if (add_dist || add_rate) {
+                if (mi_width == step && mi_height == step) {
+                    TplStats* const dst = ref_stats[(ref_mi_row >> shift) * tpl_stride + (ref_mi_col >> shift)];
+                    dst->mc_dep_dist += add_dist;
+                    dst->mc_dep_rate += add_rate;
+                } else {
+                    for (int idy = 0; idy < mi_height; idy += step) {
+                        TplStats** const row_ptr = ref_stats + ((ref_mi_row + idy) >> shift) * tpl_stride;
+                        for (int idx = 0; idx < mi_width; idx += step) {
+                            TplStats* const dst = row_ptr[(ref_mi_col + idx) >> shift];
+                            dst->mc_dep_dist += add_dist;
+                            dst->mc_dep_rate += add_rate;
+                        }
                     }
                 }
             }

@@ -2198,6 +2198,37 @@ All comparisons bit-exact (`be178d39abd6ba73...`), `PL1=PL2=15000000` µW:
 
 Overall takeaway: **`LTO=ON`** gives **2.7–3.8% faster** consistently across both clean and hybrid builds; **`ENABLE_STACK_PROTECTOR=OFF`** adds **~0.9% faster** (`0.51s` User CPU); **`PGO=ON`** (dropped due to `4.72×` slower clean build time and lack of mixed training corpus) adds **2.6–3.4% faster** (`1.44s` User CPU) on the same clip.
 
+## 58. `h_v2.33` — Static LTO + Vulkan `pc` Linking, Clean RPATH & Split CLI Help
+- Fixed static LTO fallback thunk linkage in `convolve_2d_avx512icl.c` (`convolve_x_sr_fallback_vnni`, `jnt_convolve_x_fallback_vnni` non-`static` hidden symbols), added `-lvulkan` to `PC_LIBS_PRIVATE` in `Source/Lib/CMakeLists.txt`, enforced `-DCMAKE_INSTALL_LIBDIR=lib` and `$ORIGIN` RUNPATH in `build_hybrid.sh`, removed leftover `HybridBin/libSvtAv1Enc.a`, added `HYB_TAR` support to `bench_p5_1080p.sh`, and split CLI `--help` into 3 sections plus `[recommended perf flags : ...]` runtime log (packaging-only; no benchmark change).
+
+## 59. `h_v2.34` — Outlined `sad_16_pre_avx512_call`, Compact `optimize_b_fast` & Hot `idiv` Elimination
+
+### Changes
+1. **`Source/Lib/ASM_AVX512/compute_sad_intrin_avx512.c`:**
+   - Outlined `sad_16_pre_avx512_call` (`__attribute__((noinline))`) inside `svt_sad_loop_16xh_sea_avx512` so `sea_lb16` keeps loop-invariant `s[0..3]` in registers (`ymm12..ymm15`) instead of spilling them under 32-ZMM pressure (`sad_16_pre_avx512_call`: `928 B`, `0` stack refs).
+2. **`Source/Lib/Codec/full_loop.c`:**
+   - Hoisted `if (bc0_16)` outside the outer loop of `update_coeff_eob_loop_2d_nz_noqm`.
+   - Outlined cold non-`TX_CLASS_2D` / `iqmatrix` loops into `noinline` `update_coeff_eob_loop_generic` and `update_coeff_simple_loop_generic` (`0` samples on Preset 5), shrinking `svt_av1_optimize_b_fast.isra.0` from **`22,736 B → 4,880 B` (4.66× smaller)** and **`1,302 → 297` stack refs (4.38× fewer)**.
+3. **`Source/Lib/Codec/src_ops_process.c` (`tpl_model_update_b`):**
+   - Skipped the `mc_dep_dist` 64-bit `idiv` when numerator factors are `0` (`div_hits: 1 → 0`), and guarded `dst->mc_dep_dist`/`mc_dep_rate` writes with `if (add_dist || add_rate)` (peak sample share dropped `21.4% → 12.3%`).
+4. **`Source/Lib/Codec/mcomp.c` & `Source/Lib/Codec/product_coding_loop.c`:**
+   - Replaced hot `* 100 / denom` `idiv` compares with exact integer multiply-compares for `round_dev_th` (`div_hits: 2 → 0`, `divs: 24 → 22`), `pre_fp_pme_to_me_cost_th`, `post_fp_pme_to_me_cost_th`, and `mds3_cand_th` (with `~0` overflow guard).
+5. **`Source/API/EbSvtAv1Enc.h`:** bumped `SVT_AV1_HYBRID_VERSION` to `"h_v2.34"`.
+
+### Bit-Exact Verification & `SIGPROF` Proof (`H_10s.y4m` + `testsrc2`, Preset 5)
+- **6/6 SHA-256 PASS** (`H_10s` CRF 24/32/36 + `testsrc2` CRF 24/32/36; `HybridBin/libSvtAv1Enc.so.4.3.1`: `9,192,880 → 9,184,856 B`, `8,024 B` smaller).
+- `SIGPROF` share (`h_v2.33` `36,317` vs `h_v2.34` `41,009`, `drops=0`):
+  - `svt_sad_loop_16xh_sea_avx512` + `sad_16_pre_avx512_call`: **`2.04% → 1.79%`** share (**88.1%** of previous share, **13.5% faster** relative share).
+  - Combined `optb` family (`eob_2d`, `optb_fast`, `simple_2d`, `ge2`, `refresh_nz_ctx_2d`, `qiq`): **`7.63% → 6.85%`** share (**89.7%** of previous share, **11.5% faster** relative share).
+  - `svt_av1_optimize_b_fast.isra.0`: **`1.63% → 0.93%`** share; `update_coeff_eob_loop_2d_nz_noqm`: **`2.17% → 1.87%`** share.
+
+### Verified 15W Interleaved Benchmark (`H_10s.y4m` only, Preset 5, CRF 34, `WARMUP=2`, `RUNS=6`)
+- `PL1=PL2=15000000` µW, `2347 → 2313 MHz`, `74.9 → 74.8°C`, **0 outliers**, **Bit-exact: YES** (`be178d39abd6ba73...`)
+- **Wall:** `8.8750 → 8.0050s` (**90.20%** of baseline, **10.87% faster**)
+- **FPS:** `28.594 → 31.741` (**111.00%** of baseline, **11.00% faster**)
+- **User CPU:** `57.15 → 51.02s` (**89.28%** of baseline, **12.01% faster**, `6.13s` saved)
+
+
 
 
 

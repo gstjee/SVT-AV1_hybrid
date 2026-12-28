@@ -830,6 +830,14 @@ static INLINE __m512i sad_16_pre_avx512(const __m512i ss[8][4], const uint8_t* s
     return sum;
 }
 
+// Outlined so svt_sad_loop_16xh_sea_avx512's sea_lb16 loop keeps its own registers free
+// instead of spilling loop-invariant source sums s[0..3] under ZMM pressure.
+static __attribute__((noinline)) __m512i sad_16_pre_avx512_call(const __m512i ss[8][4], const uint8_t* src_last,
+                                                                const uint8_t* ref, const uint32_t ref_stride,
+                                                                const uint32_t height) {
+    return sad_16_pre_avx512(ss, src_last, ref, ref_stride, height);
+}
+
 /*******************************************************************************
 * Function helper adds to two elements "sums" vectors SAD's for block width of 12, uses AVX512 instructions
 * Requirement: width = 12
@@ -2112,7 +2120,7 @@ void svt_sad_loop_16xh_sea_avx512(const uint8_t* src, uint32_t src_stride, const
                         _mm256_cmpgt_epi16(_mm256_set1_epi16((short)bound), sea_lb16(sea + x, sea_bl, s)))) {
                     continue;
                 }
-                const __m512i sum512 = sad_16_pre_avx512(ss, src_last, ref + x, ref_stride, height);
+                const __m512i sum512 = sad_16_pre_avx512_call(ss, src_last, ref + x, ref_stride, height);
                 const __m256i sad    = _mm256_adds_epu16(_mm512_castsi512_si256(sum512),
                                                          _mm512_extracti64x4_epi64(sum512, 1));
                 const __m512i pos    = _mm512_add_epi32(lanes, _mm512_set1_epi32((y << x_bits) | x));

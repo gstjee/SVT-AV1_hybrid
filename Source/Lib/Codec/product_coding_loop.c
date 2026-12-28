@@ -3367,13 +3367,16 @@ static void pme_search(PictureControlSet* pcs, ModeDecisionContext* ctx, EbPictu
             Mv best_mvp = {.as_int = ctx->mvp_array[list_idx][ref_idx][ctx->best_fp_mvp_idx[list_idx][ref_idx]].as_int};
             best_mvp_cost = ctx->best_fp_mvp_dist[list_idx][ref_idx];
             if (me_data_present) {
-                int64_t pme_to_me_cost_dev = (((int64_t)MAX(best_mvp_cost, 1) - (int64_t)MAX(me_mv_cost, 1)) * 100) /
-                    (int64_t)MAX(me_mv_cost, 1);
+                const int64_t me_err   = (int64_t)MAX(me_mv_cost, 1);
+                const int64_t dev_num  = ((int64_t)MAX(best_mvp_cost, 1) - me_err) * 100;
+                const int     cost_th  = ctx->md_pme_ctrls.pre_fp_pme_to_me_cost_th;
+                const bool    cost_hit = cost_th > 0 ? (dev_num >= (int64_t)cost_th * me_err)
+                                                     : (dev_num > (int64_t)(cost_th - 1) * me_err);
 
                 if ((ABS(ctx->fp_me_mv[list_idx][ref_idx].x - best_mvp.x) <= ctx->md_pme_ctrls.pre_fp_pme_to_me_mv_th &&
                      ABS(ctx->fp_me_mv[list_idx][ref_idx].y - best_mvp.y) <=
                          ctx->md_pme_ctrls.pre_fp_pme_to_me_mv_th) ||
-                    pme_to_me_cost_dev >= ctx->md_pme_ctrls.pre_fp_pme_to_me_cost_th) {
+                    cost_hit) {
                     ctx->valid_pme_mv[list_idx][ref_idx]       = 1;
                     ctx->pme_res[list_idx][ref_idx].dist       = ctx->post_subpel_me_mv_cost[list_idx][ref_idx];
                     ctx->best_pme_mv[list_idx][ref_idx].as_int = ctx->sub_me_mv[list_idx][ref_idx].as_int;
@@ -3406,14 +3409,17 @@ static void pme_search(PictureControlSet* pcs, ModeDecisionContext* ctx, EbPictu
                                &pme_mv_cost,
                                hbd_md);
             if (me_data_present) {
-                int64_t pme_to_me_cost_dev = (((int64_t)MAX(pme_mv_cost, 1) - (int64_t)MAX(me_mv_cost, 1)) * 100) /
-                    (int64_t)MAX(me_mv_cost, 1);
+                const int64_t me_err   = (int64_t)MAX(me_mv_cost, 1);
+                const int64_t dev_num  = ((int64_t)MAX(pme_mv_cost, 1) - me_err) * 100;
+                const int     cost_th  = ctx->md_pme_ctrls.post_fp_pme_to_me_cost_th;
+                const bool    cost_hit = cost_th > 0 ? (dev_num >= (int64_t)cost_th * me_err)
+                                                     : (dev_num > (int64_t)(cost_th - 1) * me_err);
 
                 if ((ABS(ctx->fp_me_mv[list_idx][ref_idx].x - best_search_mv.x) <=
                          ctx->md_pme_ctrls.post_fp_pme_to_me_mv_th &&
                      ABS(ctx->fp_me_mv[list_idx][ref_idx].y - best_search_mv.y) <=
                          ctx->md_pme_ctrls.post_fp_pme_to_me_mv_th) ||
-                    pme_to_me_cost_dev >= ctx->md_pme_ctrls.post_fp_pme_to_me_cost_th) {
+                    cost_hit) {
                     ctx->valid_pme_mv[list_idx][ref_idx]       = 1;
                     ctx->pme_res[list_idx][ref_idx].dist       = ctx->post_subpel_me_mv_cost[list_idx][ref_idx];
                     ctx->best_pme_mv[list_idx][ref_idx].as_int = ctx->sub_me_mv[list_idx][ref_idx].as_int;
@@ -8330,10 +8336,14 @@ static void post_mds2_nic_pruning(PictureControlSet* pcs, ModeDecisionContext* c
             // intra class pruning
             uint32_t cand_count = 1;
             if (best_cost) {
-                while (
-                    cand_count < ctx->md_stage_3_count[cidx] &&
-                    (((*cand_bf_arr[cand_buff[cand_count]]->full_cost - best_cost) * 100) / best_cost < mds3_cand_th)) {
-                    cand_count++;
+                if (mds3_cand_th == (uint64_t)~0) {
+                    cand_count = ctx->md_stage_3_count[cidx];
+                } else {
+                    while (cand_count < ctx->md_stage_3_count[cidx] &&
+                           ((*cand_bf_arr[cand_buff[cand_count]]->full_cost - best_cost) * 100 <
+                            mds3_cand_th * best_cost)) {
+                        cand_count++;
+                    }
                 }
             }
             ctx->md_stage_3_count[cidx] = cand_count;
