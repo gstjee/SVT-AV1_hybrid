@@ -2524,6 +2524,49 @@ Overall takeaway: **`LTO=ON`** gives **2.7–3.8% faster** consistently across b
   - **FPS:** `22.397 → 24.989` (**111.58%** of baseline, **11.58% faster**; peak `25.023 fps`)
   - **User CPU:** `72.00 → 63.86s` (**88.69%** of baseline, **12.75% faster**, **`8.14s` saved**)
 
+---
+
+## 73. `h_v2.48` — HBD Temporal Filter AVX-512, Hot `memcpy@plt` / `svt_memcpy` Inlining & TPL STLF Fix
+
+### Findings (Evidence-First Audit)
+- A 512-slot `LD_PRELOAD` `memcpy`/`memmove` tracer on 60 frames (10-bit Preset 5 CRF 34) revealed **`25,891,910` calls (`1.90 GB`)**, exposing that `svt_memcpy` on x86-64 dispatched through an indirect RTCD pointer → `svt_memcpy_intrin_avx2` → `memcpy@plt` → glibc `__memmove_evex_unaligned_erms` even for `1..256 B` copies:
+  - `enc_intra_prediction.c` (`svt_av1_intra_prediction` + `build_intra_predictors_high`): ~`11.3M` calls (`332 MB`).
+  - `coding_loop.c` (`svt_aom_store16bit_input_src`): `3.92M` calls (`376.1 MB`, exact `128 B` Y / `64 B` U,V rows for `sb_w == 64`).
+  - `cdef.c` (`svt_cdef_filter_fb`): `3.55M` calls (`8..16 B`).
+  - `rd_cost.c` (`svt_aom_get_tx_size_bits`): `2.05M` calls (`1..16 B`).
+  - `cdef_copy.h` (`svt_aom_copy_rect`, 16-bit counterpart to `svt_cdef_copy_rect8`): `0.99M` calls (`124.5 MB`, `64..160 B`).
+- `svt_av1_apply_temporal_filter_planewise_medium_hbd` had no AVX-512 implementation (only 8-bit did), leaving 10-bit on AVX2 (`0.48%`, 78% inside the `j += 8` accumulate loop with stack-spilled weights).
+- `prof_disasm.py` on `tpl_mc_flow_dispenser_sb_generic` exposed a `13.3%` store-to-load forwarding (STLF) stall in inlined `result_model_store` (`WORD` stores at `[rbp-0x6680]` / `[rbp-0x667e]` followed by 16-byte `movdqa xmm0, [rbp-0x6680]`).
+
+### Changes
+1. **`Source/Lib/ASM_AVX512/temporal_filtering_avx512.c`, `Source/Lib/Codec/aom_dsp_rtcd.{h,c}`:**
+   - Added `svt_av1_apply_temporal_filter_planewise_medium_hbd_avx512` (single-ZMM-per-row `sq_err_2x16xh_hbd_avx512`, YMM `sq_err_2x8xh_hbd_avx512`, unrolled 32 px/row two-ZMM and 16 px/row blended-ZMM accumulate loops with zero weight spills), wired under `EN_AVX512_SUPPORT && CONFIG_ENABLE_HIGH_BIT_DEPTH`.
+2. **`Source/Lib/Codec/enc_intra_prediction.c`, `Source/Lib/Codec/rd_cost.c`:**
+   - Replaced hot `svt_memcpy` calls with inline `svt_aom_na_memcpy_small` (`0..256 B`, zero indirect RTCD / PLT dispatch).
+3. **`Source/Lib/Codec/coding_loop.c`, `Source/Lib/Codec/cdef.c`, `Source/Lib/Codec/cdef_copy.h`:**
+   - Special-cased `sb_w == 64` / `128` row copies in `svt_aom_store16bit_input_src` into constant 64-byte `memcpy` chunks.
+   - Branched `bsizex == 3` (`16 B`) vs `bsizex == 2` (`8 B`) in `svt_cdef_filter_fb`.
+   - Added constant-size width dispatch (`h = 2, 32, 34, 36, 40, 64, 66, 68, 72, 80`) to `svt_aom_copy_rect`, mirroring `svt_cdef_copy_rect8`.
+4. **`Source/Lib/Codec/src_ops_process.c`:**
+   - Added inline `write_tpl_stats` in `result_model_store` to write fields directly to `dst_ptr` without mutating stack `tpl_stats` and bouncing through 16-byte `movdqa` loads.
+5. **`Source/API/EbSvtAv1Enc.h`:** bumped `SVT_AV1_HYBRID_VERSION` to `"h_v2.48"`.
+
+### Measured Profile Reduction, Verification & 15W Interleaved Benchmark
+- **60-frame `memcpy`/`memmove` calls:** `25,891,910 → 5,082,202` (**5.1× fewer calls**).
+- **`SIGPROF` shares (`sym_h_v247_10b.txt → sym_h_v248_10b.txt`):**
+  - `__memmove_evex_unaligned_erms`: **`1.65% → 0.55%`** (**3.0× smaller**); `libc.so.6` total: **`2.88% → 1.73%`** (**1.66× smaller**).
+  - `svt_av1_apply_temporal_filter_planewise_medium_hbd`: **`0.48% → 0.28%`** (`5,248 → 4,480 B`, `151 → 108` stack refs).
+  - `tpl_mc_flow_dispenser_sb_generic`: **`1.18% → 1.01%`** (`941 → 899` stack refs; `[rbp-0x667e]` STLF stall eliminated).
+- **Bit-exact SHA-256:** **8/8 PASS** with all 4 hybrid flags enabled (4× 10-bit + 4× 8-bit on `H_10s` CRF 24/32/36 and `testsrc2` CRF 34).
+- **10-bit `h_v2.48_10b` (`H_10s.y4m`, Preset 5, CRF 34, `--output-depth 10`, `WARMUP=2`, `RUNS=6`, 15W TDP):** `2324 → 2294 MHz`, `74.2 → 73.9°C`, **0 outliers**, **Bit-exact: YES** (`fd47462b023a6b38...`).
+  - **Wall:** `11.4600 → 10.2300s` (**89.27%** of baseline, **12.02% faster**; best round `10.15s` — new 10-bit best)
+  - **FPS:** `22.108 → 24.815` (**112.25%** of baseline, **12.25% faster**; peak `25.004 fps` — new 10-bit best)
+  - **User CPU:** `72.38 → 64.02s` (**88.45%** of baseline, **13.06% faster**, **`8.36s` saved** — new 10-bit best)
+- **8-bit `h_v2.48_8b` (`H_10s.y4m`, Preset 5, CRF 34, `WARMUP=2`, `RUNS=6`, 15W TDP):** `2300 → 2298 MHz`, `74.4 → 74.3°C`, **Bit-exact: YES** (`be178d39abd6ba73...`; `hyb r1` replaced attempt 2).
+  - **Wall:** `8.8950 → 8.0300s` (**90.28%** of baseline, **10.77% faster**; best round `8.02s` — new 8-bit wall best)
+  - **FPS:** `28.554 → 31.647` (**110.83%** of baseline, **10.83% faster**; peak `31.759 fps`)
+  - **User CPU:** `57.12 → 51.05s` (**89.37%** of baseline, **11.89% faster**, **`6.07s` saved**)
+
 
 
 

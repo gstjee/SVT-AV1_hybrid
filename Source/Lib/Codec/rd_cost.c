@@ -21,6 +21,7 @@
 #include "enc_inter_prediction.h"
 #include "full_loop.h"
 #include "entropy_coding.h"
+#include "neighbor_arrays.h"
 
 #include <assert.h>
 
@@ -1977,8 +1978,12 @@ uint64_t svt_aom_get_tx_size_bits(ModeDecisionCandidateBuffer* candidateBuffer, 
     const TxSize tx_size = tx_depth_to_tx_size[tx_depth][bsize];
     MbModeInfo*  mbmi    = xd->mi[0];
 
-    svt_memcpy(ctx->above_txfm_context, txfm_above_ptr, (ctx->blk_geom->bwidth >> MI_SIZE_LOG2) * sizeof(TXFM_CONTEXT));
-    svt_memcpy(ctx->left_txfm_context, txfm_left_ptr, (ctx->blk_geom->bheight >> MI_SIZE_LOG2) * sizeof(TXFM_CONTEXT));
+    svt_aom_na_memcpy_small(ctx->above_txfm_context,
+                            txfm_above_ptr,
+                            (uint32_t)((ctx->blk_geom->bwidth >> MI_SIZE_LOG2) * sizeof(TXFM_CONTEXT)));
+    svt_aom_na_memcpy_small(ctx->left_txfm_context,
+                            txfm_left_ptr,
+                            (uint32_t)((ctx->blk_geom->bheight >> MI_SIZE_LOG2) * sizeof(TXFM_CONTEXT)));
 
     xd->above_txfm_context      = ctx->above_txfm_context;
     xd->left_txfm_context       = ctx->left_txfm_context;

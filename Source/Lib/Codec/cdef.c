@@ -353,10 +353,20 @@ void svt_cdef_filter_fb(uint8_t* dst8, uint16_t* dst16, int32_t dstride, uint16_
                 }
             } else {
                 uint16_t* dst_16 = dst16 + (bi << (bsizex + bsizey));
-                for (iy = 0; iy < 1 << bsizey; iy += subsampling_factor) {
-                    memcpy(dst_16 + (iy << bsizex),
-                           src_16 + iy * CDEF_BSTRIDE,
-                           (uint32_t)(1 << bsizex) * sizeof(uint16_t));
+                if (bsizex == 3) {
+                    for (iy = 0; iy < 1 << bsizey; iy += subsampling_factor) {
+                        memcpy(dst_16 + (iy << 3), src_16 + iy * CDEF_BSTRIDE, 16);
+                    }
+                } else if (bsizex == 2) {
+                    for (iy = 0; iy < 1 << bsizey; iy += subsampling_factor) {
+                        memcpy(dst_16 + (iy << 2), src_16 + iy * CDEF_BSTRIDE, 8);
+                    }
+                } else {
+                    for (iy = 0; iy < 1 << bsizey; iy += subsampling_factor) {
+                        memcpy(dst_16 + (iy << bsizex),
+                               src_16 + iy * CDEF_BSTRIDE,
+                               (uint32_t)(1 << bsizex) * sizeof(uint16_t));
+                    }
                 }
             }
         }

@@ -686,11 +686,29 @@ void svt_aom_store16bit_input_src(EbPictureBufferDesc* input_sample16bit_buffer,
 
     from_ptr = (uint16_t*)input_sample16bit_buffer->y_buffer;
     to_ptr   = (uint16_t*)pcs->input_frame16bit->y_buffer + sb_x + (sb_y * pcs->input_frame16bit->y_stride);
+    const uint32_t dst_y_stride = pcs->input_frame16bit->y_stride;
+    const uint32_t src_y_stride = input_sample16bit_buffer->y_stride;
 
-    for (row_it = 0; row_it < sb_h; row_it++) {
-        memcpy(to_ptr + row_it * pcs->input_frame16bit->y_stride,
-               from_ptr + row_it * input_sample16bit_buffer->y_stride,
-               sb_w * 2);
+    if (sb_w == 64) {
+        for (row_it = 0; row_it < sb_h; row_it++) {
+            uint8_t*       d = (uint8_t*)(to_ptr + row_it * dst_y_stride);
+            const uint8_t* s = (const uint8_t*)(from_ptr + row_it * src_y_stride);
+            memcpy(d, s, 64);
+            memcpy(d + 64, s + 64, 64);
+        }
+    } else if (sb_w == 128) {
+        for (row_it = 0; row_it < sb_h; row_it++) {
+            uint8_t*       d = (uint8_t*)(to_ptr + row_it * dst_y_stride);
+            const uint8_t* s = (const uint8_t*)(from_ptr + row_it * src_y_stride);
+            memcpy(d, s, 64);
+            memcpy(d + 64, s + 64, 64);
+            memcpy(d + 128, s + 128, 64);
+            memcpy(d + 192, s + 192, 64);
+        }
+    } else {
+        for (row_it = 0; row_it < sb_h; row_it++) {
+            memcpy(to_ptr + row_it * dst_y_stride, from_ptr + row_it * src_y_stride, sb_w * 2);
+        }
     }
 
     sb_x = sb_x / 2;
@@ -700,20 +718,41 @@ void svt_aom_store16bit_input_src(EbPictureBufferDesc* input_sample16bit_buffer,
 
     from_ptr = (uint16_t*)input_sample16bit_buffer->u_buffer;
     to_ptr   = (uint16_t*)pcs->input_frame16bit->u_buffer + sb_x + (sb_y * pcs->input_frame16bit->u_stride);
+    const uint32_t dst_u_stride = pcs->input_frame16bit->u_stride;
+    const uint32_t src_u_stride = input_sample16bit_buffer->u_stride;
+    uint16_t*      from_v_ptr   = (uint16_t*)input_sample16bit_buffer->v_buffer;
+    uint16_t*      to_v_ptr     = (uint16_t*)pcs->input_frame16bit->v_buffer + sb_x +
+        (sb_y * pcs->input_frame16bit->v_stride);
+    const uint32_t dst_v_stride = pcs->input_frame16bit->v_stride;
+    const uint32_t src_v_stride = input_sample16bit_buffer->v_stride;
 
-    for (row_it = 0; row_it < sb_h; row_it++) {
-        memcpy(to_ptr + row_it * pcs->input_frame16bit->u_stride,
-               from_ptr + row_it * input_sample16bit_buffer->u_stride,
-               sb_w * 2);
-    }
-
-    from_ptr = (uint16_t*)input_sample16bit_buffer->v_buffer;
-    to_ptr   = (uint16_t*)pcs->input_frame16bit->v_buffer + sb_x + (sb_y * pcs->input_frame16bit->v_stride);
-
-    for (row_it = 0; row_it < sb_h; row_it++) {
-        memcpy(to_ptr + row_it * pcs->input_frame16bit->v_stride,
-               from_ptr + row_it * input_sample16bit_buffer->v_stride,
-               sb_w * 2);
+    if (sb_w == 32) {
+        for (row_it = 0; row_it < sb_h; row_it++) {
+            memcpy(to_ptr + row_it * dst_u_stride, from_ptr + row_it * src_u_stride, 64);
+        }
+        for (row_it = 0; row_it < sb_h; row_it++) {
+            memcpy(to_v_ptr + row_it * dst_v_stride, from_v_ptr + row_it * src_v_stride, 64);
+        }
+    } else if (sb_w == 64) {
+        for (row_it = 0; row_it < sb_h; row_it++) {
+            uint8_t*       d = (uint8_t*)(to_ptr + row_it * dst_u_stride);
+            const uint8_t* s = (const uint8_t*)(from_ptr + row_it * src_u_stride);
+            memcpy(d, s, 64);
+            memcpy(d + 64, s + 64, 64);
+        }
+        for (row_it = 0; row_it < sb_h; row_it++) {
+            uint8_t*       d = (uint8_t*)(to_v_ptr + row_it * dst_v_stride);
+            const uint8_t* s = (const uint8_t*)(from_v_ptr + row_it * src_v_stride);
+            memcpy(d, s, 64);
+            memcpy(d + 64, s + 64, 64);
+        }
+    } else {
+        for (row_it = 0; row_it < sb_h; row_it++) {
+            memcpy(to_ptr + row_it * dst_u_stride, from_ptr + row_it * src_u_stride, sb_w * 2);
+        }
+        for (row_it = 0; row_it < sb_h; row_it++) {
+            memcpy(to_v_ptr + row_it * dst_v_stride, from_v_ptr + row_it * src_v_stride, sb_w * 2);
+        }
     }
 }
 

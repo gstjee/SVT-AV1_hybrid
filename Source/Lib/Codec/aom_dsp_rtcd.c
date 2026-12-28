@@ -302,6 +302,9 @@ void svt_aom_enable_avx512_tx_opt(EbCpuFlags flags) {
         svt_av1_get_nz_map_contexts_2d_rows = svt_av1_get_nz_map_contexts_2d_rows_avx512;
         svt_av1_get_nz_map_contexts         = svt_av1_get_nz_map_contexts_avx512;
         svt_av1_apply_temporal_filter_planewise_medium = svt_av1_apply_temporal_filter_planewise_medium_avx512;
+#if CONFIG_ENABLE_HIGH_BIT_DEPTH
+        svt_av1_apply_temporal_filter_planewise_medium_hbd = svt_av1_apply_temporal_filter_planewise_medium_hbd_avx512;
+#endif
         svt_compute_cdef_dist_8bit                     = svt_aom_compute_cdef_dist_8bit_avx512;
         svt_aom_sad64x128x4d                           = svt_aom_sad64x128x4d_avx512;
         svt_aom_sad64x64x4d                            = svt_aom_sad64x64x4d_avx512;

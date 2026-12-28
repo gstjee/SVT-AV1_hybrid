@@ -88,7 +88,77 @@ static inline void svt_cdef_copy_rect8(uint8_t* dst, int dstride, const uint8_t*
 // HBD-only paths below (compiled out of RTC via the CDEF_8BITS_PATH guards at the call sites).
 
 // uint16->uint16 rect copy (edge-path src assembly).
+// Mirror svt_cdef_copy_rect8: dispatch once on common widths to constant-size memcpy chunks
+// so every row folds to inline vector load/stores without per-row libc PLT calls.
 static inline void svt_aom_copy_rect(uint16_t* dst, int dstride, const uint16_t* src, int sstride, int v, int h) {
+#define CDEF_RECT16_CW(B)               \
+    do {                                \
+        for (int _r = 0; _r < v; _r++) { \
+            memcpy(dst, src, (B));      \
+            dst += dstride;             \
+            src += sstride;             \
+        }                               \
+    } while (0)
+#define CDEF_RECT16_CW_2(B)                                     \
+    do {                                                        \
+        for (int _r = 0; _r < v; _r++) {                        \
+            uint8_t*       _d = (uint8_t*)dst;                  \
+            const uint8_t* _s = (const uint8_t*)src;            \
+            memcpy(_d, _s, 64);                                 \
+            memcpy(_d + 64, _s + 64, (B) - 64);                 \
+            dst += dstride;                                     \
+            src += sstride;                                     \
+        }                                                       \
+    } while (0)
+#define CDEF_RECT16_CW_3(B)                                     \
+    do {                                                        \
+        for (int _r = 0; _r < v; _r++) {                        \
+            uint8_t*       _d = (uint8_t*)dst;                  \
+            const uint8_t* _s = (const uint8_t*)src;            \
+            memcpy(_d, _s, 64);                                 \
+            memcpy(_d + 64, _s + 64, 64);                       \
+            memcpy(_d + 128, _s + 128, (B) - 128);              \
+            dst += dstride;                                     \
+            src += sstride;                                     \
+        }                                                       \
+    } while (0)
+    switch (h) {
+    case 2:
+        CDEF_RECT16_CW(4);
+        return;
+    case 32:
+        CDEF_RECT16_CW(64);
+        return;
+    case 34:
+        CDEF_RECT16_CW_2(68);
+        return;
+    case 36:
+        CDEF_RECT16_CW_2(72);
+        return;
+    case 40:
+        CDEF_RECT16_CW_2(80);
+        return;
+    case 64:
+        CDEF_RECT16_CW_2(128);
+        return;
+    case 66:
+        CDEF_RECT16_CW_3(132);
+        return;
+    case 68:
+        CDEF_RECT16_CW_3(136);
+        return;
+    case 72:
+        CDEF_RECT16_CW_3(144);
+        return;
+    case 80:
+        CDEF_RECT16_CW_3(160);
+        return;
+    default:
+        break;
+    }
+#undef CDEF_RECT16_CW
+#undef CDEF_RECT16_CW_2
+#undef CDEF_RECT16_CW_3
     for (int r = 0; r < v; r++) {
         memcpy(dst, src, sizeof(*dst) * (size_t)h);
         dst += dstride;

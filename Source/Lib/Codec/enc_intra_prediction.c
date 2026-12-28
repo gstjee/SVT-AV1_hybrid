@@ -16,6 +16,7 @@
 #include "md_process.h"
 #include "common_dsp_rtcd.h"
 #include "transforms.h"
+#include "neighbor_arrays.h"
 
 static int get_filt_type(const MacroBlockD* xd, int plane) {
     int ab_sm, le_sm;
@@ -141,11 +142,11 @@ static void build_intra_predictors(const MacroBlockD* xd, uint8_t* top_neigh_arr
         }
         const int32_t num_top_pixels_needed = txwpx + (need_right ? txhpx : 0);
         if (n_top_px > 0) {
-            svt_memcpy(above_row, above_ref, n_top_px);
+            svt_aom_na_memcpy_small(above_row, above_ref, (uint32_t)n_top_px);
             i = n_top_px;
             if (need_right && n_topright_px > 0) {
                 assert(n_top_px == txwpx);
-                svt_memcpy(above_row + txwpx, above_ref + txwpx, n_topright_px);
+                svt_aom_na_memcpy_small(above_row + txwpx, above_ref + txwpx, (uint32_t)n_topright_px);
                 i += n_topright_px;
             }
             if (i < num_top_pixels_needed) {
@@ -344,11 +345,14 @@ static void build_intra_predictors_high(const MacroBlockD* xd,
         }
         const int32_t num_top_pixels_needed = txwpx + (need_right ? txhpx : 0);
         if (n_top_px > 0) {
-            svt_memcpy(above_row, above_ref, n_top_px * sizeof(above_ref[0]));
+            svt_aom_na_memcpy_small(
+                (uint8_t*)above_row, (const uint8_t*)above_ref, (uint32_t)(n_top_px * sizeof(above_ref[0])));
             i = n_top_px;
             if (need_right && n_topright_px > 0) {
                 assert(n_top_px == txwpx);
-                svt_memcpy(above_row + txwpx, above_ref + txwpx, n_topright_px * sizeof(above_ref[0]));
+                svt_aom_na_memcpy_small((uint8_t*)(above_row + txwpx),
+                                        (const uint8_t*)(above_ref + txwpx),
+                                        (uint32_t)(n_topright_px * sizeof(above_ref[0])));
                 i += n_topright_px;
             }
             if (i < num_top_pixels_needed) {
@@ -631,10 +635,10 @@ static void prepare_dr_edges(const uint8_t* above_ref, const uint8_t* left_ref, 
     if (need_above) {
         const int32_t num_top_pixels_needed = txwpx + (need_right ? txhpx : 0);
         if (n_top_px > 0) {
-            svt_memcpy(above_row, above_ref, n_top_px);
+            svt_aom_na_memcpy_small(above_row, above_ref, (uint32_t)n_top_px);
             int32_t i = n_top_px;
             if (need_right && n_topright_px > 0) {
-                svt_memcpy(above_row + txwpx, above_ref + txwpx, n_topright_px);
+                svt_aom_na_memcpy_small(above_row + txwpx, above_ref + txwpx, (uint32_t)n_topright_px);
                 i += n_topright_px;
             }
             if (i < num_top_pixels_needed) {
@@ -863,17 +867,17 @@ EbErrorType svt_av1_intra_prediction(uint8_t hbd_md, ModeDecisionContext* ctx, P
 
         // Copy neighbour arrays
         if (blk_org_y != 0) {
-            svt_memcpy(top_neigh_array + ((uint64_t)1 << is_16bit),
-                       recon_neigh->top_array + (blk_org_x << is_16bit),
-                       (bwidth * intra_size.top) << is_16bit);
+            svt_aom_na_memcpy_small(top_neigh_array + ((uint64_t)1 << is_16bit),
+                                    recon_neigh->top_array + (blk_org_x << is_16bit),
+                                    (uint32_t)((bwidth * intra_size.top) << is_16bit));
         }
 
         if (blk_org_x != 0) {
             const uint16_t multipler = (blk_org_y % sb_size + bheight * intra_size.left) > sb_size ? 1
                                                                                                    : intra_size.left;
-            svt_memcpy(left_neigh_array + ((uint64_t)1 << is_16bit),
-                       recon_neigh->left_array + (blk_org_y << is_16bit),
-                       (bheight * multipler) << is_16bit);
+            svt_aom_na_memcpy_small(left_neigh_array + ((uint64_t)1 << is_16bit),
+                                    recon_neigh->left_array + (blk_org_y << is_16bit),
+                                    (uint32_t)((bheight * multipler) << is_16bit));
         }
 
         if (blk_org_y != 0 && blk_org_x != 0) {
@@ -929,18 +933,18 @@ static void intra_luma_prediction_for_interintra(ModeDecisionContext* ctx, Pictu
 
     NeighborArrayUnit* recon_neigh = is_16bit ? ctx->luma_recon_na_16bit : ctx->recon_neigh_y;
     if (ctx->blk_org_y != 0) {
-        svt_memcpy(top_neigh_array + ((uint64_t)1 << is_16bit),
-                   recon_neigh->top_array + (ctx->blk_org_x << is_16bit),
-                   (ctx->blk_geom->bwidth * intra_size.top) << is_16bit);
+        svt_aom_na_memcpy_small(top_neigh_array + ((uint64_t)1 << is_16bit),
+                                recon_neigh->top_array + (ctx->blk_org_x << is_16bit),
+                                (uint32_t)((ctx->blk_geom->bwidth * intra_size.top) << is_16bit));
     }
 
     if (ctx->blk_org_x != 0) {
         uint16_t multipler = (ctx->blk_org_y % sb_size_luma + ctx->blk_geom->bheight * intra_size.left) > sb_size_luma
             ? 1
             : intra_size.left;
-        svt_memcpy(left_neigh_array + ((uint64_t)1 << is_16bit),
-                   recon_neigh->left_array + (ctx->blk_org_y << is_16bit),
-                   (ctx->blk_geom->bheight * multipler) << is_16bit);
+        svt_aom_na_memcpy_small(left_neigh_array + ((uint64_t)1 << is_16bit),
+                                recon_neigh->left_array + (ctx->blk_org_y << is_16bit),
+                                (uint32_t)((ctx->blk_geom->bheight * multipler) << is_16bit));
     }
 
     if (ctx->blk_org_y != 0 && ctx->blk_org_x != 0) {

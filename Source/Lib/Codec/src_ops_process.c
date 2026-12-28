@@ -315,18 +315,37 @@ static int rate_estimator(TranLow* qcoeff, int eob, TxSize tx_size) {
 }
 #endif // CONFIG_ENABLE_TPL_HQ
 
+static INLINE void write_tpl_stats(TplStats* dst, int64_t srcrf_dist, int64_t recrf_dist, int64_t srcrf_rate,
+                                   int64_t recrf_rate, int64_t mc_dep_rate, int64_t mc_dep_dist, Mv mv,
+                                   uint64_t ref_frame_poc) {
+    dst->srcrf_dist    = srcrf_dist;
+    dst->recrf_dist    = recrf_dist;
+    dst->srcrf_rate    = srcrf_rate;
+    dst->recrf_rate    = recrf_rate;
+    dst->mc_dep_rate   = mc_dep_rate;
+    dst->mc_dep_dist   = mc_dep_dist;
+    dst->mv            = mv;
+    dst->ref_frame_poc = ref_frame_poc;
+}
+
 static void result_model_store(PictureParentControlSet* pcs, TplStats* tpl_stats_ptr, uint32_t mb_origin_x,
                                uint32_t mb_origin_y, uint32_t size) {
-    tpl_stats_ptr->srcrf_dist = AOMMAX(1, tpl_stats_ptr->srcrf_dist);
-    tpl_stats_ptr->recrf_dist = AOMMAX(1, tpl_stats_ptr->recrf_dist);
-    tpl_stats_ptr->srcrf_rate = AOMMAX(1, tpl_stats_ptr->srcrf_rate);
-    tpl_stats_ptr->recrf_rate = AOMMAX(1, tpl_stats_ptr->recrf_rate);
+    int64_t        srcrf_dist    = AOMMAX(1, tpl_stats_ptr->srcrf_dist);
+    int64_t        recrf_dist    = AOMMAX(1, tpl_stats_ptr->recrf_dist);
+    int64_t        srcrf_rate    = AOMMAX(1, tpl_stats_ptr->srcrf_rate);
+    int64_t        recrf_rate    = AOMMAX(1, tpl_stats_ptr->recrf_rate);
+    const int64_t  mc_dep_rate   = tpl_stats_ptr->mc_dep_rate;
+    const int64_t  mc_dep_dist   = tpl_stats_ptr->mc_dep_dist;
+    const Mv       mv            = tpl_stats_ptr->mv;
+    const uint64_t ref_frame_poc = tpl_stats_ptr->ref_frame_poc;
+
     if (pcs->tpl_ctrls.synth_blk_size == 32) {
         const int stride  = (((pcs->aligned_width + 31) / 32));
         TplStats* dst_ptr = pcs->pa_me_data->tpl_stats[(mb_origin_y >> 5) * stride + (mb_origin_x >> 5)];
 
         //write to a 32x32 grid
-        *dst_ptr = *tpl_stats_ptr;
+        write_tpl_stats(dst_ptr, srcrf_dist, recrf_dist, srcrf_rate, recrf_rate, mc_dep_rate, mc_dep_dist, mv,
+                        ref_frame_poc);
     } else if (pcs->tpl_ctrls.synth_blk_size == 16) {
         const int stride  = ((pcs->aligned_width + 15) / 16);
         TplStats* dst_ptr = pcs->pa_me_data->tpl_stats[(mb_origin_y >> 4) * stride + (mb_origin_x >> 4)];
@@ -334,16 +353,21 @@ static void result_model_store(PictureParentControlSet* pcs, TplStats* tpl_stats
         //write to a 16x16 grid
         if (size == 32) {
             //normalize based on the block size 16x16
-            tpl_stats_ptr->srcrf_dist = AOMMAX(1, tpl_stats_ptr->srcrf_dist / 4);
-            tpl_stats_ptr->recrf_dist = AOMMAX(1, tpl_stats_ptr->recrf_dist / 4);
-            tpl_stats_ptr->srcrf_rate = AOMMAX(1, tpl_stats_ptr->srcrf_rate / 4);
-            tpl_stats_ptr->recrf_rate = AOMMAX(1, tpl_stats_ptr->recrf_rate / 4);
-            dst_ptr[0]                = *tpl_stats_ptr;
-            dst_ptr[1]                = *tpl_stats_ptr;
-            dst_ptr[stride]           = *tpl_stats_ptr;
-            dst_ptr[stride + 1]       = *tpl_stats_ptr;
+            srcrf_dist = AOMMAX(1, srcrf_dist / 4);
+            recrf_dist = AOMMAX(1, recrf_dist / 4);
+            srcrf_rate = AOMMAX(1, srcrf_rate / 4);
+            recrf_rate = AOMMAX(1, recrf_rate / 4);
+            write_tpl_stats(&dst_ptr[0], srcrf_dist, recrf_dist, srcrf_rate, recrf_rate, mc_dep_rate, mc_dep_dist, mv,
+                            ref_frame_poc);
+            write_tpl_stats(&dst_ptr[1], srcrf_dist, recrf_dist, srcrf_rate, recrf_rate, mc_dep_rate, mc_dep_dist, mv,
+                            ref_frame_poc);
+            write_tpl_stats(&dst_ptr[stride], srcrf_dist, recrf_dist, srcrf_rate, recrf_rate, mc_dep_rate, mc_dep_dist,
+                            mv, ref_frame_poc);
+            write_tpl_stats(&dst_ptr[stride + 1], srcrf_dist, recrf_dist, srcrf_rate, recrf_rate, mc_dep_rate,
+                            mc_dep_dist, mv, ref_frame_poc);
         } else if (size == 16) {
-            *dst_ptr = *tpl_stats_ptr;
+            write_tpl_stats(dst_ptr, srcrf_dist, recrf_dist, srcrf_rate, recrf_rate, mc_dep_rate, mc_dep_dist, mv,
+                            ref_frame_poc);
         }
     } else {
         //for small resolution, the 16x16 data is duplicated at an 8x8 grid
@@ -353,30 +377,16 @@ static void result_model_store(PictureParentControlSet* pcs, TplStats* tpl_stats
         //write to a 8x8 grid
         if (size == 32) {
             //normalize based on the block size 8x8
-            tpl_stats_ptr->srcrf_dist = AOMMAX(1, tpl_stats_ptr->srcrf_dist / 16);
-            tpl_stats_ptr->recrf_dist = AOMMAX(1, tpl_stats_ptr->recrf_dist / 16);
-            tpl_stats_ptr->srcrf_rate = AOMMAX(1, tpl_stats_ptr->srcrf_rate / 16);
-            tpl_stats_ptr->recrf_rate = AOMMAX(1, tpl_stats_ptr->recrf_rate / 16);
-            dst_ptr[0]                = *tpl_stats_ptr;
-            dst_ptr[1]                = *tpl_stats_ptr;
-            dst_ptr[2]                = *tpl_stats_ptr;
-            dst_ptr[3]                = *tpl_stats_ptr;
-
-            dst_ptr[stride]     = *tpl_stats_ptr;
-            dst_ptr[stride + 1] = *tpl_stats_ptr;
-            dst_ptr[stride + 2] = *tpl_stats_ptr;
-            dst_ptr[stride + 3] = *tpl_stats_ptr;
-
-            dst_ptr[(stride * 2)]     = *tpl_stats_ptr;
-            dst_ptr[(stride * 2) + 1] = *tpl_stats_ptr;
-            dst_ptr[(stride * 2) + 2] = *tpl_stats_ptr;
-            dst_ptr[(stride * 2) + 3] = *tpl_stats_ptr;
-
-            dst_ptr[(stride * 3)]     = *tpl_stats_ptr;
-            dst_ptr[(stride * 3) + 1] = *tpl_stats_ptr;
-            dst_ptr[(stride * 3) + 2] = *tpl_stats_ptr;
-            dst_ptr[(stride * 3) + 3] = *tpl_stats_ptr;
-
+            srcrf_dist = AOMMAX(1, srcrf_dist / 16);
+            recrf_dist = AOMMAX(1, recrf_dist / 16);
+            srcrf_rate = AOMMAX(1, srcrf_rate / 16);
+            recrf_rate = AOMMAX(1, recrf_rate / 16);
+            for (int r = 0; r < 4; r++) {
+                for (int c = 0; c < 4; c++) {
+                    write_tpl_stats(&dst_ptr[r * stride + c], srcrf_dist, recrf_dist, srcrf_rate, recrf_rate,
+                                    mc_dep_rate, mc_dep_dist, mv, ref_frame_poc);
+                }
+            }
         } else if (size == 16) {
             //normalize based on the block size 8x8
             tpl_stats_ptr->srcrf_dist = AOMMAX(1, tpl_stats_ptr->srcrf_dist / 4);
