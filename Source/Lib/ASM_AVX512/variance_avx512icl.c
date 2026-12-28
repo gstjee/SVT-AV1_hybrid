@@ -279,7 +279,18 @@ static INLINE unsigned int svt_aom_sub_pixel_variance64xh_avx512vnni(const uint8
 
     if (x_offset == 0) {
         if (y_offset == 0) {
-            for (int i = 0; i < height; i++, src += src_stride, dst += dst_stride) {
+            int i = 0;
+            for (; i + 1 < height; i += 2, src += 2 * src_stride, dst += 2 * dst_stride) {
+                __m512i src_reg = _mm512_loadu_si512((const __m512i*)src);
+                __m512i dst_reg = _mm512_loadu_si512((const __m512i*)dst);
+                MERGE_WITH_SRC_VNNI(src_reg, zero_reg);
+                CALC_SUM_SSE_VNNI;
+                src_reg = _mm512_loadu_si512((const __m512i*)(src + src_stride));
+                dst_reg = _mm512_loadu_si512((const __m512i*)(dst + dst_stride));
+                MERGE_WITH_SRC_VNNI(src_reg, zero_reg);
+                CALC_SUM_SSE_VNNI;
+            }
+            if (i < height) {
                 const __m512i src_reg = _mm512_loadu_si512((const __m512i*)src);
                 const __m512i dst_reg = _mm512_loadu_si512((const __m512i*)dst);
                 MERGE_WITH_SRC_VNNI(src_reg, zero_reg);
@@ -287,30 +298,69 @@ static INLINE unsigned int svt_aom_sub_pixel_variance64xh_avx512vnni(const uint8
             }
         } else if (y_offset == 4) {
             __m512i prev = _mm512_loadu_si512((const __m512i*)src);
-            for (int i = 0; i < height; i++, dst += dst_stride) {
-                src += src_stride;
-                const __m512i next    = _mm512_loadu_si512((const __m512i*)src);
+            int     i    = 0;
+            for (; i + 1 < height; i += 2, src += 2 * src_stride, dst += 2 * dst_stride) {
+                const __m512i next0   = _mm512_loadu_si512((const __m512i*)(src + src_stride));
+                const __m512i dst_r0  = _mm512_loadu_si512((const __m512i*)dst);
+                const __m512i next1   = _mm512_loadu_si512((const __m512i*)(src + 2 * src_stride));
+                const __m512i dst_r1  = _mm512_loadu_si512((const __m512i*)(dst + dst_stride));
+                __m512i       dst_reg = dst_r0;
+                MERGE_WITH_SRC_VNNI(_mm512_avg_epu8(prev, next0), zero_reg);
+                CALC_SUM_SSE_VNNI;
+                dst_reg = dst_r1;
+                MERGE_WITH_SRC_VNNI(_mm512_avg_epu8(next0, next1), zero_reg);
+                prev = next1;
+                CALC_SUM_SSE_VNNI;
+            }
+            if (i < height) {
+                const __m512i next    = _mm512_loadu_si512((const __m512i*)(src + src_stride));
                 const __m512i dst_reg = _mm512_loadu_si512((const __m512i*)dst);
                 MERGE_WITH_SRC_VNNI(_mm512_avg_epu8(prev, next), zero_reg);
-                prev = next;
                 CALC_SUM_SSE_VNNI;
             }
         } else {
             const __m512i filter = load_bilinear_filter_512(y_offset);
             __m512i       prev   = _mm512_loadu_si512((const __m512i*)src);
-            for (int i = 0; i < height; i++, dst += dst_stride) {
-                src += src_stride;
-                const __m512i next    = _mm512_loadu_si512((const __m512i*)src);
+            int           i      = 0;
+            for (; i + 1 < height; i += 2, src += 2 * src_stride, dst += 2 * dst_stride) {
+                const __m512i next0   = _mm512_loadu_si512((const __m512i*)(src + src_stride));
+                const __m512i dst_r0  = _mm512_loadu_si512((const __m512i*)dst);
+                const __m512i next1   = _mm512_loadu_si512((const __m512i*)(src + 2 * src_stride));
+                const __m512i dst_r1  = _mm512_loadu_si512((const __m512i*)(dst + dst_stride));
+                __m512i       dst_reg = dst_r0;
+                MERGE_WITH_SRC_VNNI(prev, next0);
+                FILTER_SRC_VNNI(filter);
+                CALC_SUM_SSE_VNNI;
+                dst_reg = dst_r1;
+                MERGE_WITH_SRC_VNNI(next0, next1);
+                prev = next1;
+                FILTER_SRC_VNNI(filter);
+                CALC_SUM_SSE_VNNI;
+            }
+            if (i < height) {
+                const __m512i next    = _mm512_loadu_si512((const __m512i*)(src + src_stride));
                 const __m512i dst_reg = _mm512_loadu_si512((const __m512i*)dst);
                 MERGE_WITH_SRC_VNNI(prev, next);
-                prev = next;
                 FILTER_SRC_VNNI(filter);
                 CALC_SUM_SSE_VNNI;
             }
         }
     } else if (x_offset == 4) {
         if (y_offset == 0) {
-            for (int i = 0; i < height; i++, src += src_stride, dst += dst_stride) {
+            int i = 0;
+            for (; i + 1 < height; i += 2, src += 2 * src_stride, dst += 2 * dst_stride) {
+                __m512i src_reg = _mm512_avg_epu8(_mm512_loadu_si512((const __m512i*)src),
+                                                  _mm512_loadu_si512((const __m512i*)(src + 1)));
+                __m512i dst_reg = _mm512_loadu_si512((const __m512i*)dst);
+                MERGE_WITH_SRC_VNNI(src_reg, zero_reg);
+                CALC_SUM_SSE_VNNI;
+                src_reg = _mm512_avg_epu8(_mm512_loadu_si512((const __m512i*)(src + src_stride)),
+                                          _mm512_loadu_si512((const __m512i*)(src + src_stride + 1)));
+                dst_reg = _mm512_loadu_si512((const __m512i*)(dst + dst_stride));
+                MERGE_WITH_SRC_VNNI(src_reg, zero_reg);
+                CALC_SUM_SSE_VNNI;
+            }
+            if (i < height) {
                 const __m512i src_reg = _mm512_avg_epu8(_mm512_loadu_si512((const __m512i*)src),
                                                         _mm512_loadu_si512((const __m512i*)(src + 1)));
                 const __m512i dst_reg = _mm512_loadu_si512((const __m512i*)dst);
@@ -320,26 +370,52 @@ static INLINE unsigned int svt_aom_sub_pixel_variance64xh_avx512vnni(const uint8
         } else if (y_offset == 4) {
             __m512i src_reg = _mm512_avg_epu8(_mm512_loadu_si512((const __m512i*)src),
                                               _mm512_loadu_si512((const __m512i*)(src + 1)));
-            for (int i = 0; i < height; i++, dst += dst_stride) {
-                const __m512i src_avg = src_reg;
-                src += src_stride;
+            int     i       = 0;
+            for (; i + 1 < height; i += 2, src += 2 * src_stride, dst += 2 * dst_stride) {
+                const __m512i next0   = _mm512_avg_epu8(_mm512_loadu_si512((const __m512i*)(src + src_stride)),
+                                                        _mm512_loadu_si512((const __m512i*)(src + src_stride + 1)));
+                const __m512i next1   = _mm512_avg_epu8(_mm512_loadu_si512((const __m512i*)(src + 2 * src_stride)),
+                                                        _mm512_loadu_si512((const __m512i*)(src + 2 * src_stride + 1)));
+                __m512i       dst_reg = _mm512_loadu_si512((const __m512i*)dst);
+                MERGE_WITH_SRC_VNNI(_mm512_avg_epu8(src_reg, next0), zero_reg);
+                CALC_SUM_SSE_VNNI;
+                dst_reg = _mm512_loadu_si512((const __m512i*)(dst + dst_stride));
+                MERGE_WITH_SRC_VNNI(_mm512_avg_epu8(next0, next1), zero_reg);
+                src_reg = next1;
+                CALC_SUM_SSE_VNNI;
+            }
+            if (i < height) {
                 const __m512i dst_reg = _mm512_loadu_si512((const __m512i*)dst);
-                src_reg               = _mm512_avg_epu8(_mm512_loadu_si512((const __m512i*)src),
-                                                        _mm512_loadu_si512((const __m512i*)(src + 1)));
-                MERGE_WITH_SRC_VNNI(_mm512_avg_epu8(src_avg, src_reg), zero_reg);
+                const __m512i next    = _mm512_avg_epu8(_mm512_loadu_si512((const __m512i*)(src + src_stride)),
+                                                        _mm512_loadu_si512((const __m512i*)(src + src_stride + 1)));
+                MERGE_WITH_SRC_VNNI(_mm512_avg_epu8(src_reg, next), zero_reg);
                 CALC_SUM_SSE_VNNI;
             }
         } else {
             const __m512i filter  = load_bilinear_filter_512(y_offset);
             __m512i       src_reg = _mm512_avg_epu8(_mm512_loadu_si512((const __m512i*)src),
                                                     _mm512_loadu_si512((const __m512i*)(src + 1)));
-            for (int i = 0; i < height; i++, dst += dst_stride) {
-                const __m512i src_avg = src_reg;
-                src += src_stride;
+            int           i       = 0;
+            for (; i + 1 < height; i += 2, src += 2 * src_stride, dst += 2 * dst_stride) {
+                const __m512i next0   = _mm512_avg_epu8(_mm512_loadu_si512((const __m512i*)(src + src_stride)),
+                                                        _mm512_loadu_si512((const __m512i*)(src + src_stride + 1)));
+                const __m512i next1   = _mm512_avg_epu8(_mm512_loadu_si512((const __m512i*)(src + 2 * src_stride)),
+                                                        _mm512_loadu_si512((const __m512i*)(src + 2 * src_stride + 1)));
+                __m512i       dst_reg = _mm512_loadu_si512((const __m512i*)dst);
+                MERGE_WITH_SRC_VNNI(src_reg, next0);
+                FILTER_SRC_VNNI(filter);
+                CALC_SUM_SSE_VNNI;
+                dst_reg = _mm512_loadu_si512((const __m512i*)(dst + dst_stride));
+                MERGE_WITH_SRC_VNNI(next0, next1);
+                src_reg = next1;
+                FILTER_SRC_VNNI(filter);
+                CALC_SUM_SSE_VNNI;
+            }
+            if (i < height) {
                 const __m512i dst_reg = _mm512_loadu_si512((const __m512i*)dst);
-                src_reg               = _mm512_avg_epu8(_mm512_loadu_si512((const __m512i*)src),
-                                                        _mm512_loadu_si512((const __m512i*)(src + 1)));
-                MERGE_WITH_SRC_VNNI(src_avg, src_reg);
+                const __m512i next    = _mm512_avg_epu8(_mm512_loadu_si512((const __m512i*)(src + src_stride)),
+                                                        _mm512_loadu_si512((const __m512i*)(src + src_stride + 1)));
+                MERGE_WITH_SRC_VNNI(src_reg, next);
                 FILTER_SRC_VNNI(filter);
                 CALC_SUM_SSE_VNNI;
             }
@@ -347,7 +423,20 @@ static INLINE unsigned int svt_aom_sub_pixel_variance64xh_avx512vnni(const uint8
     } else {
         const __m512i xfilter = load_bilinear_filter_512(x_offset);
         if (y_offset == 0) {
-            for (int i = 0; i < height; i++, src += src_stride, dst += dst_stride) {
+            int i = 0;
+            for (; i + 1 < height; i += 2, src += 2 * src_stride, dst += 2 * dst_stride) {
+                __m512i src_reg = _mm512_loadu_si512((const __m512i*)src);
+                __m512i dst_reg = _mm512_loadu_si512((const __m512i*)dst);
+                MERGE_WITH_SRC_VNNI(src_reg, _mm512_loadu_si512((const __m512i*)(src + 1)));
+                FILTER_SRC_VNNI(xfilter);
+                CALC_SUM_SSE_VNNI;
+                src_reg = _mm512_loadu_si512((const __m512i*)(src + src_stride));
+                dst_reg = _mm512_loadu_si512((const __m512i*)(dst + dst_stride));
+                MERGE_WITH_SRC_VNNI(src_reg, _mm512_loadu_si512((const __m512i*)(src + src_stride + 1)));
+                FILTER_SRC_VNNI(xfilter);
+                CALC_SUM_SSE_VNNI;
+            }
+            if (i < height) {
                 const __m512i src_reg = _mm512_loadu_si512((const __m512i*)src);
                 const __m512i dst_reg = _mm512_loadu_si512((const __m512i*)dst);
                 MERGE_WITH_SRC_VNNI(src_reg, _mm512_loadu_si512((const __m512i*)(src + 1)));
@@ -359,15 +448,32 @@ static INLINE unsigned int svt_aom_sub_pixel_variance64xh_avx512vnni(const uint8
                                                       _mm512_loadu_si512((const __m512i*)(src + 1)),
                                                       xfilter,
                                                       pw8);
-            for (int i = 0; i < height; i++, dst += dst_stride) {
-                src += src_stride;
+            int     i        = 0;
+            for (; i + 1 < height; i += 2, src += 2 * src_stride, dst += 2 * dst_stride) {
+                const __m512i sr0 = subpix_filter_rows_512(_mm512_loadu_si512((const __m512i*)(src + src_stride)),
+                                                           _mm512_loadu_si512((const __m512i*)(src + src_stride + 1)),
+                                                           xfilter,
+                                                           pw8);
+                const __m512i sr1 =
+                    subpix_filter_rows_512(_mm512_loadu_si512((const __m512i*)(src + 2 * src_stride)),
+                                           _mm512_loadu_si512((const __m512i*)(src + 2 * src_stride + 1)),
+                                           xfilter,
+                                           pw8);
+                __m512i dst_reg = _mm512_loadu_si512((const __m512i*)dst);
+                MERGE_WITH_SRC_VNNI(_mm512_avg_epu8(src_pack, sr0), zero_reg);
+                CALC_SUM_SSE_VNNI;
+                dst_reg = _mm512_loadu_si512((const __m512i*)(dst + dst_stride));
+                MERGE_WITH_SRC_VNNI(_mm512_avg_epu8(sr0, sr1), zero_reg);
+                src_pack = sr1;
+                CALC_SUM_SSE_VNNI;
+            }
+            if (i < height) {
                 const __m512i dst_reg = _mm512_loadu_si512((const __m512i*)dst);
-                const __m512i sr      = subpix_filter_rows_512(_mm512_loadu_si512((const __m512i*)src),
-                                                               _mm512_loadu_si512((const __m512i*)(src + 1)),
-                                                               xfilter,
-                                                               pw8);
+                const __m512i sr  = subpix_filter_rows_512(_mm512_loadu_si512((const __m512i*)(src + src_stride)),
+                                                           _mm512_loadu_si512((const __m512i*)(src + src_stride + 1)),
+                                                           xfilter,
+                                                           pw8);
                 MERGE_WITH_SRC_VNNI(_mm512_avg_epu8(src_pack, sr), zero_reg);
-                src_pack = sr;
                 CALC_SUM_SSE_VNNI;
             }
         } else {
@@ -376,15 +482,34 @@ static INLINE unsigned int svt_aom_sub_pixel_variance64xh_avx512vnni(const uint8
                                                             _mm512_loadu_si512((const __m512i*)(src + 1)),
                                                             xfilter,
                                                             pw8);
-            for (int i = 0; i < height; i++, dst += dst_stride) {
-                src += src_stride;
+            int           i        = 0;
+            for (; i + 1 < height; i += 2, src += 2 * src_stride, dst += 2 * dst_stride) {
+                const __m512i sr0 = subpix_filter_rows_512(_mm512_loadu_si512((const __m512i*)(src + src_stride)),
+                                                           _mm512_loadu_si512((const __m512i*)(src + src_stride + 1)),
+                                                           xfilter,
+                                                           pw8);
+                const __m512i sr1 =
+                    subpix_filter_rows_512(_mm512_loadu_si512((const __m512i*)(src + 2 * src_stride)),
+                                           _mm512_loadu_si512((const __m512i*)(src + 2 * src_stride + 1)),
+                                           xfilter,
+                                           pw8);
+                __m512i dst_reg = _mm512_loadu_si512((const __m512i*)dst);
+                MERGE_WITH_SRC_VNNI(src_pack, sr0);
+                FILTER_SRC_VNNI(yfilter);
+                CALC_SUM_SSE_VNNI;
+                dst_reg = _mm512_loadu_si512((const __m512i*)(dst + dst_stride));
+                MERGE_WITH_SRC_VNNI(sr0, sr1);
+                src_pack = sr1;
+                FILTER_SRC_VNNI(yfilter);
+                CALC_SUM_SSE_VNNI;
+            }
+            if (i < height) {
                 const __m512i dst_reg = _mm512_loadu_si512((const __m512i*)dst);
-                const __m512i sr      = subpix_filter_rows_512(_mm512_loadu_si512((const __m512i*)src),
-                                                               _mm512_loadu_si512((const __m512i*)(src + 1)),
-                                                               xfilter,
-                                                               pw8);
+                const __m512i sr  = subpix_filter_rows_512(_mm512_loadu_si512((const __m512i*)(src + src_stride)),
+                                                           _mm512_loadu_si512((const __m512i*)(src + src_stride + 1)),
+                                                           xfilter,
+                                                           pw8);
                 MERGE_WITH_SRC_VNNI(src_pack, sr);
-                src_pack = sr;
                 FILTER_SRC_VNNI(yfilter);
                 CALC_SUM_SSE_VNNI;
             }

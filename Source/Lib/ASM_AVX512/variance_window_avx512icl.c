@@ -30,6 +30,23 @@ static INLINE uint32_t window_var_raw(int64_t ss, int64_t ss2, int64_t sr, int64
     return sse - (uint32_t)((sum * sum) >> bits);
 }
 
+// Transpose-add horizontal reductions: pure 1-uop vpaddd/vpunpck* (zero slow 3-uop vphaddd).
+static INLINE __m128i hsum4_epi32_128(__m128i a, __m128i b, __m128i c, __m128i d) {
+    const __m128i ab_lo = _mm_unpacklo_epi32(a, b);
+    const __m128i ab_hi = _mm_unpackhi_epi32(a, b);
+    const __m128i cd_lo = _mm_unpacklo_epi32(c, d);
+    const __m128i cd_hi = _mm_unpackhi_epi32(c, d);
+    const __m128i ab    = _mm_add_epi32(ab_lo, ab_hi);
+    const __m128i cd    = _mm_add_epi32(cd_lo, cd_hi);
+    return _mm_add_epi32(_mm_unpacklo_epi64(ab, cd), _mm_unpackhi_epi64(ab, cd));
+}
+
+static INLINE uint32_t hsum_epi32_128(__m128i a) {
+    a = _mm_add_epi32(a, _mm_shuffle_epi32(a, _MM_SHUFFLE(1, 0, 3, 2)));
+    a = _mm_add_epi32(a, _mm_shuffle_epi32(a, _MM_SHUFFLE(2, 3, 0, 1)));
+    return (uint32_t)_mm_cvtsi128_si32(a);
+}
+
 // [sum(a), sum(b), sum(c), sum(c)]
 static INLINE __m128i hsum3_epi32(__m512i a, __m512i b, __m512i c) {
     const __m256i a8 = _mm256_add_epi32(_mm512_castsi512_si256(a), _mm512_extracti64x4_epi64(a, 1));
@@ -38,7 +55,7 @@ static INLINE __m128i hsum3_epi32(__m512i a, __m512i b, __m512i c) {
     const __m128i a4 = _mm_add_epi32(_mm256_castsi256_si128(a8), _mm256_extracti128_si256(a8, 1));
     const __m128i b4 = _mm_add_epi32(_mm256_castsi256_si128(b8), _mm256_extracti128_si256(b8, 1));
     const __m128i c4 = _mm_add_epi32(_mm256_castsi256_si128(c8), _mm256_extracti128_si256(c8, 1));
-    return _mm_hadd_epi32(_mm_hadd_epi32(a4, b4), _mm_hadd_epi32(c4, c4));
+    return hsum4_epi32_128(a4, b4, c4, c4);
 }
 
 static INLINE __m128i hsum4_epi32(__m512i a, __m512i b, __m512i c, __m512i d) {
@@ -50,15 +67,12 @@ static INLINE __m128i hsum4_epi32(__m512i a, __m512i b, __m512i c, __m512i d) {
     const __m128i b4 = _mm_add_epi32(_mm256_castsi256_si128(b8), _mm256_extracti128_si256(b8, 1));
     const __m128i c4 = _mm_add_epi32(_mm256_castsi256_si128(c8), _mm256_extracti128_si256(c8, 1));
     const __m128i d4 = _mm_add_epi32(_mm256_castsi256_si128(d8), _mm256_extracti128_si256(d8, 1));
-    return _mm_hadd_epi32(_mm_hadd_epi32(a4, b4), _mm_hadd_epi32(c4, d4));
+    return hsum4_epi32_128(a4, b4, c4, d4);
 }
 
 static INLINE uint32_t hsum_epi32(__m512i a) {
     const __m256i a8 = _mm256_add_epi32(_mm512_castsi512_si256(a), _mm512_extracti64x4_epi64(a, 1));
-    __m128i       a4 = _mm_add_epi32(_mm256_castsi256_si128(a8), _mm256_extracti128_si256(a8, 1));
-    a4               = _mm_hadd_epi32(a4, a4);
-    a4               = _mm_hadd_epi32(a4, a4);
-    return (uint32_t)_mm_cvtsi128_si32(a4);
+    return hsum_epi32_128(_mm_add_epi32(_mm256_castsi256_si128(a8), _mm256_extracti128_si256(a8, 1)));
 }
 
 static INLINE __m128i hsum4_epi32_256(__m256i a, __m256i b, __m256i c, __m256i d) {
@@ -66,24 +80,11 @@ static INLINE __m128i hsum4_epi32_256(__m256i a, __m256i b, __m256i c, __m256i d
     const __m128i b4 = _mm_add_epi32(_mm256_castsi256_si128(b), _mm256_extracti128_si256(b, 1));
     const __m128i c4 = _mm_add_epi32(_mm256_castsi256_si128(c), _mm256_extracti128_si256(c, 1));
     const __m128i d4 = _mm_add_epi32(_mm256_castsi256_si128(d), _mm256_extracti128_si256(d, 1));
-    return _mm_hadd_epi32(_mm_hadd_epi32(a4, b4), _mm_hadd_epi32(c4, d4));
+    return hsum4_epi32_128(a4, b4, c4, d4);
 }
 
 static INLINE uint32_t hsum_epi32_256(__m256i a) {
-    __m128i a4 = _mm_add_epi32(_mm256_castsi256_si128(a), _mm256_extracti128_si256(a, 1));
-    a4         = _mm_hadd_epi32(a4, a4);
-    a4         = _mm_hadd_epi32(a4, a4);
-    return (uint32_t)_mm_cvtsi128_si32(a4);
-}
-
-static INLINE __m128i hsum4_epi32_128(__m128i a, __m128i b, __m128i c, __m128i d) {
-    return _mm_hadd_epi32(_mm_hadd_epi32(a, b), _mm_hadd_epi32(c, d));
-}
-
-static INLINE uint32_t hsum_epi32_128(__m128i a) {
-    a = _mm_hadd_epi32(a, a);
-    a = _mm_hadd_epi32(a, a);
-    return (uint32_t)_mm_cvtsi128_si32(a);
+    return hsum_epi32_128(_mm_add_epi32(_mm256_castsi256_si128(a), _mm256_extracti128_si256(a, 1)));
 }
 
 // 64 bytes of a bw-wide block: 1 row (bw 64), 2 rows (bw 32) or 4 rows (bw 16)

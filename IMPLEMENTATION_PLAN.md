@@ -2731,6 +2731,41 @@ Overall takeaway: **`LTO=ON`** gives **2.7–3.8% faster** consistently across b
   - **FPS:** `28.532 → 31.848` (**111.62%** of baseline, **11.62% faster**; peak `32.021 fps` — new all-time 8-bit FPS % record)
   - **User CPU:** `57.37 → 50.52s` (**88.06%** of baseline, **13.56% faster**, **`6.85s` saved** — new all-time 8-bit user CPU record)
 
+---
+
+## 78. `h_v2.53` — `src_var` Transpose-Add Reductions & `sub_pixel_variance64xh` 2× Unroll
+
+### Workflow Rules Locked In
+- **Gate with `SIGPROF` first:** `Build → 10s SIGPROF → trim/revert noise/flat edits → 10-bit SHA-256 → 10-bit 15W bench → commit`.
+- **10-bit only** for routine SHA-256 verification and 15W benchmarking (8-bit reserved for targeted regression checks or release builds).
+
+### Screening of Top 9 Symbols (`sym_h_v252_10b.txt` → initial `h_v2.53` 10s `SIGPROF`)
+- **Kept (clear wins):**
+  - `svt_aom_src_var_avx512icl` (`1.37% → 1.27%`, `0.10 pp` lower share): replaced 3-uop `_mm_hadd_epi32` (`vphaddd`) horizontal reductions with 1-uop transpose-add / `vpshufd`+`vpaddd` (`vphaddd = 0`).
+  - `svt_aom_sub_pixel_variance64xh_avx512vnni` (`1.49% → 1.41%`, `0.08 pp` lower share): 2×-unrolled all 9 row loops (`dec edx` was `56` samples).
+- **Reverted (flat/noise):**
+  - `svt_cdef_filter_block_8xn_16_avx512` (`1.65% → 1.62%`, doubled size to `1,355` insns with `51` red-zone refs).
+  - `update_coeff_eob_loop_2d_nz_noqm` (`1.87% → 1.84%`), `md_stage_0` (`1.50% → 1.50%`), `setup_ref_mv_list` (`1.65% → 1.68%`), `md_encode_block` (`1.62% → 1.67%`).
+- **Left untouched:** `#1` `svt_enc_msb_pack2d_avx2_intrin_al` (previously reverted bandwidth-bound), `#3` `hor_6tap` (`filter_ptr` load latency), `#9` `16x16_N4_sub_dct` (`405` insns, `0` spills, single `64 B` stores).
+
+### Changes Kept
+1. **`Source/Lib/ASM_AVX512/variance_window_avx512icl.c`:**
+   - Replaced `_mm_hadd_epi32` in `hsum4_epi32_128` / `hsum_epi32_128` (and delegated `hsum3_epi32`, `hsum4_epi32`, `hsum_epi32`, `hsum4_epi32_256`, `hsum_epi32_256`) with 1-uop `unpacklo/hi` + `add` and `shuffle` + `add` (`vphaddd = 0`).
+2. **`Source/Lib/ASM_AVX512/variance_avx512icl.c`:**
+   - 2×-unrolled all 9 loops in `svt_aom_sub_pixel_variance64xh_avx512vnni` with 1-row tails.
+3. **`Source/API/EbSvtAv1Enc.h`:** bumped `SVT_AV1_HYBRID_VERSION` to `"h_v2.53"`.
+
+### `SIGPROF`, Verification & 15W 10-bit Interleaved Benchmark
+- **`SIGPROF` (`sym_h_v252_10b.txt → sym_h_v253_10b.txt`, `60,370 → 57,909` total, `95.92%` of `h_v2.52`):**
+  - `svt_aom_sub_pixel_variance64xh_avx512vnni`: **`899 (1.49%) → 798 (1.38%)`** (**`88.8%` of `h_v2.52`**, `0.11 pp` lower share).
+  - `svt_aom_src_var_avx512icl`: **`825 (1.37%) → 735 (1.27%)`** (**`89.1%` of `h_v2.52`**, `0.10 pp` lower share).
+  - **Combined target total:** **`1,724 (2.86%) → 1,533 (2.65%)`** (**`88.9%` of `h_v2.52`**, `191` fewer samples, `0.21 pp` lower share).
+- **Bit-exact SHA-256 (10-bit):** **4/4 PASS** with all 4 hybrid flags enabled (`H_10s` CRF 24/32/36 and `testsrc2` CRF 34).
+- **10-bit `h_v2.53_10b` (`H_10s.y4m`, Preset 5, CRF 34, `--output-depth 10`, `WARMUP=2`, `RUNS=6`, 15W TDP):** `2320 → 2315 MHz`, `72.7 → 72.5°C`, **0 outliers**, **Bit-exact: YES** (`fd47462b023a6b38...`).
+  - **Wall:** `11.2750 → 9.9750s` (**88.47%** of baseline, **13.03% faster**; best round `9.92s` — first sub-10s 10-bit median!)
+  - **FPS:** `22.486 → 25.440` (**113.14%** of baseline, **13.14% faster**; peak `25.610 fps` — new all-time 10-bit FPS record!)
+  - **User CPU:** `71.66 → 62.56s` (**87.30%** of baseline, **14.55% faster**, **`9.10s` saved**; best round `62.25s`)
+
 
 
 
