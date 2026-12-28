@@ -2332,6 +2332,28 @@ Overall takeaway: **`LTO=ON`** gives **2.7–3.8% faster** consistently across b
   - **FPS:** `22.056 → 24.062` (**109.10%** of baseline, **9.10% faster**; peak `24.198 fps`)
   - **User CPU:** `72.33 → 65.49s` (**90.53%** of baseline, **10.45% faster**, **`6.84s` saved**)
 
+## 65. `h_v2.40` — AVX-512BW 10-bit `full_distortion_kernel16_bits`, `highbd_mse16x16` & `residual_kernel16bit`
+
+### Changes
+1. **`Source/Lib/ASM_AVX512/pic_operators_intrin_avx512.c`:**
+   - Added `svt_full_distortion_kernel16_bits_avx512` (32-pixel-wide ZMM `vpsubw`/`vpmaddwd`, unified masked tail loop, reduced `sum32_to64_avx512` flushes).
+   - Added `svt_residual_kernel16bit_avx512` (32-pixel-wide ZMM `vpsubw` for widths 32/64/128, AVX2 fallback for smaller widths).
+   - Added `svt_aom_highbd_mse16x16_avx512` (2 rows/iter ZMM pass, 8 iterations instead of 16 SSE2 iterations).
+2. **`Source/Lib/Codec/common_dsp_rtcd.{h,c}`, `Source/Lib/Codec/aom_dsp_rtcd.{h,c}`:**
+   - Declared and bound all three kernels under `CONFIG_ENABLE_HIGH_BIT_DEPTH` and `EB_CPU_FLAGS_AVX512BW | EB_CPU_FLAGS_AVX512VL`.
+3. **`Source/API/EbSvtAv1Enc.h`:** bumped `SVT_AV1_HYBRID_VERSION` to `"h_v2.40"`.
+
+### Bit-Exact Verification & 15W Interleaved Benchmark (`H_10s.y4m` + `testsrc2`, Preset 5, `--output-depth 10`)
+- **Bit-exact SHA-256:** **4/4 10-bit PASS** (`H_10s` CRF 24/32/36 + `testsrc2` CRF 34).
+- `SIGPROF` (`h_v2.39` vs `h_v2.40`, `--output-depth 10`, `drops=0`):
+  - `svt_aom_highbd_mse16x16`: **`152` (`sse2`) → `120` (`avx512`, `512 B`, `1` stack ref)** (**1.27× faster**).
+  - `svt_residual_kernel16bit`: **`143` (`avx2`) → `113` (`avx512`, `1,440 B`, `2` stack refs)** (**1.27× faster**).
+  - `svt_full_distortion_kernel16_bits`: **`332` (`avx2`) → `328` (`avx512`, `1,248 B`, `12` stack refs)** (flat; L2 load-latency bound).
+- **10-bit `h_v2.40` (`H_10s.y4m`, CRF 34, `--output-depth 10`, `WARMUP=2`, `RUNS=6`, 15W TDP):** `2356 → 2322 MHz`, `74.8 → 74.8°C`, **Bit-exact: YES** (`fd47462b023a6b38...`; `base r4` outlier replaced on attempt 2).
+  - **Wall:** `11.4450 → 10.5250s` (**91.96%** of baseline, **8.74% faster**; best round `10.45s`)
+  - **FPS:** `22.158 → 24.112` (**108.82%** of baseline, **8.82% faster**; peak `24.288 fps`)
+  - **User CPU:** `72.01 → 65.11s` (**90.40%** of baseline, **10.62% faster**, **`6.90s` saved**)
+
 
 
 

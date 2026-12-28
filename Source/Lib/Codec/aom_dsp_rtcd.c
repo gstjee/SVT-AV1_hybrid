@@ -238,6 +238,7 @@ void svt_aom_enable_avx512_tx_opt(EbCpuFlags flags) {
 #if CONFIG_ENABLE_HIGH_BIT_DEPTH
         svt_aom_highbd_quantize_b           = svt_aom_highbd_quantize_b_avx512;
         svt_av1_highbd_quantize_fp          = svt_av1_highbd_quantize_fp_avx512;
+        svt_aom_highbd_mse16x16             = svt_aom_highbd_mse16x16_avx512;
 #endif
         svt_av1_quantize_fp_32x32           = svt_av1_quantize_fp_32x32_avx512;
         svt_av1_quantize_fp_64x64           = svt_av1_quantize_fp_64x64_avx512;
