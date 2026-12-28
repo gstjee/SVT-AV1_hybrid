@@ -108,27 +108,30 @@ static INLINE int svt_estimated_pref_error(Mv this_mv, const SUBPEL_SEARCH_VAR_P
 // Estimates whether this_mv is better than best_mv. This function incorporates
 // both prediction error and residue into account. It is suffixed "fast" because
 // it uses bilinear filter to estimate the prediction. pre_mse: precomputed prediction error, or NULL.
-static AOM_FORCE_INLINE unsigned int check_better_fast_in_range(Mv this_mv, Mv* best_mv,
-                                                                const SUBPEL_SEARCH_VAR_PARAMS* var_params,
-                                                                const svt_mv_cost_param*        mv_cost_params,
-                                                                unsigned int* besterr, int* distortion,
-                                                                const uint32_t* pre_mse) {
+static INLINE unsigned int check_better_fast_in_range(Mv this_mv, Mv* best_mv,
+                                                      const SUBPEL_SEARCH_VAR_PARAMS* var_params,
+                                                      const svt_mv_cost_param* mv_cost_params, unsigned int* besterr,
+                                                      int* distortion, const uint32_t* pre_mse) {
     unsigned int cost;
     int          thismse;
     cost = svt_aom_fp_mv_err_cost(this_mv, mv_cost_params);
     if (mv_cost_params->mv_cost_type == MV_COST_OPT) {
-        int64_t bestcost = *distortion + cost;
-        if (bestcost > (((int64_t)*besterr * (int64_t)mv_cost_params->early_exit_th) / 1000)) {
+        const uint64_t bestcost = (uint32_t)(*distortion + cost);
+        if (__builtin_expect(mv_cost_params->early_exit_th >= 0, 1)) {
+            if (bestcost * 1000u > (uint64_t)*besterr * (uint64_t)(uint32_t)mv_cost_params->early_exit_th) {
+                return (uint32_t)bestcost;
+            }
+        } else if ((int64_t)bestcost > (((int64_t)*besterr * (int64_t)mv_cost_params->early_exit_th) / 1000)) {
             return (uint32_t)bestcost;
         }
     }
     thismse = pre_mse ? (int)*pre_mse : svt_estimated_pref_error(this_mv, var_params);
     cost += thismse;
-    uint64_t biased_cost = cost;
-    if (var_params->bias_fp && best_mv->x % 8 == 0 && best_mv->y % 8 == 0) {
-        biased_cost = ((uint64_t)cost * var_params->bias_fp) / 100;
-    }
-    if (biased_cost < *besterr) {
+    const int use_bias = var_params->bias_fp > 0 && !((best_mv->x | best_mv->y) & 7);
+    const int is_better = use_bias
+        ? ((uint64_t)cost * (uint64_t)(uint32_t)var_params->bias_fp < (uint64_t)*besterr * 100u)
+        : (cost < *besterr);
+    if (is_better) {
         *besterr    = cost;
         *best_mv    = this_mv;
         *distortion = thismse;
@@ -158,11 +161,11 @@ static AOM_FORCE_INLINE unsigned int svt_check_better(MacroBlockD* xd, const str
         thismse = svt_upsampled_pref_error(xd, cm, this_mv, var_params);
         cost    = svt_aom_fp_mv_err_cost(this_mv, mv_cost_params);
         cost += thismse;
-        uint64_t biased_cost = cost;
-        if (var_params->bias_fp && best_mv->x % 8 == 0 && best_mv->y % 8 == 0) {
-            biased_cost = ((uint64_t)cost * var_params->bias_fp) / 100;
-        }
-        if (biased_cost < *besterr) {
+        const int use_bias  = var_params->bias_fp > 0 && !((best_mv->x | best_mv->y) & 7);
+        const int is_better = use_bias
+            ? ((uint64_t)cost * (uint64_t)(uint32_t)var_params->bias_fp < (uint64_t)*besterr * 100u)
+            : (cost < *besterr);
+        if (is_better) {
             *besterr = cost;
             *best_mv = this_mv;
         }
@@ -257,11 +260,10 @@ static unsigned int svt_upsampled_setup_center_error(const Mv bestmv, const SUBP
 // Searches the four cardinal direction for a better mv, then follows up with a
 // search in the best quadrant. This uses bilinear filter to speed up the
 // calculation.
-static AOM_FORCE_INLINE Mv first_level_check_fast(const Mv this_mv, Mv* best_mv, int hstep,
-                                                  const SubpelMvLimits*           mv_limits,
-                                                  const SUBPEL_SEARCH_VAR_PARAMS* var_params,
-                                                  const svt_mv_cost_param* mv_cost_params, unsigned int* besterr,
-                                                  unsigned int orgerr, int* distortion) {
+static INLINE Mv first_level_check_fast(const Mv this_mv, Mv* best_mv, int hstep,
+                                        const SubpelMvLimits* mv_limits, const SUBPEL_SEARCH_VAR_PARAMS* var_params,
+                                        const svt_mv_cost_param* mv_cost_params, unsigned int* besterr,
+                                        unsigned int orgerr, int* distortion) {
     // Check the four cardinal directions
     const Mv     left_mv   = {{this_mv.x - hstep, this_mv.y}};
     const Mv     right_mv  = {{this_mv.x + hstep, this_mv.y}};
@@ -272,10 +274,9 @@ static AOM_FORCE_INLINE Mv first_level_check_fast(const Mv this_mv, Mv* best_mv,
     const int w = var_params->w;
     const int h = var_params->h;
     // Half-pel cross around a full-pel centre: all four bilinear errors in one pass
-    if (svt_aom_use_avx512 && hstep == 4 && !(this_mv.x & 7) && !(this_mv.y & 7) && (w == 16 || w == 32 || w == 64) &&
-        h >= 8 && h <= 64 && svt_av1_is_subpelmv_in_range(mv_limits, left_mv) &&
-        svt_av1_is_subpelmv_in_range(mv_limits, right_mv) && svt_av1_is_subpelmv_in_range(mv_limits, top_mv) &&
-        svt_av1_is_subpelmv_in_range(mv_limits, bottom_mv)) {
+    if (svt_aom_use_avx512 && hstep == 4 && !((this_mv.x | this_mv.y) & 7) && (w == 16 || w == 32 || w == 64) &&
+        h >= 8 && h <= 64 && this_mv.x - 4 >= mv_limits->col_min && this_mv.x + 4 <= mv_limits->col_max &&
+        this_mv.y - 4 >= mv_limits->row_min && this_mv.y + 4 <= mv_limits->row_max) {
         const MSBuffers* ms_buffers = &var_params->ms_buffers;
         uint32_t         var[4], sse[4];
         svt_aom_sub_pixel_variance_cross_half(svt_get_buf_from_mv(ms_buffers->ref, this_mv),
@@ -312,7 +313,7 @@ static AOM_FORCE_INLINE Mv first_level_check_fast(const Mv this_mv, Mv* best_mv,
 
 // Performs a following up search after first_level_check_fast is called. This
 // performs two extra chess pattern searches in the best quadrant.
-static AOM_FORCE_INLINE void second_level_check_fast(const Mv this_mv, const Mv diag_step, Mv* best_mv, int hstep,
+static INLINE void second_level_check_fast(const Mv this_mv, const Mv diag_step, Mv* best_mv, int hstep,
                                                      const SubpelMvLimits*           mv_limits,
                                                      const SUBPEL_SEARCH_VAR_PARAMS* var_params,
                                                      const svt_mv_cost_param* mv_cost_params, unsigned int* besterr,
@@ -358,7 +359,7 @@ static AOM_FORCE_INLINE void second_level_check_fast(const Mv this_mv, const Mv 
 // Combines first level check and second level check when applicable. This first
 // searches the four cardinal directions, and perform several
 // diagonal/chess-pattern searches in the best quadrant.
-static AOM_FORCE_INLINE void two_level_checks_fast(const Mv this_mv, Mv* best_mv, int hstep,
+static INLINE void two_level_checks_fast(const Mv this_mv, Mv* best_mv, int hstep,
                                                    const SubpelMvLimits*           mv_limits,
                                                    const SUBPEL_SEARCH_VAR_PARAMS* var_params,
                                                    const svt_mv_cost_param* mv_cost_params, unsigned int* besterr,

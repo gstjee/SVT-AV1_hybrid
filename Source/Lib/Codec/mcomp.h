@@ -130,9 +130,17 @@ static INLINE int svt_av1_is_subpelmv_in_range(const SubpelMvLimits* mv_limits, 
 // JOINT_MV, and comp_cost covers the cost of transmitting the actual motion
 // vector.
 static INLINE int svt_mv_cost(const Mv mv, const int* joint_cost, const int* const comp_cost[2]) {
-    // The y-component (row component) of the MV is coded first, so the cost is in the 0th idx
-    return joint_cost[svt_av1_get_mv_joint(mv)] + comp_cost[0][CLIP3(MV_LOW, MV_UPP, mv.y)] +
-        comp_cost[1][CLIP3(MV_LOW, MV_UPP, mv.x)];
+    // The y-component (row component) of the MV is coded first, so the cost is in the 0th idx.
+    // Single unsigned range check marks the out-of-range clamp cold to avoid inverted taken jumps.
+    int y = mv.y;
+    int x = mv.x;
+    if (__builtin_expect((unsigned)(y - MV_LOW) > (unsigned)(MV_UPP - MV_LOW), 0)) {
+        y = y < MV_LOW ? MV_LOW : MV_UPP;
+    }
+    if (__builtin_expect((unsigned)(x - MV_LOW) > (unsigned)(MV_UPP - MV_LOW), 0)) {
+        x = x < MV_LOW ? MV_LOW : MV_UPP;
+    }
+    return joint_cost[svt_av1_get_mv_joint(mv)] + comp_cost[0][y] + comp_cost[1][x];
 }
 
 #define PIXEL_TRANSFORM_ERROR_SCALE 4

@@ -2652,37 +2652,46 @@ static void construct_me_candidate_array_mrp_off(PictureParentControlSet* pcs, M
 
     // Set the count to 1 for all PUs using memset, which is faster than setting at the end of each loop.  The count will only need
     // to be updated if both reference frames are allowed.
-    uint8_t number_of_pus = pcs->enable_me_16x16
-        ? pcs->enable_me_8x8 ? pcs->max_number_of_pus_per_sb : MAX_SB64_PU_COUNT_NO_8X8
+    MotionEstimationData* const pa_me_data    = pcs->pa_me_data;
+    MeSbResults* const          me_results    = pa_me_data->me_results[sb_index];
+    MeCandidate* const          cand_base     = me_results->me_candidate_array;
+    Mv* const                   mv_base       = me_results->me_mv_array;
+    uint8_t* const              cand_cnt_base = me_results->total_me_candidate_index;
+    const uint32_t              max_cand      = pa_me_data->max_cand;
+    const uint32_t              max_refs      = pa_me_data->max_refs;
+    const uint32_t              max_l0        = pa_me_data->max_l0;
+    const uint8_t               max_pus       = pcs->max_number_of_pus_per_sb;
+    const uint8_t               enable_16x16  = pcs->enable_me_16x16;
+    const uint8_t               enable_8x8    = pcs->enable_me_8x8;
+    const uint32_t* const       sad_l0        = me_ctx->p_sb_best_sad[REF_LIST_0][ref_pic_idx];
+    const uint32_t* const       sad_l1        = me_ctx->p_sb_best_sad[REF_LIST_1][ref_pic_idx];
+    const uint32_t* const       mv_l0         = me_ctx->p_sb_best_mv[REF_LIST_0][ref_pic_idx];
+    const uint32_t* const       mv_l1         = me_ctx->p_sb_best_mv[REF_LIST_1][ref_pic_idx];
+    uint8_t                     number_of_pus = enable_16x16
+        ? (enable_8x8 ? max_pus : MAX_SB64_PU_COUNT_NO_8X8)
         : MAX_SB64_PU_COUNT_WO_16X16;
-    memset(pcs->pa_me_data->me_results[sb_index]->total_me_candidate_index, 1, number_of_pus);
+    memset(cand_cnt_base, 1, number_of_pus);
 
-    for (uint8_t n_idx = 0; n_idx < pcs->max_number_of_pus_per_sb; ++n_idx) {
+    for (uint8_t n_idx = 0; n_idx < max_pus; ++n_idx) {
         const uint8_t pu_index       = z_to_raster[n_idx];
         uint8_t       me_cand_offset = 0;
 
-        uint8_t      use_me_pu          = pcs->enable_me_16x16 ? pcs->enable_me_8x8 || n_idx < MAX_SB64_PU_COUNT_NO_8X8
-                                                               : n_idx < MAX_SB64_PU_COUNT_WO_16X16;
-        MeCandidate* me_candidate_array = NULL;
-        if (use_me_pu) {
-            me_candidate_array =
-                &pcs->pa_me_data->me_results[sb_index]->me_candidate_array[pu_index * pcs->pa_me_data->max_cand];
-        }
-        uint8_t        blk_do_ref[MAX_NUM_OF_REF_PIC_LIST] = {blk_do_ref_org[REF_LIST_0], blk_do_ref_org[REF_LIST_1]};
-        const uint32_t best_me_dist                        = blk_do_ref_org[REF_LIST_0] && blk_do_ref_org[REF_LIST_1]
-            ? MIN(me_ctx->p_sb_best_sad[REF_LIST_0][ref_pic_idx][n_idx],
-                  me_ctx->p_sb_best_sad[REF_LIST_1][ref_pic_idx][n_idx])
-            : blk_do_ref_org[REF_LIST_0] ? me_ctx->p_sb_best_sad[REF_LIST_0][ref_pic_idx][n_idx]
-                                         : me_ctx->p_sb_best_sad[REF_LIST_1][ref_pic_idx][n_idx];
+        const uint8_t use_me_pu          = enable_16x16 ? (enable_8x8 || n_idx < MAX_SB64_PU_COUNT_NO_8X8)
+                                                        : (n_idx < MAX_SB64_PU_COUNT_WO_16X16);
+        MeCandidate*  me_candidate_array = use_me_pu ? &cand_base[pu_index * max_cand] : NULL;
+        Mv* const     pu_mv_base         = &mv_base[pu_index * max_refs];
+        uint8_t       blk_do_ref[MAX_NUM_OF_REF_PIC_LIST] = {blk_do_ref_org[REF_LIST_0], blk_do_ref_org[REF_LIST_1]};
+        const uint32_t s0                                 = sad_l0[n_idx];
+        const uint32_t s1                                 = sad_l1[n_idx];
+        const uint32_t best_me_dist                       = blk_do_ref_org[REF_LIST_0] && blk_do_ref_org[REF_LIST_1]
+            ? MIN(s0, s1)
+            : (blk_do_ref_org[REF_LIST_0] ? s0 : s1);
 
         me_ctx->me_distortion[pu_index] = best_me_dist;
         int8_t min_dist_list            = -1;
         // If both refs have a candidate, use only the best one for unipred
         if (me_ctx->use_best_unipred_cand_only && blk_do_ref[REF_LIST_0] && blk_do_ref[REF_LIST_1]) {
-            min_dist_list = me_ctx->p_sb_best_sad[REF_LIST_0][ref_pic_idx][n_idx] <
-                    me_ctx->p_sb_best_sad[REF_LIST_1][ref_pic_idx][n_idx]
-                ? 0
-                : 1;
+            min_dist_list = s0 < s1 ? 0 : 1;
         }
         // Unipred candidates
         for (int list_index = REF_LIST_0;
@@ -2694,9 +2703,8 @@ static void construct_me_candidate_array_mrp_off(PictureParentControlSet* pcs, M
             }
 
             if (me_prune_th > 0) {
-                uint32_t current_to_best_dist_distance = (me_ctx->p_sb_best_sad[list_index][ref_pic_idx][n_idx] -
-                                                          best_me_dist) *
-                    100;
+                const uint32_t cur_sad = list_index ? s1 : s0;
+                uint32_t       current_to_best_dist_distance = (cur_sad - best_me_dist) * 100;
                 if (current_to_best_dist_distance > (best_me_dist * me_prune_th)) {
                     blk_do_ref[list_index] = 0;
                     continue;
@@ -2705,24 +2713,20 @@ static void construct_me_candidate_array_mrp_off(PictureParentControlSet* pcs, M
             if (min_dist_list != -1 && min_dist_list != list_index) {
                 // Need to save the MV in case bipred is injected
                 if (use_me_pu) {
-                    pcs->pa_me_data->me_results[sb_index]
-                        ->me_mv_array[pu_index * pcs->pa_me_data->max_refs +
-                                      (list_index ? pcs->pa_me_data->max_l0 : 0) + ref_pic_idx]
-                        .as_int = me_ctx->p_sb_best_mv[list_index][ref_pic_idx][n_idx];
+                    pu_mv_base[(list_index ? max_l0 : 0) + ref_pic_idx].as_int = list_index ? mv_l1[n_idx]
+                                                                                            : mv_l0[n_idx];
                 }
                 continue;
             }
             if (use_me_pu) {
-                me_candidate_array[me_cand_offset].direction  = list_index;
-                me_candidate_array[me_cand_offset].ref_idx_l0 = ref_pic_idx;
-                me_candidate_array[me_cand_offset].ref_idx_l1 = ref_pic_idx;
-                me_candidate_array[me_cand_offset].ref0_list  = list_index == 0 ? list_index : 24;
-                me_candidate_array[me_cand_offset].ref1_list  = list_index == 1 ? list_index : 24;
+                MeCandidate* const cand = &me_candidate_array[me_cand_offset];
+                cand->direction         = list_index;
+                cand->ref_idx_l0        = ref_pic_idx;
+                cand->ref_idx_l1        = ref_pic_idx;
+                cand->ref0_list         = list_index == 0 ? list_index : 24;
+                cand->ref1_list         = list_index == 1 ? list_index : 24;
 
-                pcs->pa_me_data->me_results[sb_index]
-                    ->me_mv_array[pu_index * pcs->pa_me_data->max_refs + (list_index ? pcs->pa_me_data->max_l0 : 0) +
-                                  ref_pic_idx]
-                    .as_int = me_ctx->p_sb_best_mv[list_index][ref_pic_idx][n_idx];
+                pu_mv_base[(list_index ? max_l0 : 0) + ref_pic_idx].as_int = list_index ? mv_l1[n_idx] : mv_l0[n_idx];
             }
 
             me_cand_offset++;
@@ -2732,14 +2736,15 @@ static void construct_me_candidate_array_mrp_off(PictureParentControlSet* pcs, M
         if (blk_do_ref[REF_LIST_0] && blk_do_ref[REF_LIST_1] && use_me_pu) {
             // If get here, will have 3 candidates, since both unipred directions are valid
             assert(num_of_list_to_search == 2);
-            me_candidate_array[me_cand_offset].direction  = BI_PRED;
-            me_candidate_array[me_cand_offset].ref_idx_l0 = ref_pic_idx;
-            me_candidate_array[me_cand_offset].ref_idx_l1 = ref_pic_idx;
-            me_candidate_array[me_cand_offset].ref0_list  = REFERENCE_PIC_LIST_0;
-            me_candidate_array[me_cand_offset].ref1_list  = REFERENCE_PIC_LIST_1;
+            MeCandidate* const cand = &me_candidate_array[me_cand_offset];
+            cand->direction         = BI_PRED;
+            cand->ref_idx_l0        = ref_pic_idx;
+            cand->ref_idx_l1        = ref_pic_idx;
+            cand->ref0_list         = REFERENCE_PIC_LIST_0;
+            cand->ref1_list         = REFERENCE_PIC_LIST_1;
 
             // store total me candidate count
-            pcs->pa_me_data->me_results[sb_index]->total_me_candidate_index[pu_index] = me_cand_offset + 1;
+            cand_cnt_base[pu_index] = me_cand_offset + 1;
         }
     }
 }
@@ -2787,34 +2792,45 @@ static void construct_me_candidate_array_single_ref(PictureParentControlSet* pcs
 
 static void construct_me_candidate_array(PictureParentControlSet* pcs, MeContext* me_ctx,
                                          uint32_t num_of_list_to_search, uint32_t sb_index) {
-    for (uint32_t n_idx = 0; n_idx < pcs->max_number_of_pus_per_sb; ++n_idx) {
-        uint8_t pu_index       = (n_idx > 4) ? z_to_raster[n_idx] : n_idx;
-        uint8_t me_cand_offset = 0;
+    MotionEstimationData* const pa_me_data    = pcs->pa_me_data;
+    MeSbResults* const          me_results    = pa_me_data->me_results[sb_index];
+    MeCandidate* const          cand_base     = me_results->me_candidate_array;
+    Mv* const                   mv_base       = me_results->me_mv_array;
+    uint8_t* const              cand_cnt_base = me_results->total_me_candidate_index;
+    const uint32_t              max_cand      = pa_me_data->max_cand;
+    const uint32_t              max_refs      = pa_me_data->max_refs;
+    const uint32_t              max_l0        = pa_me_data->max_l0;
+    const uint32_t              max_pus       = pcs->max_number_of_pus_per_sb;
+    const uint8_t               enable_16x16  = pcs->enable_me_16x16;
+    const uint8_t               enable_8x8    = pcs->enable_me_8x8;
+    const uint8_t               only_l_bwd    = pcs->scs->mrp_ctrls.only_l_bwd;
+    const uint8_t               num_l0        = me_ctx->num_of_ref_pic_to_search[REF_LIST_0];
+    const uint8_t               num_l1        = me_ctx->num_of_ref_pic_to_search[REF_LIST_1];
+    const uint32_t              me_prune_th   = me_ctx->prune_me_candidates_th; //to change to 32bit
 
-        uint8_t      use_me_pu          = pcs->enable_me_16x16 ? pcs->enable_me_8x8 || n_idx < MAX_SB64_PU_COUNT_NO_8X8
-                                                               : n_idx < MAX_SB64_PU_COUNT_WO_16X16;
-        MeCandidate* me_candidate_array = NULL;
-        if (use_me_pu) {
-            me_candidate_array =
-                &pcs->pa_me_data->me_results[sb_index]->me_candidate_array[pu_index * pcs->pa_me_data->max_cand];
-        }
-        uint8_t        blk_do_ref[MAX_NUM_OF_REF_PIC_LIST][MAX_REF_IDX];
-        uint32_t       current_to_best_dist_distance;
-        const uint32_t me_prune_th  = me_ctx->prune_me_candidates_th; //to change to 32bit
-        uint32_t       best_me_dist = (uint32_t)~0;
+    for (uint32_t n_idx = 0; n_idx < max_pus; ++n_idx) {
+        const uint8_t pu_index       = (n_idx > 4) ? z_to_raster[n_idx] : n_idx;
+        uint8_t       me_cand_offset = 0;
+
+        const uint8_t use_me_pu          = enable_16x16 ? (enable_8x8 || n_idx < MAX_SB64_PU_COUNT_NO_8X8)
+                                                        : (n_idx < MAX_SB64_PU_COUNT_WO_16X16);
+        MeCandidate*  me_candidate_array = use_me_pu ? &cand_base[pu_index * max_cand] : NULL;
+        Mv* const     pu_mv_base         = &mv_base[pu_index * max_refs];
+        uint8_t       blk_do_ref[MAX_NUM_OF_REF_PIC_LIST][MAX_REF_IDX];
+        uint32_t      current_to_best_dist_distance;
+        uint32_t      best_me_dist = (uint32_t)~0;
 
         // Determine the best ME distortion
         for (uint32_t list_index = REF_LIST_0; list_index < num_of_list_to_search; list_index++) {
-            const uint8_t num_of_ref_pic_to_search = me_ctx->num_of_ref_pic_to_search[list_index];
+            const uint8_t num_of_ref_pic_to_search = list_index ? num_l1 : num_l0;
             for (uint32_t ref_pic = 0; ref_pic < num_of_ref_pic_to_search; ref_pic++) {
                 blk_do_ref[list_index][ref_pic] = me_ctx->search_results[list_index][ref_pic].do_ref;
                 if (blk_do_ref[list_index][ref_pic] == 0) {
                     continue;
                 }
 
-                best_me_dist = me_ctx->p_sb_best_sad[list_index][ref_pic][n_idx] < best_me_dist
-                    ? me_ctx->p_sb_best_sad[list_index][ref_pic][n_idx]
-                    : best_me_dist;
+                const uint32_t cur_sad = me_ctx->p_sb_best_sad[list_index][ref_pic][n_idx];
+                best_me_dist           = cur_sad < best_me_dist ? cur_sad : best_me_dist;
             }
         }
 
@@ -2822,7 +2838,8 @@ static void construct_me_candidate_array(PictureParentControlSet* pcs, MeContext
         // Unipred candidates
         for (uint32_t list_index = REF_LIST_0; list_index < num_of_list_to_search && (use_me_pu || me_cand_offset == 0);
              ++list_index) {
-            const uint8_t num_of_ref_pic_to_search = me_ctx->num_of_ref_pic_to_search[list_index];
+            const uint8_t num_of_ref_pic_to_search = list_index ? num_l1 : num_l0;
+            const uint32_t list_mv_off             = list_index ? max_l0 : 0;
 
             for (uint32_t ref_pic_index = 0;
                  (ref_pic_index < num_of_ref_pic_to_search) && (use_me_pu || (me_cand_offset == 0));
@@ -2842,16 +2859,14 @@ static void construct_me_candidate_array(PictureParentControlSet* pcs, MeContext
                     }
                 }
                 if (use_me_pu) {
-                    me_candidate_array[me_cand_offset].direction  = list_index;
-                    me_candidate_array[me_cand_offset].ref_idx_l0 = ref_pic_index;
-                    me_candidate_array[me_cand_offset].ref_idx_l1 = ref_pic_index;
-                    me_candidate_array[me_cand_offset].ref0_list  = list_index == 0 ? list_index : 24;
-                    me_candidate_array[me_cand_offset].ref1_list  = list_index == 1 ? list_index : 24;
+                    MeCandidate* const cand = &me_candidate_array[me_cand_offset];
+                    cand->direction         = list_index;
+                    cand->ref_idx_l0        = ref_pic_index;
+                    cand->ref_idx_l1        = ref_pic_index;
+                    cand->ref0_list         = list_index == 0 ? list_index : 24;
+                    cand->ref1_list         = list_index == 1 ? list_index : 24;
 
-                    pcs->pa_me_data->me_results[sb_index]
-                        ->me_mv_array[pu_index * pcs->pa_me_data->max_refs +
-                                      (list_index ? pcs->pa_me_data->max_l0 : 0) + ref_pic_index]
-                        .as_int = me_ctx->p_sb_best_mv[list_index][ref_pic_index][n_idx];
+                    pu_mv_base[list_mv_off + ref_pic_index].as_int = me_ctx->p_sb_best_mv[list_index][ref_pic_index][n_idx];
                 }
                 me_cand_offset++;
             }
@@ -2862,60 +2877,59 @@ static void construct_me_candidate_array(PictureParentControlSet* pcs, MeContext
             // (LAST2,BWD), (LAST2,ALT), (LAST2,ALT2)
             // (LAST3,BWD), (LAST3,ALT), (LAST3,ALT2)
             // (GOLD ,BWD), (GOLD,ALT ), (GOLD,ALT2 )
-            for (uint32_t first_list_ref_pict_idx = 0;
-                 first_list_ref_pict_idx < me_ctx->num_of_ref_pic_to_search[REF_LIST_0];
-                 first_list_ref_pict_idx++) {
-                for (uint32_t second_list_ref_pict_idx = 0;
-                     second_list_ref_pict_idx < me_ctx->num_of_ref_pic_to_search[REF_LIST_1];
+            for (uint32_t first_list_ref_pict_idx = 0; first_list_ref_pict_idx < num_l0; first_list_ref_pict_idx++) {
+                if (!blk_do_ref[REF_LIST_0][first_list_ref_pict_idx]) {
+                    continue;
+                }
+                for (uint32_t second_list_ref_pict_idx = 0; second_list_ref_pict_idx < num_l1;
                      second_list_ref_pict_idx++) {
-                    if (pcs->scs->mrp_ctrls.only_l_bwd &&
-                        (first_list_ref_pict_idx > 0 || second_list_ref_pict_idx > 0)) {
+                    if (only_l_bwd && (first_list_ref_pict_idx > 0 || second_list_ref_pict_idx > 0)) {
                         continue;
                     }
-                    if (blk_do_ref[REF_LIST_0][first_list_ref_pict_idx] &&
-                        blk_do_ref[REF_LIST_1][second_list_ref_pict_idx]) {
-                        me_candidate_array[me_cand_offset].direction  = BI_PRED;
-                        me_candidate_array[me_cand_offset].ref_idx_l0 = first_list_ref_pict_idx;
-                        me_candidate_array[me_cand_offset].ref_idx_l1 = second_list_ref_pict_idx;
-                        me_candidate_array[me_cand_offset].ref0_list  = REFERENCE_PIC_LIST_0;
-                        me_candidate_array[me_cand_offset].ref1_list  = REFERENCE_PIC_LIST_1;
+                    if (blk_do_ref[REF_LIST_1][second_list_ref_pict_idx]) {
+                        MeCandidate* const cand = &me_candidate_array[me_cand_offset];
+                        cand->direction         = BI_PRED;
+                        cand->ref_idx_l0        = first_list_ref_pict_idx;
+                        cand->ref_idx_l1        = second_list_ref_pict_idx;
+                        cand->ref0_list         = REFERENCE_PIC_LIST_0;
+                        cand->ref1_list         = REFERENCE_PIC_LIST_1;
                         me_cand_offset++;
                     }
                 }
             }
-            if (!pcs->scs->mrp_ctrls.only_l_bwd) {
+            if (!only_l_bwd) {
                 // 2nd set of BIPRED cand: (LAST,LAST2) (LAST,LAST3) (LAST,GOLD)
-                for (uint32_t first_list_ref_pict_idx = 1;
-                     first_list_ref_pict_idx < me_ctx->num_of_ref_pic_to_search[REF_LIST_0];
-                     first_list_ref_pict_idx++) {
-                    if (blk_do_ref[REF_LIST_0][0] && blk_do_ref[REF_LIST_0][first_list_ref_pict_idx]) {
-                        me_candidate_array[me_cand_offset].direction  = BI_PRED;
-                        me_candidate_array[me_cand_offset].ref_idx_l0 = 0;
-                        me_candidate_array[me_cand_offset].ref_idx_l1 = first_list_ref_pict_idx;
-                        me_candidate_array[me_cand_offset].ref0_list  = REFERENCE_PIC_LIST_0;
-                        me_candidate_array[me_cand_offset].ref1_list  = REFERENCE_PIC_LIST_0;
-                        me_cand_offset++;
+                if (blk_do_ref[REF_LIST_0][0]) {
+                    for (uint32_t first_list_ref_pict_idx = 1; first_list_ref_pict_idx < num_l0;
+                         first_list_ref_pict_idx++) {
+                        if (blk_do_ref[REF_LIST_0][first_list_ref_pict_idx]) {
+                            MeCandidate* const cand = &me_candidate_array[me_cand_offset];
+                            cand->direction         = BI_PRED;
+                            cand->ref_idx_l0        = 0;
+                            cand->ref_idx_l1        = first_list_ref_pict_idx;
+                            cand->ref0_list         = REFERENCE_PIC_LIST_0;
+                            cand->ref1_list         = REFERENCE_PIC_LIST_0;
+                            me_cand_offset++;
+                        }
                     }
                 }
 
                 // 3rd set of BIPRED cand: (BWD, ALT)
-                if (me_ctx->num_of_ref_pic_to_search[REF_LIST_1] == 3 && blk_do_ref[REF_LIST_1][0] &&
-                    blk_do_ref[REF_LIST_1][2]) {
-                    {
-                        me_candidate_array[me_cand_offset].direction  = BI_PRED;
-                        me_candidate_array[me_cand_offset].ref_idx_l0 = 0;
-                        me_candidate_array[me_cand_offset].ref_idx_l1 = 2;
-                        me_candidate_array[me_cand_offset].ref0_list  = REFERENCE_PIC_LIST_1;
-                        me_candidate_array[me_cand_offset].ref1_list  = REFERENCE_PIC_LIST_1;
-                        me_cand_offset++;
-                    }
+                if (num_l1 == 3 && blk_do_ref[REF_LIST_1][0] && blk_do_ref[REF_LIST_1][2]) {
+                    MeCandidate* const cand = &me_candidate_array[me_cand_offset];
+                    cand->direction         = BI_PRED;
+                    cand->ref_idx_l0        = 0;
+                    cand->ref_idx_l1        = 2;
+                    cand->ref0_list         = REFERENCE_PIC_LIST_1;
+                    cand->ref1_list         = REFERENCE_PIC_LIST_1;
+                    me_cand_offset++;
                 }
             }
         }
 
         // store total me candidate count
         if (use_me_pu) {
-            pcs->pa_me_data->me_results[sb_index]->total_me_candidate_index[pu_index] = me_cand_offset;
+            cand_cnt_base[pu_index] = me_cand_offset;
         }
     }
 }
@@ -2927,9 +2941,11 @@ static void perform_gm_detection(
     uint32_t                 sb_index, // input parameter, SB Index
     MeContext*               me_ctx // input parameter, ME Context Ptr, used to store decimated/interpolated SB/SR
 ) {
-    SequenceControlSet* scs = pcs->scs;
-    uint64_t            per_sig_cnt[MAX_NUM_OF_REF_PIC_LIST][REF_LIST_MAX_DEPTH][NUM_MV_COMPONENTS][NUM_MV_HIST];
-    uint64_t            tot_cnt = 0;
+    SequenceControlSet*      scs       = pcs->scs;
+    const MeCandidate* const cand_base = pcs->pa_me_data->me_results[sb_index]->me_candidate_array;
+    const uint32_t           max_cand  = pcs->pa_me_data->max_cand;
+    uint64_t                 per_sig_cnt[MAX_NUM_OF_REF_PIC_LIST][REF_LIST_MAX_DEPTH][NUM_MV_COMPONENTS][NUM_MV_HIST];
+    uint64_t                 tot_cnt = 0;
     svt_memset(per_sig_cnt, 0, sizeof(per_sig_cnt));
 
     if (scs->input_resolution <= INPUT_SIZE_480p_RANGE) {
@@ -2945,8 +2961,7 @@ static void perform_gm_detection(
                     }
                 }
             }
-            MeCandidate* me_candidate = &(
-                pcs->pa_me_data->me_results[sb_index]->me_candidate_array[n_idx * pcs->pa_me_data->max_cand]);
+            const MeCandidate* me_candidate = &cand_base[n_idx * max_cand];
 
             uint32_t list_index    = (me_candidate->direction == 0 || me_candidate->direction == 2)
                 ? me_candidate->ref0_list
@@ -2980,8 +2995,7 @@ static void perform_gm_detection(
                     n_idx = me_idx_16x16_to_parent_32x32_conversion[n_idx - MAX_SB64_PU_COUNT_WO_16X16];
                 }
             }
-            MeCandidate* me_candidate = &(
-                pcs->pa_me_data->me_results[sb_index]->me_candidate_array[n_idx * pcs->pa_me_data->max_cand]);
+            const MeCandidate* me_candidate = &cand_base[n_idx * max_cand];
 
             uint32_t list_index    = (me_candidate->direction == 0 || me_candidate->direction == 2)
                 ? me_candidate->ref0_list

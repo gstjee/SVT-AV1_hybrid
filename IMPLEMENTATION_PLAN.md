@@ -2689,6 +2689,48 @@ Overall takeaway: **`LTO=ON`** gives **2.7–3.8% faster** consistently across b
   - **FPS:** `28.562 → 31.772` (**111.24%** of baseline, **11.24% faster**; peak `32.005 fps`)
   - **User CPU:** `57.19 → 50.90s` (**89.00%** of baseline, **12.36% faster**, **`6.29s` saved** — new 8-bit CPU savings high)
 
+---
+
+## 77. `h_v2.52` — `sub_pixel_tree_pruned` Division/Branch Fixes & `motion_estimation_b64` Pointer Hoisting
+
+### Findings (`sym_h_v251_10b.txt`)
+- **`svt_av1_find_best_sub_pixel_tree_pruned` (`1.26%`, `761` samples, `18,768 B` / `4,620` insns):**
+  - `svt_mv_cost` (`mcomp.h`) triggered GCC's inverted branch layout on `CLIP3(MV_LOW, MV_UPP, diff.x)`, taking a `0xd43`-byte forward jump to `184e36` and a `0xd55`-byte jump back on in-range MVs (99.999% of lookups).
+  - `check_better_fast_in_range` and `svt_check_better` emitted 64-bit hardware `div rcx` (`0x64` = `100`) on `bias_fp` (active at `104`/`110` on Preset 5) and division by `1000` on `early_exit_th`.
+  - `AOM_FORCE_INLINE` on the fast-check helpers bloated the function to `18.8 KB`.
+- **`svt_aom_motion_estimation_b64.isra.0` (`1.07%`, `645` samples, `26,016 B` / `6,286` insns):**
+  - Top PC hits (`1bb00d`, `1ba6fc`, `1ba0d3`, `1b5ddb` — `7.0%` of the function) repeatedly reloaded the 5-level chain `pcs->pa_me_data->me_results[sb_index]->me_mv_array[...]` and `max_cand`/`max_refs`/`max_l0` after every store inside `construct_me_candidate_array_mrp_off`, `construct_me_candidate_array`, and `perform_gm_detection`.
+
+### Changes
+1. **`Source/Lib/Codec/mcomp.h`:**
+   - Updated `svt_mv_cost` to use a single unsigned range check `(unsigned)(v - MV_LOW) > (unsigned)(MV_UPP - MV_LOW)` marked cold with `__builtin_expect(..., 0)` so in-range MVs fall straight through with zero taken jumps.
+2. **`Source/Lib/Codec/mcomp.c`:**
+   - Replaced `((uint64_t)cost * bias_fp) / 100 < *besterr` with exact integer multiply-compare `(uint64_t)cost * bias_fp < (uint64_t)*besterr * 100u` (with `!((best_mv->x | best_mv->y) & 7)`) in both `check_better_fast_in_range` and `svt_check_better`.
+   - Replaced `early_exit_th` division by `1000` with exact multiply-compare `bestcost * 1000u > (uint64_t)*besterr * early_exit_th` for `early_exit_th >= 0`.
+   - Combined the four `svt_av1_is_subpelmv_in_range` calls on the `cross_half` path into one bounding-box check and dropped `AOM_FORCE_INLINE` on the fast check helpers.
+3. **`Source/Lib/Codec/motion_estimation.c`:**
+   - Hoisted `pa_me_data`, `me_results`, `cand_base`, `mv_base`, `cand_cnt_base`, `max_cand`, `max_refs`, `max_l0`, `max_pus`, `enable_16x16/8x8`, `sad_l0/l1`, `mv_l0/l1`, `only_l_bwd`, and `num_l0/l1` outside the PU/ref loops in `construct_me_candidate_array_mrp_off` and `construct_me_candidate_array`, and hoisted `cand_base`/`max_cand` in `perform_gm_detection`.
+   - Cached `&me_candidate_array[me_cand_offset]` per candidate and skipped empty `blk_do_ref[REF_LIST_0]` outer bipred iterations.
+4. **`Source/API/EbSvtAv1Enc.h`:** bumped `SVT_AV1_HYBRID_VERSION` to `"h_v2.52"`.
+
+### Codegen, Verification & 15W Interleaved Benchmark
+- **Disassembly (`objdump -d -M intel`):**
+  - `svt_av1_find_best_sub_pixel_tree_pruned`: `4,620 → 3,636` insns (`984` fewer) | `sub rsp: 184 B → 152 B` | all `div 100` (`bias_fp`) eliminated (only the cold `early_exit_th < 0` fallback `idiv 1000` remains).
+  - `svt_aom_motion_estimation_b64.isra.0`: `[reg+0x5de0]` (`pa_me_data`) reduced to `5` entry-point loads (removed from all inner loops).
+- **`SIGPROF` (`sym_h_v251_10b.txt → sym_h_v252_10b.txt`, `60,527 → 60,370` total):**
+  - `svt_av1_find_best_sub_pixel_tree_pruned`: **`761 (1.26%) → 589 (0.98%)`** (**77.4%** of `h_v2.51`, **`22.6%` fewer samples / `29.2%` faster**).
+  - `svt_aom_motion_estimation_b64.isra.0`: **`645 (1.07%) → 559 (0.93%)`** (**86.7%** of `h_v2.51`, **`13.3%` fewer samples / `15.4%` faster**).
+  - **Combined target total:** **`1,406 (2.33%) → 1,148 (1.91%)`** (**81.65%** of `h_v2.51`, **`258` fewer samples / `22.5%` faster**).
+- **Bit-exact SHA-256:** **8/8 PASS** with all 4 hybrid flags enabled (4× 10-bit + 4× 8-bit on `H_10s` CRF 24/32/36 and `testsrc2` CRF 34).
+- **10-bit `h_v2.52_10b` (`H_10s.y4m`, Preset 5, CRF 34, `--output-depth 10`, `WARMUP=2`, `RUNS=6`, 15W TDP):** `2352 → 2264 MHz`, `74.5 → 74.0°C`, **Bit-exact: YES** (`fd47462b023a6b38...`; `base r6` replaced attempt 1).
+  - **Wall:** `11.5000 → 10.3350s` (**89.87%** of baseline, **11.27% faster**; rounds 1, 5, 6 hit `10.11s`, `10.16s`, `10.11s`; rounds 2–4 dipped to `603–615%` CPU below the 4% outlier threshold)
+  - **FPS:** `22.036 → 24.581` (**111.55%** of baseline, **11.55% faster**; peak `25.118 fps`)
+  - **User CPU:** `72.62 → 63.27s` (**87.12%** of baseline, **14.78% faster**, **`9.35s` saved** — new all-time 10-bit user CPU record)
+- **8-bit `h_v2.52_8b` (`H_10s.y4m`, Preset 5, CRF 34, `WARMUP=2`, `RUNS=6`, 15W TDP):** `2278 → 2350 MHz`, `74.3 → 74.3°C`, **Bit-exact: YES** (`be178d39abd6ba73...`; `base r2` replaced attempt 1).
+  - **Wall:** `8.8900 → 7.9700s` (**89.65%** of baseline, **11.54% faster**; best round `7.94s` — new all-time 8-bit wall % record)
+  - **FPS:** `28.532 → 31.848` (**111.62%** of baseline, **11.62% faster**; peak `32.021 fps` — new all-time 8-bit FPS % record)
+  - **User CPU:** `57.37 → 50.52s` (**88.06%** of baseline, **13.56% faster**, **`6.85s` saved** — new all-time 8-bit user CPU record)
+
 
 
 
