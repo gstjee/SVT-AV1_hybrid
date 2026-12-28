@@ -82,9 +82,17 @@ static INLINE void svt_aom_na_memset_small(uint8_t* dst, uint8_t v, uint32_t n) 
 }
 
 static INLINE void svt_aom_na_memcpy_small(uint8_t* dst, const uint8_t* src, uint32_t n) {
-    if (n > 64) {
+    if (n > 256) {
         memcpy(dst, src, n);
-    } else if (n >= 32) {
+        return;
+    }
+    while (n >= 64) {
+        memcpy(dst, src, 64);
+        dst += 64;
+        src += 64;
+        n -= 64;
+    }
+    if (n >= 32) {
         memcpy(dst, src, 32);
         memcpy(dst + n - 32, src + n - 32, 32);
     } else if (n >= 16) {
@@ -255,170 +263,24 @@ static INLINE uint8_t* svt_aom_na_left_ptr_pu(const NeighborArrayUnit* na, uint3
  * the compiler folds every `* na_unit_size` to identity. HBD=1 path stays
  * runtime-read for safety.
  *************************************************/
-static INLINE void svt_aom_update_recon_neighbor_array(NeighborArrayUnit* na_unit_ptr, uint8_t* src_ptr_top,
-                                                       uint8_t* src_ptr_left, uint32_t pic_origin_x,
-                                                       uint32_t pic_origin_y, uint32_t bw, uint32_t bh) {
-    uint8_t* dst_ptr;
+/* Out-of-line in neighbor_arrays.c (with svt_aom_na_memcpy_small) to keep hot MD/TX callers compact in L1I
+ * and eliminate PLT calls to memcpy on short block-edge runs. */
+void svt_aom_update_recon_neighbor_array(NeighborArrayUnit* na_unit_ptr, uint8_t* src_ptr_top, uint8_t* src_ptr_left,
+                                         uint32_t pic_origin_x, uint32_t pic_origin_y, uint32_t bw, uint32_t bh);
 
-    dst_ptr = svt_aom_na_top_ptr(na_unit_ptr, pic_origin_x);
-    memcpy(dst_ptr, src_ptr_top, bw);
+void svt_aom_update_recon_neighbor_array16bit(NeighborArrayUnit* na_unit_ptr, uint16_t* src_ptr_top,
+                                              uint16_t* src_ptr_left, uint32_t pic_origin_x, uint32_t pic_origin_y,
+                                              uint32_t bw, uint32_t bh);
 
-    dst_ptr = svt_aom_na_left_ptr(na_unit_ptr, pic_origin_y);
-    memcpy(dst_ptr, src_ptr_left, bh);
+void svt_aom_copy_neigh_arr(NeighborArrayUnit* na_src, NeighborArrayUnit* na_dst, uint32_t org_x, uint32_t org_y,
+                            uint32_t bw, uint32_t bh, uint8_t mask);
 
-    /* Top-left bottom row: forward unit-stride memcpy. */
-    dst_ptr = svt_aom_na_botleft_ptr(na_unit_ptr, pic_origin_x, pic_origin_y, bh);
-    memcpy(dst_ptr, src_ptr_top, bw);
+void svt_aom_copy_neigh_arr_pu(NeighborArrayUnit* na_src, NeighborArrayUnit* na_dst, uint32_t org_x, uint32_t org_y,
+                               uint32_t bw, uint32_t bh, uint8_t mask);
 
-    /* Top-left right column: dst step=-1, read step=1 (unit-stride consume of src_ptr_left). */
-    uint8_t* read_ptr = src_ptr_left;
-    dst_ptr           = svt_aom_na_topright_ptr(na_unit_ptr, pic_origin_x, pic_origin_y, bw);
-
-    for (uint32_t idx = 0; idx < bh; ++idx) {
-        *dst_ptr-- = *read_ptr++;
-    }
-}
-
-/*************************************************
- * Update Recon Neighbor Array (16-bit)
- * Moved to header as static inline (Step C). Body verbatim from OOL.
- *************************************************/
-static INLINE void svt_aom_update_recon_neighbor_array16bit(NeighborArrayUnit* na_unit_ptr, uint16_t* src_ptr_top,
-                                                            uint16_t* src_ptr_left, uint32_t pic_origin_x,
-                                                            uint32_t pic_origin_y, uint32_t bw, uint32_t bh) {
-    uint16_t* dst_ptr;
-    dst_ptr = (uint16_t*)svt_aom_na_top_ptr(na_unit_ptr, pic_origin_x);
-    memcpy(dst_ptr, src_ptr_top, bw * sizeof(uint16_t));
-
-    dst_ptr = (uint16_t*)svt_aom_na_left_ptr(na_unit_ptr, pic_origin_y);
-    memcpy(dst_ptr, src_ptr_left, bh * sizeof(uint16_t));
-
-    /* Top-left bottom row: forward unit-stride memcpy. */
-    dst_ptr = (uint16_t*)svt_aom_na_botleft_ptr(na_unit_ptr, pic_origin_x, pic_origin_y, bh);
-    memcpy(dst_ptr, src_ptr_top, bw * sizeof(uint16_t));
-
-    /* Top-left right column: dst step=-1, read step=1 (unit-stride consume). */
-    uint16_t* read_ptr = src_ptr_left;
-    dst_ptr            = (uint16_t*)svt_aom_na_topright_ptr(na_unit_ptr, pic_origin_x, pic_origin_y, bw);
-    for (uint32_t idx = 0; idx < bh; ++idx) {
-        *dst_ptr-- = *read_ptr++;
-    }
-}
-
-/*************************************************
- * Copy Neighbor Array — generic version (reads shape from NA fields).
- * Use this only when shape isn't known at the call site. Otherwise prefer
- * svt_aom_copy_neigh_arr_pu() which bakes Shape-B constants.
- *
- * When CONFIG_ENABLE_HIGH_BIT_DEPTH==0 (RTC build), no 16-bit NA ever
- * exists so every NA passed here has unit_size==1. Baking that as a const
- * lets the compiler fold every `na_unit_size *` multiply at every inlined
- * call site, including the 29 Shape-A recon call sites that we cannot
- * route through `_pu` (different granularity_log2).
- *************************************************/
-static INLINE void svt_aom_copy_neigh_arr(NeighborArrayUnit* na_src, NeighborArrayUnit* na_dst, uint32_t org_x,
-                                          uint32_t org_y, uint32_t bw, uint32_t bh, uint8_t mask) {
-    uint8_t *dst_ptr, *src_ptr;
-    uint32_t count;
-#if CONFIG_ENABLE_HIGH_BIT_DEPTH
-    uint32_t na_unit_size = na_src->unit_size;
-#else
-    const uint32_t na_unit_size = 1; /* HBD off: every NA has unit_size=1 */
-#endif
-
-    if (mask & NEIGHBOR_ARRAY_UNIT_TOP_MASK) {
-        src_ptr = svt_aom_na_top_ptr(na_src, org_x);
-        dst_ptr = svt_aom_na_top_ptr(na_dst, org_x);
-        count   = bw >> na_src->granularity_log2;
-        memcpy(dst_ptr, src_ptr, na_unit_size * count);
-    }
-    if (mask & NEIGHBOR_ARRAY_UNIT_LEFT_MASK) {
-        src_ptr = svt_aom_na_left_ptr(na_src, org_y);
-        dst_ptr = svt_aom_na_left_ptr(na_dst, org_y);
-        count   = bh >> na_src->granularity_log2;
-        memcpy(dst_ptr, src_ptr, na_unit_size * count);
-    }
-    if (mask & NEIGHBOR_ARRAY_UNIT_TOPLEFT_MASK) {
-        src_ptr = svt_aom_na_topleft_ptr(na_src, org_x, org_y + (bh - 1));
-        dst_ptr = svt_aom_na_topleft_ptr(na_dst, org_x, org_y + (bh - 1));
-        count   = ((bw + bh) >> na_src->granularity_log2) - 1;
-        memcpy(dst_ptr, src_ptr, na_unit_size * count);
-    }
-}
-
-/*************************************************
- * Shape-B specialized copy: caller asserts unit_size=1, granularity=PU=4
- * (log2=2). Multiplies fold to identity, shifts fold to constants.
- * memcpy still used for the bulk byte copy.
- *************************************************/
-static INLINE void svt_aom_copy_neigh_arr_pu(NeighborArrayUnit* na_src, NeighborArrayUnit* na_dst, uint32_t org_x,
-                                             uint32_t org_y, uint32_t bw, uint32_t bh, uint8_t mask) {
-    if (mask & NEIGHBOR_ARRAY_UNIT_TOP_MASK) {
-        uint32_t off   = org_x >> 2;
-        uint32_t bytes = bw >> 2;
-        memcpy(na_dst->top_array + off, na_src->top_array + off, bytes);
-    }
-    if (mask & NEIGHBOR_ARRAY_UNIT_LEFT_MASK) {
-        uint32_t off   = org_y >> 2;
-        uint32_t bytes = bh >> 2;
-        memcpy(na_dst->left_array + off, na_src->left_array + off, bytes);
-    }
-    if (mask & NEIGHBOR_ARRAY_UNIT_TOPLEFT_MASK) {
-        uint32_t off   = (uint32_t)na_src->left_array_size + (org_x >> 2) - ((org_y + (bh - 1)) >> 2);
-        uint32_t bytes = ((bw + bh) >> 2) - 1;
-        memcpy(na_dst->top_left_array + off, na_src->top_left_array + off, bytes);
-    }
-}
-
-/*************************************************
- * Neighbor Array Sample Update (16-bit)
- * Moved to header as static inline (Step E). Body verbatim from OOL.
- *************************************************/
-static INLINE void svt_aom_neighbor_array_unit16bit_sample_write(NeighborArrayUnit* na_unit_ptr, uint16_t* src_ptr,
-                                                                 uint32_t stride, uint32_t src_origin_x,
-                                                                 uint32_t src_origin_y, uint32_t pic_origin_x,
-                                                                 uint32_t pic_origin_y, uint32_t bw, uint32_t bh,
-                                                                 uint8_t mask) {
-    uint32_t  idx;
-    uint16_t* dst_ptr;
-    uint16_t* read_ptr;
-
-    src_ptr += ((src_origin_y * stride) + src_origin_x);
-
-    if (mask & NEIGHBOR_ARRAY_UNIT_TOP_MASK) {
-        read_ptr = src_ptr + ((bh - 1) * stride);
-        dst_ptr  = (uint16_t*)(na_unit_ptr->top_array) + get_neighbor_array_unit_top_index(na_unit_ptr, pic_origin_x);
-        /* Top: bottom row — unit-stride forward, fits memcpy. */
-        memcpy(dst_ptr, read_ptr, bw * sizeof(uint16_t));
-    }
-
-    if (mask & NEIGHBOR_ARRAY_UNIT_LEFT_MASK) {
-        read_ptr = src_ptr + (bw - 1);
-        dst_ptr  = (uint16_t*)(na_unit_ptr->left_array) + get_neighbor_array_unit_left_index(na_unit_ptr, pic_origin_y);
-        /* Left: column gather — dst step=1, read step=stride. */
-        for (idx = 0; idx < bh; ++idx) {
-            *dst_ptr++ = *read_ptr;
-            read_ptr += stride;
-        }
-    }
-
-    if (mask & NEIGHBOR_ARRAY_UNIT_TOPLEFT_MASK) {
-        read_ptr = src_ptr + ((bh - 1) * stride);
-        dst_ptr  = (uint16_t*)(na_unit_ptr->top_left_array) +
-            svt_aom_get_neighbor_array_unit_top_left_index(na_unit_ptr, pic_origin_x, pic_origin_y + (bh - 1));
-        /* Top-left bottom row: forward unit-stride memcpy. */
-        memcpy(dst_ptr, read_ptr, bw * sizeof(uint16_t));
-
-        read_ptr = src_ptr + (bw - 1);
-        dst_ptr  = (uint16_t*)(na_unit_ptr->top_left_array) +
-            svt_aom_get_neighbor_array_unit_top_left_index(na_unit_ptr, pic_origin_x + (bw - 1), pic_origin_y);
-        /* Top-left right column: dst step=-1, read step=stride. */
-        for (idx = 0; idx < bh; ++idx) {
-            *dst_ptr-- = *read_ptr;
-            read_ptr += stride;
-        }
-    }
-}
+void svt_aom_neighbor_array_unit16bit_sample_write(NeighborArrayUnit* na_unit_ptr, uint16_t* src_ptr, uint32_t stride,
+                                                   uint32_t src_origin_x, uint32_t src_origin_y, uint32_t pic_origin_x,
+                                                   uint32_t pic_origin_y, uint32_t bw, uint32_t bh, uint8_t mask);
 
 /*************************************************
  * Neighbor Array Unit Mode Write — generic version (reads shape from NA

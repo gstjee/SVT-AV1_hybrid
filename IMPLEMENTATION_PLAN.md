@@ -2496,6 +2496,34 @@ Overall takeaway: **`LTO=ON`** gives **2.7–3.8% faster** consistently across b
   - **FPS:** `22.354 → 25.023` (**111.94%** of baseline, **11.94% faster**; peak `25.045 fps`)
   - **User CPU:** `71.96 → 63.79s` (**88.65%** of baseline, **12.81% faster**, **`8.17s` saved**)
 
+## 72. `h_v2.47` — Neighbor-Array L1I De-bloating & `svt_aom_na_memcpy_small` Adoption
+
+### Findings (Evidence-First Systemic Audit)
+- `strace -f -c` showed `munmap` is primarily encoder shutdown cleanup (`1,411` calls at `frames=10` vs `1,667` at `frames=60`, ~5/frame during encoding). Raising `glibc.malloc.mmap_threshold` via `GLIBC_TUNABLES` simply shifted `munmap` (`69.7 ms → 10.6 ms`) into `madvise(MADV_DONTNEED)` (`17.7 ms → 50.6 ms`, ~9 ms delta on 60 frames), so allocator tuning was not pursued.
+- `objdump` exposed massive `memcpy@plt` expansion inside `neighbor_arrays.h` (`svt_aom_copy_neighbour_arrays`: `60` calls, `mode_decision_update_neighbor_arrays`: `30` calls, `perform_tx_partitioning`: `17` calls, `encode_pass_update_recon_sample_neighbour_arrays`: `10` calls), inflating hot functions past L1I limits.
+
+### Changes
+1. **`Source/Lib/Codec/neighbor_arrays.h`, `Source/Lib/Codec/neighbor_arrays.c`:**
+   - Extended `svt_aom_na_memcpy_small` to cover up to `256 B` (64-byte loop + overlapping tail stores).
+   - Moved `svt_aom_update_recon_neighbor_array`, `svt_aom_update_recon_neighbor_array16bit`, `svt_aom_copy_neigh_arr`, `svt_aom_copy_neigh_arr_pu`, and `svt_aom_neighbor_array_unit16bit_sample_write` out-of-line (`__attribute__((noinline))`) using `svt_aom_na_memcpy_small`.
+2. **`Source/API/EbSvtAv1Enc.h`:** bumped `SVT_AV1_HYBRID_VERSION` to `"h_v2.47"`.
+
+### Measured Size / PLT Reduction, Verification & 15W Interleaved Benchmark
+- **Code size & `memcpy@plt` reduction:**
+  - `mode_decision_update_neighbor_arrays`: **`19,936 B → 5,164 B`** (**3.86× smaller**, `30 → 0` `memcpy@plt` calls).
+  - `svt_aom_copy_neighbour_arrays`: **`8,496 B → 1,767 B`** (**4.81× smaller**, `60 → 0` `memcpy@plt` calls).
+  - `perform_tx_partitioning`: **`9,056 B → 7,336 B`** (`17 → 11` `memcpy@plt` calls).
+  - `encode_pass_update_recon_sample_neighbour_arrays`: `10 → 0` `memcpy@plt` calls (`202` total remaining across `.so`).
+- **Bit-exact SHA-256:** **8/8 PASS** (4× 10-bit + 4× 8-bit on `H_10s` CRF 24/32/36 and `testsrc2` CRF 34).
+- **8-bit `h_v2.47_8b` (`H_10s.y4m`, Preset 5, CRF 34, `WARMUP=2`, `RUNS=6`, 15W TDP):** `2340 → 2298 MHz`, `73.9 → 74.1°C`, **Bit-exact: YES** (`be178d39abd6ba73...`; `hyb r2` replaced attempt 1).
+  - **Wall:** `8.7700 → 7.9250s` (**90.36%** of baseline, **10.66% faster**; best round `7.90s`)
+  - **FPS:** `28.915 → 32.060` (**110.87%** of baseline, **10.87% faster**; peak `32.190 fps` — new 8-bit best)
+  - **User CPU:** `56.79 → 50.71s` (**89.29%** of baseline, **11.99% faster**, **`6.08s` saved** — new 8-bit best)
+- **10-bit `h_v2.47_10b` (`H_10s.y4m`, Preset 5, CRF 34, `--output-depth 10`, `WARMUP=2`, `RUNS=6`, 15W TDP):** `2320 → 2284 MHz`, `74.3 → 73.8°C`, **0 outliers**, **Bit-exact: YES** (`fd47462b023a6b38...`).
+  - **Wall:** `11.3350 → 10.1600s` (**89.63%** of baseline, **11.56% faster**; best round `10.14s`)
+  - **FPS:** `22.397 → 24.989` (**111.58%** of baseline, **11.58% faster**; peak `25.023 fps`)
+  - **User CPU:** `72.00 → 63.86s` (**88.69%** of baseline, **12.75% faster**, **`8.14s` saved**)
+
 
 
 
