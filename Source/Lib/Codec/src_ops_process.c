@@ -909,7 +909,7 @@ static void tpl_mc_flow_dispenser_sb_generic(EncodeContext* enc_ctx, SequenceCon
 
                 if (inter_cost < best_inter_cost) {
                     if (!pcs->tpl_ctrls.use_sad_in_src_search) {
-                        memcpy(best_coeff, coeff, sizeof(best_coeff));
+                        memcpy(best_coeff, coeff, (size_t)tx_pix_num * sizeof(*best_coeff));
                     }
 
                     best_ref_poc    = pcs->tpl_data.tpl_ref_ds_ptr_array[list_index][ref_pic_index].picture_number;

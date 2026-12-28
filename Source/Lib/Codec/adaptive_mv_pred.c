@@ -606,16 +606,15 @@ static INLINE void add_tpl_ref_mv_cached(Mv mfmv0, int dm, MvReferenceFrame ref_
                 *mode_context |= (1 << GLOBALMV_OFFSET);
             }
         }
-        int idx;
-        for (idx = 0; idx < cnt; ++idx) {
+        for (int idx = 0; idx < cnt; ++idx) {
             if (this_refmv.as_int == ref_mv_stack[idx].this_mv.as_int) {
                 ref_mv_stack[idx].weight += 2;
-                break;
+                return;
             }
         }
-        if (idx == cnt && cnt < MAX_REF_MV_STACK_SIZE) {
-            ref_mv_stack[idx].this_mv.as_int = this_refmv.as_int;
-            ref_mv_stack[idx].weight         = 2;
+        if (cnt < MAX_REF_MV_STACK_SIZE) {
+            ref_mv_stack[cnt].this_mv.as_int = this_refmv.as_int;
+            ref_mv_stack[cnt].weight         = 2;
             *refmv_count                     = (uint8_t)(cnt + 1);
         }
     } else {
@@ -696,16 +695,15 @@ static INLINE int add_tpl_ref_mv_fast(const TPL_MV_REF* prev_frame_mvs, MvRefere
                 *mode_context |= (1 << GLOBALMV_OFFSET);
             }
         }
-        int idx;
-        for (idx = 0; idx < cnt; ++idx) {
+        for (int idx = 0; idx < cnt; ++idx) {
             if (this_refmv.as_int == ref_mv_stack[idx].this_mv.as_int) {
                 ref_mv_stack[idx].weight += 2;
-                break;
+                return 1;
             }
         }
-        if (idx == cnt && cnt < MAX_REF_MV_STACK_SIZE) {
-            ref_mv_stack[idx].this_mv.as_int = this_refmv.as_int;
-            ref_mv_stack[idx].weight         = 2;
+        if (cnt < MAX_REF_MV_STACK_SIZE) {
+            ref_mv_stack[cnt].this_mv.as_int = this_refmv.as_int;
+            ref_mv_stack[cnt].weight         = 2;
             *refmv_count                     = (uint8_t)(cnt + 1);
         }
     } else {

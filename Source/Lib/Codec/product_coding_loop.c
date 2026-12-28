@@ -4464,14 +4464,17 @@ static void copy_txt_data(ModeDecisionCandidateBuffer* cand_bf, ModeDecisionCont
     const TxSize tx_size       = tx_depth_to_tx_size[tx_depth][ctx->blk_geom->bsize];
     const int    tx_width      = tx_size_wide[tx_size];
     const int    tx_height     = tx_size_high[tx_size];
-    // copy recon_coeff_ptr
-    memcpy(((int32_t*)cand_bf->rec_coeff->y_buffer) + txb_1d_offset,
-           ((int32_t*)ctx->recon_coeff_ptr[best_tx_type]->y_buffer) + txb_1d_offset,
-           (tx_width * tx_height * sizeof(uint32_t)));
-    // copy quant_coeff_ptr
-    memcpy(((int32_t*)cand_bf->quant->y_buffer) + txb_1d_offset,
-           ((int32_t*)ctx->quant_coeff_ptr[best_tx_type]->y_buffer) + txb_1d_offset,
-           (tx_width * tx_height * sizeof(uint32_t)));
+    // copy recon_coeff_ptr and quant_coeff_ptr only when block has coded coeffs
+    const uint16_t eob = cand_bf->eob.y[ctx->txb_itr];
+    if (eob > 0) {
+        const size_t full_bytes = (size_t)tx_width * tx_height * sizeof(uint32_t);
+        memcpy(((int32_t*)cand_bf->rec_coeff->y_buffer) + txb_1d_offset,
+               ((int32_t*)ctx->recon_coeff_ptr[best_tx_type]->y_buffer) + txb_1d_offset,
+               full_bytes);
+        memcpy(((int32_t*)cand_bf->quant->y_buffer) + txb_1d_offset,
+               ((int32_t*)ctx->quant_coeff_ptr[best_tx_type]->y_buffer) + txb_1d_offset,
+               full_bytes);
+    }
     // copy recon_ptr
     EbPictureBufferDesc* recon_ptr = cand_bf->recon;
     if (SVT_EFFECTIVE_HBD_MD(ctx->hbd_md)) {
@@ -5543,13 +5546,15 @@ void update_tx_cand_bf(ModeDecisionCandidateBuffer* cand_bf, ModeDecisionContext
                 dst += cand_bf->pred->y_stride;
             }
         }
-        // Copy depth 1 recon coeff
-        memcpy(cand_bf->rec_coeff->y_buffer,
-               ctx->cand_bf_tx_depth_1->rec_coeff->y_buffer,
-               (ctx->blk_geom->bwidth * ctx->blk_geom->bheight << 2));
-        memcpy(cand_bf->quant->y_buffer,
-               ctx->cand_bf_tx_depth_1->quant->y_buffer,
-               (ctx->blk_geom->bwidth * ctx->blk_geom->bheight << 2));
+        // Copy depth 1 recon coeff only when any luma tx block has coded coeffs
+        if (cand_bf->y_has_coeff) {
+            memcpy(cand_bf->rec_coeff->y_buffer,
+                   ctx->cand_bf_tx_depth_1->rec_coeff->y_buffer,
+                   (ctx->blk_geom->bwidth * ctx->blk_geom->bheight << 2));
+            memcpy(cand_bf->quant->y_buffer,
+                   ctx->cand_bf_tx_depth_1->quant->y_buffer,
+                   (ctx->blk_geom->bwidth * ctx->blk_geom->bheight << 2));
+        }
     }
     if (best_tx_depth == 2) {
         // Copy depth 2 mode/type/eob ..
@@ -5578,13 +5583,15 @@ void update_tx_cand_bf(ModeDecisionCandidateBuffer* cand_bf, ModeDecisionContext
                 dst += cand_bf->pred->y_stride;
             }
         }
-        // Copy depth 2 recon coeff
-        memcpy(cand_bf->rec_coeff->y_buffer,
-               ctx->cand_bf_tx_depth_2->rec_coeff->y_buffer,
-               (ctx->blk_geom->bwidth * ctx->blk_geom->bheight << 2));
-        memcpy(cand_bf->quant->y_buffer,
-               ctx->cand_bf_tx_depth_2->quant->y_buffer,
-               (ctx->blk_geom->bwidth * ctx->blk_geom->bheight << 2));
+        // Copy depth 2 recon coeff only when any luma tx block has coded coeffs
+        if (cand_bf->y_has_coeff) {
+            memcpy(cand_bf->rec_coeff->y_buffer,
+                   ctx->cand_bf_tx_depth_2->rec_coeff->y_buffer,
+                   (ctx->blk_geom->bwidth * ctx->blk_geom->bheight << 2));
+            memcpy(cand_bf->quant->y_buffer,
+                   ctx->cand_bf_tx_depth_2->quant->y_buffer,
+                   (ctx->blk_geom->bwidth * ctx->blk_geom->bheight << 2));
+        }
     }
 }
 

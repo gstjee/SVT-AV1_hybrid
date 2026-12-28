@@ -2247,6 +2247,27 @@ Overall takeaway: **`LTO=ON`** gives **2.7–3.8% faster** consistently across b
   - **FPS:** `28.437 → 31.586` (**111.08%** of baseline, **11.08% faster**)
   - **User CPU:** `57.17 → 50.97s` (**89.16%** of baseline, **12.16% faster**, `6.20s` saved)
 
+## 61. `h_v2.36` — Skip Dead `rec_coeff`/`quant` Copies, Trim TPL `best_coeff` Copy & Early Return in `add_tpl_ref_mv*`
+
+### Changes
+1. **`Source/Lib/Codec/product_coding_loop.c` (`copy_txt_data`, `update_tx_cand_bf`):**
+   - Skipped `rec_coeff` and `quant` `memcpy`s inside `copy_txt_data` when `eob == 0` (keeping full `tx_width * tx_height * sizeof(uint32_t)` copy when `eob > 0`; partial `eob == 1` copy broke CRF 32/36 due to stale `DCT_DCT` tail coefficients).
+   - Guarded depth-1 and depth-2 `rec_coeff`/`quant` `memcpy`s in `update_tx_cand_bf` with `if (cand_bf->y_has_coeff)` (skips up to `32 KB` per `64×64` zero-coeff block).
+2. **`Source/Lib/Codec/src_ops_process.c` (`tpl_mc_flow_dispenser_sb_generic`):**
+   - Trimmed `memcpy(best_coeff, coeff, sizeof(best_coeff))` to `(size_t)tx_pix_num * sizeof(*best_coeff)` (`4×–16×` smaller on `16×16`/`8×8` blocks).
+3. **`Source/Lib/Codec/adaptive_mv_pred.c` (`add_tpl_ref_mv_cached`, `add_tpl_ref_mv_fast`):**
+   - Returned early on `ref_mv_stack` match, removing the redundant `idx == cnt` check after `weight += 2`.
+4. **`Source/API/EbSvtAv1Enc.h`:** bumped `SVT_AV1_HYBRID_VERSION` to `"h_v2.36"`.
+
+### Bit-Exact Verification & 15W Interleaved Benchmark (`H_10s.y4m` + `testsrc2`, Preset 5)
+- **Bit-exact SHA-256:** **6/6 PASS** (`H_10s` CRF 24/32/36 + `testsrc2` CRF 24/32/36).
+- `SIGPROF` (`h_v2.35` `39,405` vs `h_v2.36` `39,334`, `drops=0`): `tpl_mc_flow_dispenser_sb_generic` **`1.44% → 1.30%`** share (**90.5%** of previous share); `libc.so.6` `1,002 → 981` samples (**`2.54% → 2.49%`** share).
+- **15W TDP (`H_10s.y4m`, CRF 34, `WARMUP=2`, `RUNS=6`):** `2347 → 2342 MHz`, `75.2 → 75.3°C`, **Bit-exact: YES** (`be178d39abd6ba73...`; `hyb r4` outlier replaced on attempt 2).
+  - **Wall:** `8.8300 → 7.9500s` (**90.03%** of baseline, **11.07% faster**; best round `7.92s`)
+  - **FPS:** `28.735 → 31.918` (**111.08%** of baseline, **11.08% faster**; peak `32.049 fps`)
+  - **User CPU:** `57.00 → 50.87s` (**89.25%** of baseline, **12.05% faster**, `6.13s` saved)
+
+
 
 
 
