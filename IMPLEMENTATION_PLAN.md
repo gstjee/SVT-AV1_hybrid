@@ -2449,6 +2449,29 @@ Overall takeaway: **`LTO=ON`** gives **2.7–3.8% faster** consistently across b
   - **FPS:** `22.120 → 24.624` (**111.32%** of baseline, **11.32% faster**; peak `24.762 fps`)
   - **User CPU:** `72.21 → 64.57s` (**89.42%** of baseline, **11.83% faster**, **`7.64s` saved**)
 
+## 70. `h_v2.45` — `full_loop.c` Unified RDOQ `eob_loop` & Compact `base_cost16[0/1]` Lookups
+
+### Changes
+1. **`Source/Lib/Codec/full_loop.c`:**
+   - Unified `update_coeff_eob_loop_2d_nz_noqm` into a single loop so `update_coeff_eob_fast_rdoq` is inlined once instead of twice, halving code size (`4,672 B → 2,512 B`) and stack refs (`318 → 156`).
+   - Switched hot `abs_qc == 1` rate lookups in both `update_coeff_eob_fast_rdoq` and `update_coeff_simple_loop_2d_nz_noqm` to compact `txb_costs->base_cost16[0/1][coeff_ctx]` (`256 B`) instead of the 32-byte-stride `base_cost` table (`2,048 B`).
+   - *(Note: also tested a 4× unrolled zero-skip batch in both loops; passed 8/8 SHA-256, but hurt `update_coeff_simple_loop_2d_nz_noqm` `551 → 638` samples due to dense DC-region overshoot, so dropped.)*
+2. **`Source/API/EbSvtAv1Enc.h`:** bumped `SVT_AV1_HYBRID_VERSION` to `"h_v2.45"`.
+
+### Bit-Exact Verification & 15W Interleaved Benchmark (`H_10s.y4m` + `testsrc2`, Preset 5)
+- **Bit-exact SHA-256:** **4/4 10-bit PASS** (`H_10s` CRF 24/32/36 + `testsrc2` CRF 34; 8/8 incl. 8-bit also passed in `h_v2.45` test run).
+- `SIGPROF` (`h_v2.44` vs `h_v2.45b`, `--output-depth 10`, `drops=0`):
+  - `update_coeff_eob_loop_2d_nz_noqm`: **`1,005` (`4,672 B`, `318` stack refs) → `955` (`2,512 B`, `156` stack refs)** (**1.05× faster**, 46% smaller, 51% fewer stack refs).
+  - `update_coeff_simple_loop_2d_nz_noqm`: **`551` (`880 B`, `27` stack refs) → `557` (`848 B`, `23` stack refs)** (flat).
+- **10-bit `h_v2.45b` (`H_10s.y4m`, CRF 34, `--output-depth 10`, `WARMUP=2`, `RUNS=6`, 15W TDP):** `2322 → 2304 MHz`, `74.1 → 73.6°C`, **Bit-exact: YES** (`fd47462b023a6b38...`; `hyb r3` replaced attempt 1).
+  - **Wall:** `11.4700 → 10.3700s` (**90.41%** of baseline, **10.61% faster**; best round `10.28s`)
+  - **FPS:** `22.090 → 24.490` (**110.86%** of baseline, **10.86% faster**; peak `24.676 fps`)
+  - **User CPU:** `72.37 → 64.68s` (**89.37%** of baseline, **11.89% faster**, **`7.69s` saved**)
+- **8-bit `h_v2.45b` (`H_10s.y4m`, CRF 34, `WARMUP=2`, `RUNS=6`, 15W TDP):** `2300 → 2309 MHz`, `73.5 → 73.4°C`, **Bit-exact: YES** (`be178d39abd6ba73...`; `hyb r3` replaced attempt 1).
+  - **Wall:** `8.8450 → 7.9900s` (**90.33%** of baseline, **10.70% faster**; best round `7.95s`)
+  - **FPS:** `28.708 → 31.769` (**110.66%** of baseline, **10.66% faster**; peak `31.934 fps`)
+  - **User CPU:** `56.84 → 50.76s` (**89.30%** of baseline, **11.98% faster**, **`6.08s` saved**)
+
 
 
 
