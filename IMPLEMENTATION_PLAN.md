@@ -2400,6 +2400,35 @@ Overall takeaway: **`LTO=ON`** gives **2.7–3.8% faster** consistently across b
   - **FPS:** `22.024 → 24.261` (**110.16%** of baseline, **10.16% faster**; peak `24.334 fps`)
   - **User CPU:** `72.35 → 64.93s` (**89.75%** of baseline, **11.42% faster**, **`7.42s` saved**)
 
+## 68. `h_v2.43` — AVX-512BW 10-bit `highbd_jnt_convolve_x`, `jnt_convolve_2d_copy`, `compute_cdef_dist_16bit`, `filter_intra_edge_high` & `highbd_10_variance`
+
+### Changes
+1. **`Source/Lib/ASM_AVX512/highbd_convolve_avx512.c`:**
+   - Added `svt_av1_highbd_jnt_convolve_x_avx512` (16-pixel ZMM horizontal 8-tap reusing `convolve16_8tap_avx512`, AVX2 fallback for `w < 16 || (w & 15)`).
+   - Added `svt_av1_highbd_jnt_convolve_2d_copy_avx512` (32-pixel ZMM non-averaging copy + 16-pixel ZMM `cvtusepi32_epi16` averaging path, AVX2 fallback for `w < 16 || (w & 15)`).
+2. **`Source/Lib/ASM_AVX512/cdef_avx512.c`:**
+   - Added `svt_aom_compute_cdef_dist_16bit_avx512` (4×8 ZMM for `BLOCK_8X8` and `BLOCK_8X4`, AVX2 fallback for `4xN`).
+3. **`Source/Lib/ASM_AVX512/highbd_intra_pred_avx512.c`:**
+   - Added `svt_av1_filter_intra_edge_high_avx512` (32-wide masked EVEX 3-tap/5-tap filter with shift/add taps for strengths 1/3 and overlap save for `sz > 33`).
+4. **`Source/Lib/ASM_AVX512/variance_avx512.c`:**
+   - Added 17 `svt_aom_highbd_10_variance*_avx512` kernels (direct ZMM 32-pixel / 2-row 16-pixel / 4-row 8-pixel loops without indirect tile callbacks).
+5. **`Source/Lib/Codec/common_dsp_rtcd.{h,c}`, `Source/Lib/Codec/aom_dsp_rtcd.{h,c}`:**
+   - Declared and bound all kernels under `CONFIG_ENABLE_HIGH_BIT_DEPTH` and `EB_CPU_FLAGS_AVX512BW | EB_CPU_FLAGS_AVX512VL`.
+6. **`Source/API/EbSvtAv1Enc.h`:** bumped `SVT_AV1_HYBRID_VERSION` to `"h_v2.43"`.
+
+### Bit-Exact Verification & 15W Interleaved Benchmark (`H_10s.y4m` + `testsrc2`, Preset 5, `--output-depth 10`)
+- **Bit-exact SHA-256:** **4/4 10-bit PASS** (`H_10s` CRF 24/32/36 + `testsrc2` CRF 34).
+- `SIGPROF` (`h_v2.42` `47,568` → `h_v2.43` `50,510`, `drops=0`):
+  - `svt_aom_compute_cdef_dist_16bit`: **`148` (`avx2`) → `75` (`avx512`, `1,440 B`)** (**1.97× faster**).
+  - `svt_av1_highbd_jnt_convolve_x`: **`178` (`avx2`, `82` stack refs) → `137` (`avx512`, `16` stack refs)** (**1.30× faster**).
+  - `svt_av1_filter_intra_edge_high`: **`113` (`sse4_1`) → `97` (`avx512`, `992 B`, `1` stack ref)** (**1.16× faster**, last SSE\* symbol out of Top 120).
+  - `svt_av1_highbd_jnt_convolve_2d_copy`: **`112` (`avx2`, `32` stack refs) → `108` (`avx512`, `13` stack refs)** (store-bandwidth bound).
+  - `svt_aom_highbd_10_variance*`: **`206` (`avx2` core) → `170` total across top sizes** (`8×8`: 48, `16×16`: 44, `32×32`: 61, `64×64`: 17; `0` stack refs on `8×8`/`16×16`).
+- **10-bit `h_v2.43` (`H_10s.y4m`, CRF 34, `--output-depth 10`, `WARMUP=2`, `RUNS=6`, 15W TDP):** `2342 → 2289 MHz`, `74.7 → 74.7°C`, **Bit-exact: YES** (`fd47462b023a6b38...`; `base r1` replaced attempt 1, `hyb r3` replaced attempt 2).
+  - **Wall:** `11.3750 → 10.3000s` (**90.55%** of baseline, **10.44% faster**; best round `10.23s`)
+  - **FPS:** `22.269 → 24.646` (**110.67%** of baseline, **10.67% faster**; peak `24.822 fps`)
+  - **User CPU:** `72.11 → 64.60s` (**89.59%** of baseline, **11.63% faster**, **`7.51s` saved**)
+
 
 
 

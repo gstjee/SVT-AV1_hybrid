@@ -160,4 +160,65 @@ uint64_t svt_aom_compute_cdef_dist_8bit_avx512(const uint8_t* dst8, int32_t dstr
                                                subsampling_factor);
 }
 
+#if CONFIG_ENABLE_HIGH_BIT_DEPTH
+static INLINE __m512i load_4x8_u16_avx512(const uint16_t* p0, const uint16_t* p1, const uint16_t* p2,
+                                          const uint16_t* p3) {
+    __m512i v = _mm512_castsi128_si512(_mm_loadu_si128((const __m128i*)p0));
+    v         = _mm512_inserti32x4(v, _mm_loadu_si128((const __m128i*)p1), 1);
+    v         = _mm512_inserti32x4(v, _mm_loadu_si128((const __m128i*)p2), 2);
+    v         = _mm512_inserti32x4(v, _mm_loadu_si128((const __m128i*)p3), 3);
+    return v;
+}
+
+uint64_t svt_aom_compute_cdef_dist_16bit_avx512(const uint16_t* dst, int32_t dstride, const uint16_t* src,
+                                                const CdefList* dlist, int32_t cdef_count, BlockSize bsize,
+                                                int32_t coeff_shift, uint8_t subsampling_factor) {
+    if (bsize == BLOCK_8X8) {
+        const __m512i zero  = _mm512_setzero_si512();
+        __m512i       mse64 = zero;
+        if (subsampling_factor == 1) {
+            for (int32_t bi = 0; bi < cdef_count; ++bi) {
+                const uint16_t* d = dst + 8 * dlist[bi].by * dstride + 8 * dlist[bi].bx;
+                const __m512i   s0 = load_4x8_u16_avx512(src + 0, src + 8, src + 16, src + 24);
+                const __m512i   d0 = load_4x8_u16_avx512(d + 0 * dstride, d + 1 * dstride, d + 2 * dstride, d + 3 * dstride);
+                const __m512i   s1 = load_4x8_u16_avx512(src + 32, src + 40, src + 48, src + 56);
+                const __m512i   d1 = load_4x8_u16_avx512(d + 4 * dstride, d + 5 * dstride, d + 6 * dstride, d + 7 * dstride);
+                const __m512i   f0 = _mm512_sub_epi16(d0, s0);
+                const __m512i   f1 = _mm512_sub_epi16(d1, s1);
+                const __m512i   m  = _mm512_add_epi32(_mm512_madd_epi16(f0, f0), _mm512_madd_epi16(f1, f1));
+                mse64 = _mm512_add_epi64(mse64, _mm512_add_epi64(_mm512_unpacklo_epi32(m, zero), _mm512_unpackhi_epi32(m, zero)));
+                src += 64;
+            }
+        } else {
+            for (int32_t bi = 0; bi < cdef_count; ++bi) {
+                const uint16_t* d = dst + 8 * dlist[bi].by * dstride + 8 * dlist[bi].bx;
+                const __m512i   s = load_4x8_u16_avx512(src + 0, src + 16, src + 32, src + 48);
+                const __m512i   dv = load_4x8_u16_avx512(d + 0 * dstride, d + 2 * dstride, d + 4 * dstride, d + 6 * dstride);
+                const __m512i   df = _mm512_sub_epi16(dv, s);
+                const __m512i   m  = _mm512_madd_epi16(df, df);
+                mse64 = _mm512_add_epi64(mse64, _mm512_add_epi64(_mm512_unpacklo_epi32(m, zero), _mm512_unpackhi_epi32(m, zero)));
+                src += 64;
+            }
+        }
+        return (uint64_t)_mm512_reduce_add_epi64(mse64) >> (2 * coeff_shift);
+    }
+    if (bsize == BLOCK_8X4 && subsampling_factor == 1) {
+        const __m512i zero  = _mm512_setzero_si512();
+        __m512i       mse64 = zero;
+        for (int32_t bi = 0; bi < cdef_count; ++bi) {
+            const uint16_t* d  = dst + 4 * dlist[bi].by * dstride + 8 * dlist[bi].bx;
+            const __m512i   s  = load_4x8_u16_avx512(src + 0, src + 8, src + 16, src + 24);
+            const __m512i   dv = load_4x8_u16_avx512(d + 0 * dstride, d + 1 * dstride, d + 2 * dstride, d + 3 * dstride);
+            const __m512i   df = _mm512_sub_epi16(dv, s);
+            const __m512i   m  = _mm512_madd_epi16(df, df);
+            mse64 = _mm512_add_epi64(mse64, _mm512_add_epi64(_mm512_unpacklo_epi32(m, zero), _mm512_unpackhi_epi32(m, zero)));
+            src += 32;
+        }
+        return (uint64_t)_mm512_reduce_add_epi64(mse64) >> (2 * coeff_shift);
+    }
+    return svt_aom_compute_cdef_dist_16bit_avx2(dst, dstride, src, dlist, cdef_count, bsize, coeff_shift,
+                                                subsampling_factor);
+}
+#endif // CONFIG_ENABLE_HIGH_BIT_DEPTH
+
 #endif // EN_AVX512_SUPPORT

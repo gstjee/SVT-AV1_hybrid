@@ -2389,6 +2389,9 @@ void svt_aom_enable_common_avx512_tx_opt(EbCpuFlags flags) {
 #if CONFIG_ENABLE_HIGH_BIT_DEPTH
         svt_av1_highbd_convolve_2d_sr              = svt_av1_highbd_convolve_2d_sr_avx512;
         svt_av1_highbd_jnt_convolve_2d             = svt_av1_highbd_jnt_convolve_2d_avx512;
+        svt_av1_highbd_jnt_convolve_x              = svt_av1_highbd_jnt_convolve_x_avx512;
+        svt_av1_highbd_jnt_convolve_2d_copy        = svt_av1_highbd_jnt_convolve_2d_copy_avx512;
+        svt_av1_filter_intra_edge_high             = svt_av1_filter_intra_edge_high_avx512;
         svt_full_distortion_kernel16_bits          = svt_full_distortion_kernel16_bits_avx512;
         svt_residual_kernel16bit                   = svt_residual_kernel16bit_avx512;
         svt_aom_highbd_lpf_horizontal_14           = svt_aom_highbd_lpf_horizontal_14_avx512;

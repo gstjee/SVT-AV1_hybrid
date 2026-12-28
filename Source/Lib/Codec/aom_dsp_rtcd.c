@@ -239,6 +239,24 @@ void svt_aom_enable_avx512_tx_opt(EbCpuFlags flags) {
         svt_aom_highbd_quantize_b           = svt_aom_highbd_quantize_b_avx512;
         svt_av1_highbd_quantize_fp          = svt_av1_highbd_quantize_fp_avx512;
         svt_aom_highbd_mse16x16             = svt_aom_highbd_mse16x16_avx512;
+        svt_compute_cdef_dist_16bit         = svt_aom_compute_cdef_dist_16bit_avx512;
+        svt_aom_highbd_10_variance8x8       = svt_aom_highbd_10_variance8x8_avx512;
+        svt_aom_highbd_10_variance8x16      = svt_aom_highbd_10_variance8x16_avx512;
+        svt_aom_highbd_10_variance8x32      = svt_aom_highbd_10_variance8x32_avx512;
+        svt_aom_highbd_10_variance16x8      = svt_aom_highbd_10_variance16x8_avx512;
+        svt_aom_highbd_10_variance16x16     = svt_aom_highbd_10_variance16x16_avx512;
+        svt_aom_highbd_10_variance16x32     = svt_aom_highbd_10_variance16x32_avx512;
+        svt_aom_highbd_10_variance16x64     = svt_aom_highbd_10_variance16x64_avx512;
+        svt_aom_highbd_10_variance32x8      = svt_aom_highbd_10_variance32x8_avx512;
+        svt_aom_highbd_10_variance32x16     = svt_aom_highbd_10_variance32x16_avx512;
+        svt_aom_highbd_10_variance32x32     = svt_aom_highbd_10_variance32x32_avx512;
+        svt_aom_highbd_10_variance32x64     = svt_aom_highbd_10_variance32x64_avx512;
+        svt_aom_highbd_10_variance64x16     = svt_aom_highbd_10_variance64x16_avx512;
+        svt_aom_highbd_10_variance64x32     = svt_aom_highbd_10_variance64x32_avx512;
+        svt_aom_highbd_10_variance64x64     = svt_aom_highbd_10_variance64x64_avx512;
+        svt_aom_highbd_10_variance64x128    = svt_aom_highbd_10_variance64x128_avx512;
+        svt_aom_highbd_10_variance128x64    = svt_aom_highbd_10_variance128x64_avx512;
+        svt_aom_highbd_10_variance128x128   = svt_aom_highbd_10_variance128x128_avx512;
 #endif
         svt_av1_quantize_fp_32x32           = svt_av1_quantize_fp_32x32_avx512;
         svt_av1_quantize_fp_64x64           = svt_av1_quantize_fp_64x64_avx512;

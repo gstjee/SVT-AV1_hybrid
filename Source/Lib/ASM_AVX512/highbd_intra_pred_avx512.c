@@ -1522,4 +1522,64 @@ void aom_highbd_smooth_h_predictor_64x64_avx512(uint16_t* dst, ptrdiff_t stride,
     (void)bd;
     smooth_h_pred_64x8(dst, stride, above, left, 8);
 }
+
+void svt_av1_filter_intra_edge_high_avx512(uint16_t* p, int32_t sz, int32_t strength) {
+    if (!strength)
+        return;
+
+    p[-1]                = p[0];
+    const __m512i last   = _mm512_set1_epi16((int16_t)p[sz - 1]);
+    const __m512i eight  = _mm512_set1_epi16(8);
+    _mm_storeu_si128((__m128i*)&p[sz], _mm512_castsi512_si128(last));
+
+    uint16_t* in        = (strength == 3) ? p - 1 : p;
+    uint16_t* out       = p + 1;
+    int32_t   len       = sz - 1;
+    uint16_t  saved0    = 0;
+    uint16_t  saved1    = 0;
+    int32_t   has_saved = 0;
+
+    while (len > 0) {
+        const int32_t   n_out = (len < 32) ? len : 32;
+        const __mmask32 k     = (n_out == 32) ? 0xFFFFFFFFu : ((1u << n_out) - 1u);
+        __m512i         in0   = _mm512_mask_loadu_epi16(last, k, in + 0);
+        __m512i         in1   = _mm512_mask_loadu_epi16(last, k, in + 1);
+        const __m512i   in2   = _mm512_mask_loadu_epi16(last, k, in + 2);
+        __m512i         res;
+
+        if (has_saved) {
+            in0 = _mm512_mask_set1_epi16(in0, 1u, (int16_t)saved0);
+            if (strength == 3) {
+                in0 = _mm512_mask_set1_epi16(in0, 2u, (int16_t)saved1);
+                in1 = _mm512_mask_set1_epi16(in1, 1u, (int16_t)saved1);
+            }
+        }
+
+        if (strength == 1) {
+            const __m512i s02 = _mm512_add_epi16(in0, in2);
+            res               = _mm512_add_epi16(_mm512_slli_epi16(s02, 2), _mm512_slli_epi16(in1, 3));
+        } else if (strength == 2) {
+            const __m512i s02 = _mm512_add_epi16(in0, in2);
+            res               = _mm512_add_epi16(_mm512_mullo_epi16(s02, _mm512_set1_epi16(5)),
+                                                 _mm512_mullo_epi16(in1, _mm512_set1_epi16(6)));
+        } else {
+            const __m512i in3  = _mm512_mask_loadu_epi16(last, k, in + 3);
+            const __m512i in4  = _mm512_mask_loadu_epi16(last, k, in + 4);
+            const __m512i s04  = _mm512_add_epi16(in0, in4);
+            const __m512i s123 = _mm512_add_epi16(_mm512_add_epi16(in1, in2), in3);
+            res                = _mm512_add_epi16(_mm512_slli_epi16(s04, 1), _mm512_slli_epi16(s123, 2));
+        }
+
+        res = _mm512_srli_epi16(_mm512_add_epi16(res, eight), 4);
+        if (len > 32) {
+            saved0    = in[32];
+            saved1    = in[33];
+            has_saved = 1;
+        }
+        _mm512_mask_storeu_epi16(out, k, res);
+        in += 32;
+        out += 32;
+        len -= n_out;
+    }
+}
 #endif

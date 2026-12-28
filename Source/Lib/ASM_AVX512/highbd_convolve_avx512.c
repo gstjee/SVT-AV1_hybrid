@@ -389,4 +389,176 @@ void svt_av1_highbd_jnt_convolve_2d_avx512(const uint16_t* src, int32_t src_stri
     }
 }
 
+void svt_av1_highbd_jnt_convolve_x_avx512(const uint16_t* src, int32_t src_stride, uint16_t* dst0, int32_t dst_stride0,
+                                          int32_t w, int32_t h, const InterpFilterParams* filter_params_x,
+                                          const InterpFilterParams* filter_params_y, const int32_t subpel_x_q4,
+                                          const int32_t subpel_y_q4, ConvolveParams* conv_params, int32_t bd) {
+    if (w < 16 || (w & 15)) {
+        svt_av1_highbd_jnt_convolve_x_avx2(src,
+                                           src_stride,
+                                           dst0,
+                                           dst_stride0,
+                                           w,
+                                           h,
+                                           filter_params_x,
+                                           filter_params_y,
+                                           subpel_x_q4,
+                                           subpel_y_q4,
+                                           conv_params,
+                                           bd);
+        return;
+    }
+
+    ConvBufType*          dst        = conv_params->dst;
+    const int32_t         dst_stride = conv_params->dst_stride;
+    const int32_t         fo_horiz   = filter_params_x->taps / 2 - 1;
+    const uint16_t* const src_ptr    = src - fo_horiz;
+    const int32_t         bits       = FILTER_BITS - conv_params->round_1;
+    const int32_t         do_average = conv_params->do_average;
+    const int32_t         use_jnt    = conv_params->use_jnt_comp_avg;
+    const __m512i         wt0        = _mm512_set1_epi32(conv_params->fwd_offset);
+    const __m512i         wt1        = _mm512_set1_epi32(conv_params->bck_offset);
+    const __m256i         zero256    = _mm256_setzero_si256();
+    (void)filter_params_y;
+    (void)subpel_y_q4;
+
+    __m512i coeffs_x[4];
+    prepare_coeffs_8tap_avx512(filter_params_x, subpel_x_q4, coeffs_x);
+
+    const __m512i round_const_x    = _mm512_set1_epi32((1 << conv_params->round_0) >> 1);
+    const __m128i round_shift_x    = _mm_cvtsi32_si128(conv_params->round_0);
+    const __m128i round_shift_bits = _mm_cvtsi32_si128(bits);
+    const int32_t offset_0         = bd + 2 * FILTER_BITS - conv_params->round_0 - conv_params->round_1;
+    const __m512i offset_const     = _mm512_set1_epi32((1 << offset_0) + (1 << (offset_0 - 1)));
+    const int32_t rounding_shift   = 2 * FILTER_BITS - conv_params->round_0 - conv_params->round_1;
+    const __m512i rounding_const   = _mm512_set1_epi32((1 << rounding_shift) >> 1);
+    const __m256i clp_pxl          = _mm256_set1_epi16((int16_t)(bd == 10 ? 1023 : (bd == 12 ? 4095 : 255)));
+
+    assert(bits >= 0);
+
+    for (int32_t i = 0; i < h; ++i) {
+        const uint16_t* sp = src_ptr + i * src_stride;
+        ConvBufType*    dp = dst + i * dst_stride;
+        uint16_t*       op = dst0 + i * dst_stride0;
+        for (int32_t j = 0; j < w; j += 16) {
+            const uint16_t* row = sp + j;
+            __m512i         s[4];
+            s[0] = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_loadu_si256((const __m256i*)(row + 0))),
+                                      _mm256_loadu_si256((const __m256i*)(row + 1)),
+                                      1);
+            s[1] = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_loadu_si256((const __m256i*)(row + 2))),
+                                      _mm256_loadu_si256((const __m256i*)(row + 3)),
+                                      1);
+            s[2] = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_loadu_si256((const __m256i*)(row + 4))),
+                                      _mm256_loadu_si256((const __m256i*)(row + 5)),
+                                      1);
+            s[3] = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_loadu_si256((const __m256i*)(row + 6))),
+                                      _mm256_loadu_si256((const __m256i*)(row + 7)),
+                                      1);
+
+            __m512i res = convolve16_8tap_avx512(s, coeffs_x);
+            res         = _mm512_sra_epi32(_mm512_add_epi32(res, round_const_x), round_shift_x);
+            res         = _mm512_add_epi32(_mm512_sll_epi32(res, round_shift_bits), offset_const);
+
+            const __m256i e    = _mm512_castsi512_si256(res);
+            const __m256i o    = _mm512_extracti64x4_epi64(res, 1);
+            const __m256i u_lo = _mm256_unpacklo_epi32(e, o);
+            const __m256i u_hi = _mm256_unpackhi_epi32(e, o);
+
+            if (do_average) {
+                const __m512i res_u    = _mm512_inserti64x4(_mm512_castsi256_si512(u_lo), u_hi, 1);
+                const __m256i d16      = _mm256_loadu_si256((const __m256i*)(dp + j));
+                const __m512i data_ref = _mm512_inserti64x4(
+                    _mm512_castsi256_si512(_mm256_unpacklo_epi16(d16, zero256)),
+                    _mm256_unpackhi_epi16(d16, zero256),
+                    1);
+                const __m512i avg = hbd_comp_avg_avx512(data_ref, res_u, wt0, wt1, use_jnt);
+                const __m512i rnd = hbd_convolve_rounding_avx512(avg, offset_const, rounding_const, rounding_shift);
+                const __m256i r16 = _mm256_packus_epi32(_mm512_castsi512_si256(rnd), _mm512_extracti64x4_epi64(rnd, 1));
+                _mm256_storeu_si256((__m256i*)(op + j), _mm256_min_epi16(r16, clp_pxl));
+            } else {
+                _mm256_storeu_si256((__m256i*)(dp + j), _mm256_packus_epi32(u_lo, u_hi));
+            }
+        }
+    }
+}
+
+void svt_av1_highbd_jnt_convolve_2d_copy_avx512(const uint16_t* src, int32_t src_stride, uint16_t* dst0,
+                                                int32_t dst_stride0, int32_t w, int32_t h,
+                                                const InterpFilterParams* filter_params_x,
+                                                const InterpFilterParams* filter_params_y, const int32_t subpel_x_q4,
+                                                const int32_t subpel_y_q4, ConvolveParams* conv_params, int32_t bd) {
+    if (w < 16 || (w & 15)) {
+        svt_av1_highbd_jnt_convolve_2d_copy_avx2(src,
+                                                 src_stride,
+                                                 dst0,
+                                                 dst_stride0,
+                                                 w,
+                                                 h,
+                                                 filter_params_x,
+                                                 filter_params_y,
+                                                 subpel_x_q4,
+                                                 subpel_y_q4,
+                                                 conv_params,
+                                                 bd);
+        return;
+    }
+
+    ConvBufType*  dst        = conv_params->dst;
+    const int32_t dst_stride = conv_params->dst_stride;
+    const int32_t bits       = FILTER_BITS * 2 - conv_params->round_1 - conv_params->round_0;
+    const __m128i lshift     = _mm_cvtsi32_si128(bits);
+    const int32_t do_average = conv_params->do_average;
+    const int32_t use_jnt    = conv_params->use_jnt_comp_avg;
+    const int32_t offset_0   = bd + 2 * FILTER_BITS - conv_params->round_0 - conv_params->round_1;
+    const int32_t offset     = (1 << offset_0) + (1 << (offset_0 - 1));
+    (void)filter_params_x;
+    (void)filter_params_y;
+    (void)subpel_x_q4;
+    (void)subpel_y_q4;
+    assert(bits <= 4);
+
+    if (!do_average) {
+        const __m512i off16 = _mm512_set1_epi16((int16_t)offset);
+        for (int32_t i = 0; i < h; ++i) {
+            const uint16_t* sp = src + i * src_stride;
+            ConvBufType*    dp = dst + i * dst_stride;
+            int32_t         j  = 0;
+            for (; j + 32 <= w; j += 32) {
+                const __m512i v = _mm512_sll_epi16(_mm512_loadu_si512(sp + j), lshift);
+                _mm512_storeu_si512(dp + j, _mm512_adds_epu16(v, off16));
+            }
+            if (j < w) {
+                const __m256i v = _mm256_sll_epi16(_mm256_loadu_si256((const __m256i*)(sp + j)), lshift);
+                _mm256_storeu_si256((__m256i*)(dp + j), _mm256_adds_epu16(v, _mm512_castsi512_si256(off16)));
+            }
+        }
+        return;
+    }
+
+    const __m512i wt0            = _mm512_set1_epi32(conv_params->fwd_offset);
+    const __m512i wt1            = _mm512_set1_epi32(conv_params->bck_offset);
+    const __m512i offset_const   = _mm512_set1_epi32(offset);
+    const int32_t rounding_shift = 2 * FILTER_BITS - conv_params->round_0 - conv_params->round_1;
+    const __m512i rounding_const = _mm512_set1_epi32((1 << rounding_shift) >> 1);
+    const __m512i zero512        = _mm512_setzero_si512();
+    const __m256i clp_pxl        = _mm256_set1_epi16((int16_t)(bd == 10 ? 1023 : (bd == 12 ? 4095 : 255)));
+
+    for (int32_t i = 0; i < h; ++i) {
+        const uint16_t* sp = src + i * src_stride;
+        ConvBufType*    dp = dst + i * dst_stride;
+        uint16_t*       op = dst0 + i * dst_stride0;
+        for (int32_t j = 0; j < w; j += 16) {
+            const __m256i sv   = _mm256_sll_epi16(_mm256_loadu_si256((const __m256i*)(sp + j)), lshift);
+            const __m256i dv   = _mm256_loadu_si256((const __m256i*)(dp + j));
+            const __m512i res  = _mm512_add_epi32(_mm512_cvtepu16_epi32(sv), offset_const);
+            const __m512i dref = _mm512_cvtepu16_epi32(dv);
+            const __m512i avg  = hbd_comp_avg_avx512(dref, res, wt0, wt1, use_jnt);
+            const __m512i rnd  = hbd_convolve_rounding_avx512(avg, offset_const, rounding_const, rounding_shift);
+            const __m256i out  = _mm512_cvtusepi32_epi16(_mm512_max_epi32(rnd, zero512));
+            _mm256_storeu_si256((__m256i*)(op + j), _mm256_min_epi16(out, clp_pxl));
+        }
+    }
+}
+
 #endif // EN_AVX512_SUPPORT
