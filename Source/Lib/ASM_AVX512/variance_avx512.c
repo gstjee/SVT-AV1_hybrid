@@ -754,6 +754,37 @@ static INLINE int variance_final_2048_avx512(__m512i vsse, __m512i vsum, unsigne
     return variance_final_from_32bit_sum_avx512(vsse, vsum_128, sse);
 }
 
+static INLINE void variance16_avx512(const uint8_t* src, const int src_stride, const uint8_t* ref, const int ref_stride,
+                                     const int h, __m512i* const vsse, __m512i* const vsum) {
+    *vsum = _mm512_setzero_si512();
+
+    for (int i = 0; i < (h >> 2); i++) {
+        const __m512i s = _mm512_inserti32x4(
+            _mm512_inserti32x4(
+                _mm512_inserti32x4(_mm512_castsi128_si512(_mm_loadu_si128((const __m128i*)src)),
+                                   _mm_loadu_si128((const __m128i*)(src + src_stride)),
+                                   1),
+                _mm_loadu_si128((const __m128i*)(src + 2 * src_stride)),
+                2),
+            _mm_loadu_si128((const __m128i*)(src + 3 * src_stride)),
+            3);
+        const __m512i r = _mm512_inserti32x4(
+            _mm512_inserti32x4(
+                _mm512_inserti32x4(_mm512_castsi128_si512(_mm_loadu_si128((const __m128i*)ref)),
+                                   _mm_loadu_si128((const __m128i*)(ref + ref_stride)),
+                                   1),
+                _mm_loadu_si128((const __m128i*)(ref + 2 * ref_stride)),
+                2),
+            _mm_loadu_si128((const __m128i*)(ref + 3 * ref_stride)),
+            3);
+
+        variance_kernel_avx512(s, r, vsse, vsum);
+
+        src += (src_stride << 2);
+        ref += (ref_stride << 2);
+    }
+}
+
 static INLINE void variance32_avx512(const uint8_t* src, const int src_stride, const uint8_t* ref, const int ref_stride,
                                      const int h, __m512i* const vsse, __m512i* const vsum) {
     *vsum = _mm512_setzero_si512();
@@ -837,6 +868,7 @@ AOM_VAR_LOOP_AVX512(128, 128, 14, 16); // 128x16 * (128/16)
         return *sse - (uint32_t)(((int64_t)sum * sum) >> bits);                                      \
     }
 
+AOM_VAR_NO_LOOP_AVX512(16, 16, 8, 512);
 AOM_VAR_NO_LOOP_AVX512(32, 8, 8, 512);
 AOM_VAR_NO_LOOP_AVX512(32, 16, 9, 512);
 AOM_VAR_NO_LOOP_AVX512(32, 32, 10, 1024);

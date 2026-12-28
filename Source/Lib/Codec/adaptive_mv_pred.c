@@ -1057,23 +1057,39 @@ void setup_ref_mv_list(PictureControlSet* pcs, const Av1Common* cm, MacroBlockD*
                 mv_slot = (uint8_t)(mv_slot + (blk_col_end + step_w - 1) / step_w);
                 continue;
             }
-            const TPL_MV_REF* tpl_row = tpl_mvs + (abs_row >> 1) * tpl_stride;
-            for (int blk_col = 0; blk_col < blk_col_end; blk_col += step_w) {
-                const int abs_col = mi_col + blk_col + col_bias;
-                if (abs_col >= col_start && abs_col < col_end) {
-                    const TPL_MV_REF* m = tpl_row + (abs_col >> 1);
-                    if (m->mfmv0.as_int != INVALID_MV) {
-                        const int den        = AOMMIN(m->ref_frame_offset, MAX_FRAME_DISTANCE);
-                        tpl_cache[tpl_cnt].mv   = m->mfmv0;
-                        tpl_cache[tpl_cnt].dm   = (int16_t)div_mult[den];
-                        tpl_cache[tpl_cnt].slot = mv_slot;
-                        tpl_cache[tpl_cnt].pad  = 0;
-                        if (blk_row == 0 && blk_col == 0) {
-                            tpl_origin_ok = 1;
-                        }
-                        tpl_cnt++;
-                    }
+            const TPL_MV_REF* tpl_row  = tpl_mvs + (abs_row >> 1) * tpl_stride;
+            const int         base_col = mi_col + col_bias;
+            // Prefetch next row's TPL MV cache line to hide L2/L3 latency across rows.
+            if (blk_row + step_h < blk_row_end) {
+                const int next_row = abs_row + step_h;
+                if (next_row >= row_start && next_row < row_end) {
+                    const int pf_col = (base_col >= col_start && base_col < col_end) ? base_col : col_start;
+                    __builtin_prefetch(tpl_mvs + (next_row >> 1) * tpl_stride + (pf_col >> 1), 0, 1);
                 }
+            }
+            int blk_col = 0;
+            if (base_col < col_start) {
+                const int skip = (col_start - base_col + step_w - 1) / step_w;
+                blk_col        = skip * step_w;
+                mv_slot        = (uint8_t)(mv_slot + skip);
+            }
+            const int col_lim = AOMMIN(blk_col_end, col_end - base_col);
+            for (; blk_col < col_lim; blk_col += step_w) {
+                const TPL_MV_REF* m = tpl_row + ((base_col + blk_col) >> 1);
+                if (m->mfmv0.as_int != INVALID_MV) {
+                    const int den           = AOMMIN(m->ref_frame_offset, MAX_FRAME_DISTANCE);
+                    tpl_cache[tpl_cnt].mv   = m->mfmv0;
+                    tpl_cache[tpl_cnt].dm   = (int16_t)div_mult[den];
+                    tpl_cache[tpl_cnt].slot = mv_slot;
+                    tpl_cache[tpl_cnt].pad  = 0;
+                    if (blk_row == 0 && blk_col == 0) {
+                        tpl_origin_ok = 1;
+                    }
+                    tpl_cnt++;
+                }
+                mv_slot++;
+            }
+            for (; blk_col < blk_col_end; blk_col += step_w) {
                 mv_slot++;
             }
         }
@@ -1109,6 +1125,10 @@ void setup_ref_mv_list(PictureControlSet* pcs, const Av1Common* cm, MacroBlockD*
         }
     }
 
+    // Cache clamped relative reference distances once per single ref across tot_refs.
+    int     cur_offset_cache[REF_FRAMES];
+    uint8_t cur_offset_valid[REF_FRAMES] = {0};
+
     // ---- per-ref: nearest weighting, temporal MVP, outer scans, mode context, sort, clamp ----
     for (uint32_t r = 0; r < tot_refs; ++r) {
         const MvReferenceFrame ref_frame        = ref_frames[r];
@@ -1132,31 +1152,38 @@ void setup_ref_mv_list(PictureControlSet* pcs, const Av1Common* cm, MacroBlockD*
         //CHKN  MFMV - get canididates from reference frames- orderHint has to be on, in order to scale the vectors.
         if (pcs->ppcs->frm_hdr.use_ref_frame_mvs) {
             if (tpl_cnt > 0) {
-                int     cur_offset_0;
-                int     cur_offset_1 = 0;
-                uint8_t list_idx0    = get_list_idx(rf[0]);
-                uint8_t ref_idx_l0   = get_ref_frame_idx(rf[0]);
-
                 const int cur_frame_index = pcs->ppcs->cur_order_hint;
-                const int frame0_index =
-                    ((EbReferenceObject*)pcs->ref_pic_ptr_array[list_idx0][ref_idx_l0]->object_ptr)->order_hint;
-                cur_offset_0 = get_relative_dist(
-                    &pcs->ppcs->scs->seq_header.order_hint_info, cur_frame_index, frame0_index);
+                const MvReferenceFrame r0 = rf[0];
+                if (!cur_offset_valid[r0]) {
+                    const uint8_t list_idx0  = get_list_idx(r0);
+                    const uint8_t ref_idx_l0 = get_ref_frame_idx(r0);
+                    const int     frame0_index =
+                        ((EbReferenceObject*)pcs->ref_pic_ptr_array[list_idx0][ref_idx_l0]->object_ptr)->order_hint;
+                    const int dist0 = get_relative_dist(
+                        &pcs->ppcs->scs->seq_header.order_hint_info, cur_frame_index, frame0_index);
+                    cur_offset_cache[r0] = dist0 > 0 ? AOMMIN(dist0, MAX_FRAME_DISTANCE)
+                                                     : AOMMAX(dist0, -MAX_FRAME_DISTANCE);
+                    cur_offset_valid[r0] = 1;
+                }
+                const int cur_offset_0_c = cur_offset_cache[r0];
+                int       cur_offset_1_c = 0;
 
                 if (rf[1] != NONE_FRAME) {
-                    uint8_t   list_idx1  = get_list_idx(rf[1]);
-                    uint8_t   ref_idx_l1 = get_ref_frame_idx(rf[1]);
-                    const int frame1_index =
-                        ((EbReferenceObject*)pcs->ref_pic_ptr_array[list_idx1][ref_idx_l1]->object_ptr)->order_hint;
-                    cur_offset_1 = get_relative_dist(
-                        &pcs->ppcs->scs->seq_header.order_hint_info, cur_frame_index, frame1_index);
+                    const MvReferenceFrame r1 = rf[1];
+                    if (!cur_offset_valid[r1]) {
+                        const uint8_t list_idx1  = get_list_idx(r1);
+                        const uint8_t ref_idx_l1 = get_ref_frame_idx(r1);
+                        const int     frame1_index =
+                            ((EbReferenceObject*)pcs->ref_pic_ptr_array[list_idx1][ref_idx_l1]->object_ptr)->order_hint;
+                        const int dist1 = get_relative_dist(
+                            &pcs->ppcs->scs->seq_header.order_hint_info, cur_frame_index, frame1_index);
+                        cur_offset_cache[r1] = dist1 > 0 ? AOMMIN(dist1, MAX_FRAME_DISTANCE)
+                                                         : AOMMAX(dist1, -MAX_FRAME_DISTANCE);
+                        cur_offset_valid[r1] = 1;
+                    }
+                    cur_offset_1_c = cur_offset_cache[r1];
                 }
-
-                const int cur_offset_0_c = cur_offset_0 > 0 ? AOMMIN(cur_offset_0, MAX_FRAME_DISTANCE)
-                                                            : AOMMAX(cur_offset_0, -MAX_FRAME_DISTANCE);
-                const int cur_offset_1_c = cur_offset_1 > 0 ? AOMMIN(cur_offset_1, MAX_FRAME_DISTANCE)
-                                                            : AOMMAX(cur_offset_1, -MAX_FRAME_DISTANCE);
-                const int allow_hp       = pcs->ppcs->frm_hdr.allow_high_precision_mv;
+                const int allow_hp = pcs->ppcs->frm_hdr.allow_high_precision_mv;
 
                 for (int i = 0; i < tpl_cnt; ++i) {
                     add_tpl_ref_mv_cached(tpl_cache[i].mv,

@@ -2612,6 +2612,45 @@ Overall takeaway: **`LTO=ON`** gives **2.7–3.8% faster** consistently across b
   - **FPS:** `28.512 → 31.716` (**111.24%** of baseline, **11.24% faster**; peak `31.818 fps` — new 8-bit best)
   - **User CPU:** `57.01 → 50.88s` (**89.26%** of baseline, **12.03% faster**, **`6.13s` saved** — new 8-bit best)
 
+---
+
+## 75. `h_v2.50` — `setup_ref_mv_list` Prefetch/Cache & Final Top-120 AVX2→AVX-512 Upgrades
+
+### Findings (`sym_h_v249_10b.txt`)
+- **`setup_ref_mv_list` (`#3`, `1.68%`, `1,007` samples):** `0x335ac` (`53` samples, `5.3%`) hit on `cmp [r8], INVALID_MV; je` inside the `tpl_mvs` loop (re-checking `col_start`/`col_end` per column + L2/L3 cache misses across rows); `0x3488c` (`11` samples) redundantly recomputed `order_hint` relative distance across compound refs sharing the same single ref.
+- **Remaining Top-120 AVX2-only kernels (`0.99%`, `593` samples):**
+  - `fdct8x8_avx2` (`0.29%`) + `svt_av1_fwd_txfm2d_8x8_avx2` (`0.22%`, `337` stack refs, `12` calls): `lowbd_fwd_txfm_small_avx512.c` fell back to AVX2 whenever `bd != 8`.
+  - `svt_aom_variance16x16_avx2` (`0.27%`): no `variance16x16_avx512` existed.
+  - `svt_av1_highbd_dr_prediction_z2_avx2` (`0.21%`): `intra_pred_avx512.c` fell back to AVX2 for `bw < 16` whenever `upsample_above || upsample_left`.
+
+### Changes
+1. **`Source/Lib/Codec/adaptive_mv_pred.c`:**
+   - Hoisted `col_start`/`col_end` clamping outside the inner `blk_col` loop in `setup_ref_mv_list` and added `__builtin_prefetch` on the next `tpl_mvs` row.
+   - Cached clamped `cur_offset` per single ref frame (`cur_offset_cache[REF_FRAMES]`) across `tot_refs`.
+2. **`Source/Lib/ASM_AVX512/variance_avx512.c`, `Source/Lib/Codec/aom_dsp_rtcd.{h,c}`:**
+   - Added `svt_aom_variance16x16_avx512` (packs 4×16-byte rows into one ZMM via `_mm512_inserti32x4`, `max_pixel=512`), wired via `SET_SSE2_AVX2_AVX512`.
+3. **`Source/Lib/ASM_AVX512/lowbd_fwd_txfm_small_avx512.c`:**
+   - Added exact 32-bit EVEX `svt_av1_fwd_txfm2d_8x8_hbd_avx512` covering all 16 `tx_type`s for `bd != EB_EIGHT_BIT`, keeping butterflies and 8×8 transpose in 32 YMM registers with zero out-of-line calls.
+4. **`Source/Lib/ASM_AVX512/intra_pred_avx512.c`:**
+   - Added `highbd_dr_prediction_z2_small_up_avx512` handling `upsample_above`/`upsample_left` for `bw < 16` (`bh <= 32`; unit-tested **800/800** PASS across AV1 zone-2 angles).
+5. **`Source/API/EbSvtAv1Enc.h`:** bumped `SVT_AV1_HYBRID_VERSION` to `"h_v2.50"`.
+
+### Measured Profile Reduction, Verification & 15W Interleaved Benchmark
+- **`SIGPROF` (`sym_h_v249_10b.txt → sym_h_v250_10b.txt`):**
+  - `setup_ref_mv_list`: **`1,007 (1.68%) → 952 (1.60%)`** (`INVALID_MV` hit dropped **`53 (5.3%) → 24 (2.5%)`**, `2.21×` smaller).
+  - `svt_aom_variance16x16`: `avx2` **`159 (0.27%) → gone`**, `avx512` **`141 (0.24%)`** (`0` stack refs, `0` calls).
+  - `svt_av1_fwd_txfm2d_8x8`: `fdct8x8_avx2` (`171`) + `8x8_avx2` (`130`) = **`301 (0.51%) → gone`**, `8x8_avx512` **`263 (0.44%)`** (`337 → 173` stack refs, `12 → 0` calls).
+  - `svt_av1_highbd_dr_prediction_z2`: `avx2` **`125 (0.21%) → gone`**, combined `avx2 + avx512` **`367 (0.61%) → 279 (0.47%)`** (**24% fewer samples**).
+- **Bit-exact SHA-256:** **8/8 PASS** with all 4 hybrid flags enabled (4× 10-bit + 4× 8-bit on `H_10s` CRF 24/32/36 and `testsrc2` CRF 34).
+- **10-bit `h_v2.50_10b` (`H_10s.y4m`, Preset 5, CRF 34, `--output-depth 10`, `WARMUP=2`, `RUNS=6`, 15W TDP):** `2332 → 2296 MHz`, `72.6 → 72.3°C`, **0 outliers**, **Bit-exact: YES** (`fd47462b023a6b38...`).
+  - **Wall:** `11.4000 → 10.1100s` (**88.68%** of baseline, **12.76% faster**; best round `10.08s` — new 10-bit best)
+  - **FPS:** `22.237 → 25.118` (**112.95%** of baseline, **12.95% faster**; peak `25.170 fps` — new 10-bit best)
+  - **User CPU:** `71.96 → 63.03s` (**87.59%** of baseline, **14.17% faster**, **`8.93s` saved** — new 10-bit best; best round `62.92s`)
+- **8-bit `h_v2.50_8b` (`H_10s.y4m`, Preset 5, CRF 34, `WARMUP=2`, `RUNS=6`, 15W TDP):** `2326 → 2320 MHz`, `73.1 → 73.2°C`, **Bit-exact: YES** (`be178d39abd6ba73...`; `base r4` replaced attempt 1).
+  - **Wall:** `8.8250 → 7.9300s` (**89.86%** of baseline, **11.29% faster**; best round `7.92s` — new 8-bit best)
+  - **FPS:** `28.782 → 32.030` (**111.29%** of baseline, **11.29% faster**; peak `32.085 fps` — new 8-bit best)
+  - **User CPU:** `56.90 → 50.63s` (**88.98%** of baseline, **12.38% faster**, **`6.27s` saved** — new 8-bit best)
+
 
 
 
