@@ -2766,6 +2766,31 @@ Overall takeaway: **`LTO=ON`** gives **2.7–3.8% faster** consistently across b
   - **FPS:** `22.486 → 25.440` (**113.14%** of baseline, **13.14% faster**; peak `25.610 fps` — new all-time 10-bit FPS record!)
   - **User CPU:** `71.66 → 62.56s` (**87.30%** of baseline, **14.55% faster**, **`9.10s` saved**; best round `62.25s`)
 
+## 79. h_v2.54 — Direct 10-bit SB Packing into `pcs->input_frame16bit`
+
+### Screening & Inspection
+- **`svt_aom_store16bit_input_src` (`343` samples, `0.59%` of 10-bit CPU):** compiled with SSE2 (`-mno-avx`) inside `Source/Lib/Codec/coding_loop.c`, copying `128 B`/`256 B` SB rows via 16-byte `movdqu`/`movups` loops.
+- **`svt_sad_loop_kernel_avx512_intrin` (`488` samples, `0.84%`):** hottest loop (`0x62cd40..0x62cdb8`) uses `vdbpsadbw`/`vpermd`/`vpermq` with 2× trailing `vmovdqa64` register moves; secondary YMM loop (`0x628146..0x62818c`) uses `vmpsadbw`. Left untouched in this commit.
+- **`pad_hbd_pictures()` (`Source/Lib/Codec/product_coding_loop.c:10487`):** only caller is `svt_aom_init_sb_data()` (line `11123`). It previously packed each SB into thread-local `ctx->input_sample16bit_buffer`, padded unconditionally, then copied the SB into `pcs->input_frame16bit` via `svt_aom_store16bit_input_src()` and returned `pcs->input_frame16bit`.
+
+### Changes Kept
+1. **`Source/Lib/Codec/product_coding_loop.c`:**
+   - In `pad_hbd_pictures()`, pack Y/U/V directly into `pcs->input_frame16bit` at `(sb_org_x, sb_org_y)` using `dst_pic->{y,u,v}_stride`.
+   - Guard `svt_aom_pad_input_picture_16bit()` behind `if (luma_pad_width || luma_pad_height)` and pad in-place on edge SBs.
+   - Removed the redundant `svt_aom_store16bit_input_src()` copy call from the MD path.
+2. **`Source/API/EbSvtAv1Enc.h`:** bumped `SVT_AV1_HYBRID_VERSION` to `"h_v2.54"`.
+
+### `SIGPROF`, Verification & 15W 10-bit Interleaved Benchmark
+- **`SIGPROF` (`sym_h_v253_10b.txt → sym_h_v254_directpack_10b.txt`, `57,909 → 58,422` total):**
+  - `svt_aom_store16bit_input_src`: **`343 (0.59%) → 0`** (eliminated, `0` samples in Top 500).
+  - `svt_compressed_packmsb_avx2_intrin`: `833 (1.44%) → 918 (1.57%)` (strided destination writes).
+  - **Combined total:** **`1,176 (2.03%) → 918 (1.57%)`** (**`78.06%` of `h_v2.53`**, `258` fewer samples).
+- **Bit-exact SHA-256 (10-bit):** **4/4 PASS** (`H_10s` CRF 24/32/34/36, 60 frames, all 4 hybrid flags enabled).
+- **10-bit `h_v2.54_10b` (`H_10s.y4m`, Preset 5, CRF 34, `--output-depth 10`, `WARMUP=2`, `RUNS=6`, 15W TDP):** `2319 → 2346 MHz`, `72.6 → 72.1°C`, 1 base outlier rerun (`r1`: `11.85s → 11.40s`), **Bit-exact: YES** (`fd47462b023a6b38...`).
+  - **Wall:** `11.3800 → 10.0050s` (**87.92%** of baseline, **13.74% faster**; best round `9.96s`)
+  - **FPS:** `22.269 → 25.379` (**113.97%** of baseline, **13.97% faster**; peak `25.464 fps`)
+  - **User CPU:** `71.82 → 62.57s` (**87.12%** of baseline, **14.78% faster**, **`9.25s` saved**; best round `62.32s`)
+
 
 
 
