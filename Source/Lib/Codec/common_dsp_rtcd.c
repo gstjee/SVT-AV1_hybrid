@@ -2385,6 +2385,7 @@ void svt_aom_enable_common_avx512_tx_opt(EbCpuFlags flags) {
         svt_full_distortion_kernel32_bits          = svt_full_distortion_kernel32_bits_avx512;
         svt_full_distortion_kernel_cbf_zero32_bits = svt_full_distortion_kernel_cbf_zero32_bits_avx512;
         svt_cdef_filter_block_8bit                 = svt_cdef_filter_block_8bit_avx512;
+        svt_av1_highbd_dr_prediction_z2            = svt_av1_highbd_dr_prediction_z2_avx512;
     }
     if (flags & EB_CPU_FLAGS_AVX512ICL) {
         svt_av1_convolve_2d_sr = svt_av1_convolve_2d_sr_avx512vnni;

@@ -251,6 +251,158 @@ void svt_av1_dr_prediction_z2_avx512(uint8_t* dst, ptrdiff_t stride, int32_t bw,
     dr_prediction_z2_hxw_avx512(bh, bw, dst, stride, above, left, dx, dy);
 }
 
+static void highbd_dr_prediction_z2_hxw_avx512(int32_t H, int32_t W, uint16_t* dst, ptrdiff_t stride,
+                                               const uint16_t* above, const uint16_t* left, int32_t dx, int32_t dy) {
+    // l0[i] = left[i - 1], l1[i] = left[i], i < H (max 64)
+    const __mmask64 hmask    = H >= 64 ? ~(__mmask64)0 : (((__mmask64)1 << H) - 1);
+    const __mmask32 hmask_lo = (__mmask32)hmask;
+    const __mmask32 hmask_hi = (__mmask32)(hmask >> 32);
+    const __m512i   l0_lo    = _mm512_maskz_loadu_epi16(hmask_lo, left - 1);
+    const __m512i   l0_hi    = _mm512_maskz_loadu_epi16(hmask_hi, left + 31);
+    const __m512i   l1_lo    = _mm512_maskz_loadu_epi16(hmask_lo, left);
+    const __m512i   l1_hi    = _mm512_maskz_loadu_epi16(hmask_hi, left + 32);
+    const __m512i   dy512    = _mm512_set1_epi16((int16_t)dy);
+    const __m512i   lane     = _mm512_cvtepu8_epi16(_mm256_setr_epi8(
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+        17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32));
+
+    if (W == 16) {
+        const __m512i colp1_ = _mm512_add_epi16(
+            _mm512_and_si512(_mm512_sub_epi16(lane, _mm512_set1_epi16(1)), _mm512_set1_epi16(15)),
+            _mm512_set1_epi16(1));
+        const __m512i row_hi = _mm512_mask_set1_epi16(_mm512_setzero_si512(), 0xffff0000, 64);
+        for (int32_t r = 0; r < H; r += 2) {
+            const int32_t   x0  = -(r + 1) * dx;
+            const int32_t   x1  = -(r + 2) * dx;
+            const int32_t   b0  = x0 >> 6;
+            const int32_t   b1  = x1 >> 6;
+            const uint32_t  nl0 = z2_left_lanes_mask(-1 - b0);
+            const uint32_t  nl1 = z2_left_lanes_mask(-1 - b1);
+            const __mmask32 lm  = (nl0 & 0xffffu) | ((nl1 & 0xffffu) << 16);
+            __m512i         res;
+            if (lm != 0xffffffffu) {
+                const __m256i a0_0 = _mm256_maskz_loadu_epi16((__mmask16)~nl0, above + b0);
+                const __m256i a1_0 = _mm256_maskz_loadu_epi16((__mmask16)~nl0, above + b0 + 1);
+                const __m256i a0_1 = _mm256_maskz_loadu_epi16((__mmask16)~nl1, above + b1);
+                const __m256i a1_1 = _mm256_maskz_loadu_epi16((__mmask16)~nl1, above + b1 + 1);
+                const __m512i a0   = _mm512_inserti64x4(_mm512_castsi256_si512(a0_0), a0_1, 1);
+                const __m512i a1   = _mm512_inserti64x4(_mm512_castsi256_si512(a1_0), a1_1, 1);
+                const __m512i sh   = _mm512_mask_set1_epi16(
+                    _mm512_set1_epi16((int16_t)((x0 & 0x3f) >> 1)), 0xffff0000, (int16_t)((x1 & 0x3f) >> 1));
+                res = z2_interp_avx512(a0, a1, sh);
+            } else {
+                res = _mm512_setzero_si512();
+            }
+            if (lm) {
+                const __m512i row6 = _mm512_add_epi16(_mm512_set1_epi16((int16_t)(r << 6)), row_hi);
+                res = _mm512_mask_blend_epi16(lm, res, z2_left_avx512(row6, colp1_, dy512, l0_lo, l0_hi, l1_lo, l1_hi));
+            }
+            _mm256_storeu_si256((__m256i*)dst, _mm512_castsi512_si256(res));
+            _mm256_storeu_si256((__m256i*)(dst + stride), _mm512_extracti64x4_epi64(res, 1));
+            dst += 2 * stride;
+        }
+        return;
+    }
+
+    for (int32_t r = 0; r < H; r++) {
+        const int32_t x      = -(r + 1) * dx;
+        const int32_t base_x = x >> 6;
+        const __m512i sh     = _mm512_set1_epi16((int16_t)((x & 0x3f) >> 1));
+        const __m512i row6   = _mm512_set1_epi16((int16_t)(r << 6));
+        for (int32_t j = 0; j < W; j += 32) {
+            const uint32_t nl = z2_left_lanes_mask(-1 - base_x - j);
+            __m512i        res;
+            if (nl != 0xffffffffu) {
+                const __m512i a0 = _mm512_maskz_loadu_epi16(~nl, above + base_x + j);
+                const __m512i a1 = _mm512_maskz_loadu_epi16(~nl, above + base_x + j + 1);
+                res              = z2_interp_avx512(a0, a1, sh);
+            } else {
+                res = _mm512_setzero_si512();
+            }
+            if (nl) {
+                const __m512i colp1 = _mm512_add_epi16(lane, _mm512_set1_epi16((int16_t)j));
+                res = _mm512_mask_blend_epi16(nl, res, z2_left_avx512(row6, colp1, dy512, l0_lo, l0_hi, l1_lo, l1_hi));
+            }
+            _mm512_storeu_si512((__m512i*)(dst + j), res);
+        }
+        dst += stride;
+    }
+}
+
+static void highbd_dr_prediction_z2_small_avx512(int32_t H, int32_t W, uint16_t* dst, ptrdiff_t stride,
+                                                 const uint16_t* above, const uint16_t* left, int32_t dx, int32_t dy) {
+    const __mmask64 hmask    = H >= 64 ? ~(__mmask64)0 : (((__mmask64)1 << H) - 1);
+    const __mmask32 hmask_lo = (__mmask32)hmask;
+    const __mmask32 hmask_hi = (__mmask32)(hmask >> 32);
+    const __m512i   l0_lo    = _mm512_maskz_loadu_epi16(hmask_lo, left - 1);
+    const __m512i   l0_hi    = _mm512_maskz_loadu_epi16(hmask_hi, left + 31);
+    const __m512i   l1_lo    = _mm512_maskz_loadu_epi16(hmask_lo, left);
+    const __m512i   l1_hi    = _mm512_maskz_loadu_epi16(hmask_hi, left + 32);
+    const __m512i   a0t      = _mm512_maskz_loadu_epi16((__mmask32)((1u << (W + 1)) - 1), above - 1);
+    const __m512i   a1t      = _mm512_maskz_loadu_epi16((__mmask32)((1u << W) - 1), above);
+    const __m512i   dy512    = _mm512_set1_epi16((int16_t)dy);
+    const int       log2w    = W == 4 ? 2 : 3;
+    const int       rows     = 32 >> log2w;
+    const __m512i   lane     = _mm512_cvtepu8_epi16(_mm256_setr_epi8(
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+        16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31));
+    const __m512i   col      = _mm512_and_si512(lane, _mm512_set1_epi16((int16_t)(W - 1)));
+    const __m512i   colp1    = _mm512_add_epi16(col, _mm512_set1_epi16(1));
+    const __m512i   row6o    = _mm512_slli_epi16(_mm512_srli_epi16(lane, log2w), 6);
+
+    for (int32_t r = 0; r < H; r += rows) {
+        __m512i bx = _mm512_setzero_si512(), sh = _mm512_setzero_si512();
+        for (int i = 0; i < rows; i++) {
+            const int32_t   x = -(r + i + 1) * dx;
+            const __mmask32 m = (__mmask32)((((uint64_t)1 << W) - 1) << (i * W));
+            bx                = _mm512_mask_set1_epi16(bx, m, (int16_t)((x >> 6) + 1));
+            sh                = _mm512_mask_set1_epi16(sh, m, (int16_t)((x & 0x3f) >> 1));
+        }
+        const __m512i   idx = _mm512_add_epi16(bx, col);
+        const __mmask32 lm  = _mm512_cmplt_epi16_mask(idx, _mm512_setzero_si512());
+        __m512i res = z2_interp_avx512(_mm512_permutexvar_epi16(idx, a0t), _mm512_permutexvar_epi16(idx, a1t), sh);
+        if (lm) {
+            const __m512i row6 = _mm512_add_epi16(_mm512_set1_epi16((int16_t)(r << 6)), row6o);
+            res = _mm512_mask_blend_epi16(lm, res, z2_left_avx512(row6, colp1, dy512, l0_lo, l0_hi, l1_lo, l1_hi));
+        }
+        DECLARE_ALIGNED(64, uint16_t, buf[32]);
+        _mm512_store_si512((__m512i*)buf, res);
+        const int n = H - r < rows ? H - r : rows;
+        if (W == 4) {
+            for (int i = 0; i < n; i++) {
+                memcpy(dst + (r + i) * stride, buf + i * 4, 8);
+            }
+        } else {
+            for (int i = 0; i < n; i++) {
+                memcpy(dst + (r + i) * stride, buf + i * 8, 16);
+            }
+        }
+    }
+}
+
+void svt_av1_highbd_dr_prediction_z2_avx512(uint16_t* dst, ptrdiff_t stride, int32_t bw, int32_t bh,
+                                            const uint16_t* above, const uint16_t* left, int32_t upsample_above,
+                                            int32_t upsample_left, int32_t dx, int32_t dy, int32_t bd) {
+    assert(dx > 0);
+    assert(dy > 0);
+    if (bd >= 12) {
+        svt_av1_highbd_dr_prediction_z2_avx2(
+            dst, stride, bw, bh, above, left, upsample_above, upsample_left, dx, dy, bd);
+        return;
+    }
+    if (bw < 16) {
+        if (upsample_above || upsample_left) {
+            svt_av1_highbd_dr_prediction_z2_avx2(
+                dst, stride, bw, bh, above, left, upsample_above, upsample_left, dx, dy, bd);
+        } else {
+            highbd_dr_prediction_z2_small_avx512(bh, bw, dst, stride, above, left, dx, dy);
+        }
+        return;
+    }
+    assert(!upsample_above && !upsample_left);
+    highbd_dr_prediction_z2_hxw_avx512(bh, bw, dst, stride, above, left, dx, dy);
+}
+
 // -----------------------------------------------------------------------------
 // h_v2.2: --enable-intra-opt — AVX-512BW/VL SMOOTH / SMOOTH_V / SMOOTH_H (w=16/32/64)
 // Precomputes top/weight terms once outside the y loop; w=4/8 stay SSSE3.

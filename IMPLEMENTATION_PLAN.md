@@ -2267,6 +2267,31 @@ Overall takeaway: **`LTO=ON`** gives **2.7–3.8% faster** consistently across b
   - **FPS:** `28.735 → 31.918` (**111.08%** of baseline, **11.08% faster**; peak `32.049 fps`)
   - **User CPU:** `57.00 → 50.87s` (**89.25%** of baseline, **12.05% faster**, `6.13s` saved)
 
+## 62. `h_v2.37` — AVX-512BW 10-bit `highbd_dr_prediction_z2`
+
+### Changes
+1. **`Source/Lib/ASM_AVX512/intra_pred_avx512.c` (`svt_av1_highbd_dr_prediction_z2_avx512`):**
+   - Added `highbd_dr_prediction_z2_hxw_avx512` (32 pixels/step for `W >= 32`, 2 rows/step for `W == 16`) and `highbd_dr_prediction_z2_small_avx512` (8 rows/step for `W == 4`, 4 rows/step for `W == 8`), reusing `z2_interp_avx512`, `z2_left_avx512`, and `z2_left_lanes_mask`.
+   - Replaced AVX2's stack round-trip (`base_y_c[16]`) and 32 scalar `movzx` loads per 16 pixels with 4 masked 16-bit loads (`_mm512_maskz_loadu_epi16`) and in-register `_mm512_permutex2var_epi16` table lookups.
+   - Falls back to `svt_av1_highbd_dr_prediction_z2_avx2` for `bd >= 12` or `bw < 16` with edge upsampling enabled.
+2. **`Source/Lib/Codec/common_dsp_rtcd.h`, `Source/Lib/Codec/common_dsp_rtcd.c`:**
+   - Declared and bound `svt_av1_highbd_dr_prediction_z2 = svt_av1_highbd_dr_prediction_z2_avx512` inside `svt_aom_enable_common_avx512_tx_opt()` under `EB_CPU_FLAGS_AVX512BW | EB_CPU_FLAGS_AVX512VL`.
+3. **`tools/hybrid_bench/bench_p5_1080p.sh`:**
+   - Added `OUTPUT_DEPTH` env override forwarding `--output-depth` to both baseline and hybrid `COMMON_ARGS` for fair 10-bit comparisons.
+4. **`Source/API/EbSvtAv1Enc.h`:** bumped `SVT_AV1_HYBRID_VERSION` to `"h_v2.37"`.
+
+### Rejected Experiment (10-bit `pack_unpack_avx512.c`)
+- Tested AVX-512BW replacements for `svt_enc_msb_pack2d`, `svt_compressed_packmsb`, `svt_enc_msb_un_pack2d`, and `svt_unpack_and_2bcompress` (6/6 SHA-256 PASS). Reverted cleanly after 6-round 15W 10-bit bench showed no real gain (`wall 11.4550 → 10.6900s`, 93.32% of baseline / 7.16% faster; `user CPU 72.32 → 66.69s`, 92.22% of baseline vs `h_v2.36`'s 92.33% wall and 92.12% user CPU): `pack2d` fell back to AVX2 on `width == 48`/`16` (`582` samples), while the other three kernels were L2/DRAM bandwidth-bound.
+
+### Bit-Exact Verification & 15W Interleaved Benchmark (`H_10s.y4m` + `testsrc2`, Preset 5, `--output-depth 10`)
+- **Bit-exact SHA-256:** **4/4 10-bit PASS** (`H_10s` CRF 24/32/36 + `testsrc2` CRF 34) + **8-bit PASS** (`H_10s` CRF 34).
+- `SIGPROF` (`h_v2.36` vs `h_v2.37`, `--output-depth 10`, `drops=0`): `svt_av1_highbd_dr_prediction_z2` **`1,061` (`avx2`, `9,424 B`, `157` stack refs) → `187` (`avx512`, `2,992 B`, `26` stack refs)** (**5.67× faster**, **82.4%** sample reduction).
+- **10-bit Baseline (`h_v2.36`, `WARMUP=1`, `RUNS=4`, 15W TDP):** wall `11.4150 → 10.5400s` (**92.33%** of baseline, **8.30% faster**), fps `22.204 → 24.092` (**108.50%**, **8.50% faster**), user CPU `71.81 → 66.15s` (**92.12%**, **8.56% faster**, `5.66s` saved).
+- **10-bit `h_v2.37` (`H_10s.y4m`, CRF 34, `--output-depth 10`, `WARMUP=2`, `RUNS=6`, 15W TDP):** `2283 → 2304 MHz`, `74.9 → 74.9°C`, **Bit-exact: YES** (`fd47462b023a6b38...`; `hyb r5` outlier replaced on attempt 1).
+  - **Wall:** `11.4900 → 10.5950s` (**92.21%** of baseline, **8.45% faster**)
+  - **FPS:** `22.045 → 23.947` (**108.63%** of baseline, **8.63% faster**)
+  - **User CPU:** `72.49 → 66.12s` (**91.22%** of baseline, **9.63% faster**, **`6.37s` saved**)
+
 
 
 

@@ -63,10 +63,12 @@ KEYINT="${KEYINT-$DEFAULT_KEYINT}"
 WARMUP="${WARMUP:-2}"
 RUNS="${RUNS:-4}"
 FRAMES="${FRAMES:-}"
+OUTPUT_DEPTH="${OUTPUT_DEPTH:-}"
 
 COMMON_ARGS=(--preset "$PRESET" --crf "$CRF" --no-progress 1)
 if [[ -n "$KEYINT" ]]; then COMMON_ARGS+=(--keyint "$KEYINT"); fi
 if [[ -n "$FRAMES" ]]; then COMMON_ARGS+=(--frames "$FRAMES"); fi
+if [[ -n "$OUTPUT_DEPTH" ]]; then COMMON_ARGS+=(--output-depth "$OUTPUT_DEPTH"); fi
 KEYINT_LOG="${KEYINT:-default}"
 CLIP_NAME="$(basename "$CLIP")"
 FLAG_STR="${HYB_FLAGS[*]:-none}"
