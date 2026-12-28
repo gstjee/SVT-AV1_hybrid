@@ -113,6 +113,9 @@ else
 fi
 
 if [[ "$DIST" -eq 1 ]]; then
+    # Fail fast if packaging/LTO static-link preconditions are broken.
+    "$SCRIPT_DIR/verify_dist.sh" --pre
+
     # FFmpeg-compatible dist mode: build static + shared (LTO=ON, PGO=ON, SP=OFF, no RPATH)
     DIST_WORK="$BUILD_DIR/dist_work"
     rm -rf "$DIST_WORK" "$OUT_BIN_DIR"
@@ -165,6 +168,7 @@ if [[ "$DIST" -eq 1 ]]; then
 
     build_dist_variant static OFF
     build_dist_variant shared ON
+    "$SCRIPT_DIR/verify_dist.sh" --post --dist-dir "$OUT_BIN_DIR"
     echo "[build_hybrid] --dist complete:"
     ls -lh "$OUT_BIN_DIR"/svt-av1-hybrid-*.tar.gz
     VER_TAG="$(grep -oE 'h_v[0-9]+\.[0-9]+' "$REPO_ROOT/Source/API/EbSvtAv1Enc.h" | head -n1 || echo 'h_vX.Y')"

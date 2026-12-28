@@ -2791,6 +2791,28 @@ Overall takeaway: **`LTO=ON`** gives **2.7–3.8% faster** consistently across b
   - **FPS:** `22.269 → 25.379` (**113.97%** of baseline, **13.97% faster**; peak `25.464 fps`)
   - **User CPU:** `71.82 → 62.57s` (**87.12%** of baseline, **14.78% faster**, **`9.25s` saved**; best round `62.32s`)
 
+## 80. h_v3.0 — Dist Release, Reusable Verification Script & 10-run Benchmarks
+
+### Changes
+1. **`Source/API/EbSvtAv1Enc.h`:** bumped `SVT_AV1_HYBRID_VERSION` to `"h_v3.0"`.
+2. **`tools/hybrid_bench/verify_dist.sh` (new standalone script):**
+   - `--pre`: checks `SVT_AV1_HYBRID_VERSION`, scans all of `Source/**/*.{c,h}` for `@PLT` and inline `__asm__` named `call`/`jmp` targets, checks `-DCMAKE_INSTALL_LIBDIR=lib` in `build_hybrid.sh`, and checks `-lvulkan` in `PC_LIBS_PRIVATE` in `Source/Lib/CMakeLists.txt`.
+   - `--post`: verifies `lib/` layout (no `lib64/`), `-lvulkan` in `SvtAv1Enc.pc` `Libs.private`, `--version` smoke run, real static link smoke test via `pkg-config --static --libs`, and `readelf -d` check for no `RPATH`/`RUNPATH` on shared `.so` and `SvtAv1EncApp`.
+3. **`tools/hybrid_bench/build_hybrid.sh`:** calls `verify_dist.sh --pre` before and `verify_dist.sh --post` after `--dist` builds.
+4. **`dist/svt-av1-hybrid-{static,shared}.tar.gz`:** rebuilt for `h_v3.0` (`LTO=ON, PGO=ON, ENABLE_STACK_PROTECTOR=OFF, SKIP_RPATH=ON, CMAKE_INSTALL_LIBDIR=lib`, `7m 20s`).
+   - `--pre`: **5 passed, 0 failed**.
+   - `--post`: **9 passed, 0 failed** (static link smoke test PASS, no `RPATH`/`RUNPATH`, both binaries report `h_v3.0`).
+
+### 15W Interleaved Benchmarks (`H_10s.y4m`, Preset 5, CRF 34, `WARMUP=2, RUNS=10`, `HYB_TAR=dist/svt-av1-hybrid-shared.tar.gz`)
+- **10-bit `h_v3.0_10b`:** `2327 → 2284 MHz`, `75.1 → 74.8°C`, **Bit-exact: YES** (`fd47462b023a6b38...`).
+  - **Wall:** `11.3250 → 10.0350s` (**88.61%** of baseline, **12.86% faster**)
+  - **FPS:** `22.370 → 25.296` (**113.08%** of baseline, **13.08% faster**)
+  - **User CPU:** `72.18 → 63.37s` (**87.79%** of baseline, **13.90% faster**, **`8.81s` saved**)
+- **8-bit `h_v3.0_8b`:** `2276 → 2300 MHz`, `74.6 → 74.6°C`, **Bit-exact: YES** (`be178d39abd6ba73...`).
+  - **Wall:** `8.7400 → 7.8650s` (**89.99%** of baseline, **11.13% faster**)
+  - **FPS:** `29.038 → 32.325` (**111.32%** of baseline, **11.32% faster**)
+  - **User CPU:** `56.88 → 50.47s` (**88.73%** of baseline, **12.70% faster**, **`6.41s` saved**)
+
 
 
 
