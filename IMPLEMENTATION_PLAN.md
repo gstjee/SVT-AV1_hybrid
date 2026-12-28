@@ -2651,6 +2651,44 @@ Overall takeaway: **`LTO=ON`** gives **2.7–3.8% faster** consistently across b
   - **FPS:** `28.782 → 32.030` (**111.29%** of baseline, **11.29% faster**; peak `32.085 fps` — new 8-bit best)
   - **User CPU:** `56.90 → 50.63s` (**88.98%** of baseline, **12.38% faster**, **`6.27s` saved** — new 8-bit best)
 
+---
+
+## 76. `h_v2.51` — `fdct64_x32_eo` Compile-Time `cos_bit` Specialization & Direct Input Reads
+
+### Findings (`sym_h_v250_10b.txt`)
+- **`fdct64_x32_eo_avx512` (`1.38%`, `820` samples) + `svt_av1_fwd_txfm2d_64x64_energy_lbd_avx512` (`0.69%`, `411` samples) = `2.07%` (`1,231` samples):**
+  - `fdct64_x32_eo_avx512` is only called with compile-time constants `cos_bit = 13` (column pass) and `cos_bit = 10` (row pass), yet took a runtime `int cos_bit`, forcing variable `vpsrad zmm, zmm, xmm` shifts (`264` per specialization) and runtime `cospi_arr` loads/packing.
+  - Caller copied `cin[64]` / `rin[64]` (`4 KB × 3 = 12 KB` per 64×64 block) onto the stack immediately before calling `fdct64_x32_eo_avx512`, which read them straight back off the stack (`4.1%` hit).
+- **`svt_av1_jnt_convolve_2d_avx512vnni` (`1.34%`, `798` samples) `noinline` split (reverted):**
+  - Splitting `ver_{6,8}tap_vnni`, `ver_{6,8}tap_vnni_w64`, and `jnt_convolve_2d_vnni_large` shrank the entry stack frame `55,432 B → 2,760 B`, but produced zero `SIGPROF` gain (`846` samples split vs `846` samples intact in `h_v2.51_10b`) because the upper `20 KB` of `tmp8`/`tmp16` is untouched for `w <= 32` while `noinline` helpers added call and coeff-setup overhead. Reverted cleanly.
+
+### Changes
+1. **`Source/Lib/ASM_AVX512/lowbd_fwd_txfm2d_avx512.c`:**
+   - Added `static const int16_t cospi_q10_512[64]` and `cospi_q13_512[64]`.
+   - Refactored `fdct64_x32_eo_avx512` into `static inline __attribute__((always_inline)) void fdct64_x32_eo_core(const int16_t* in_ptr, const int64_t in_stride, __m512i* output, const int16_t* c, const int cos_bit)` reading directly via `_mm512_loadu_si512` (eliminating `cin[64]`/`rin[64]` stack copies).
+   - Wrapped in `static __attribute__((noinline))` specializations `fdct64_x32_eo_13(in_ptr, in_stride, output)` and `fdct64_x32_eo_10(in_ptr, output)` (fixed stride `64`). Using `always_inline` on the core was required so GCC LTO constant-folded `cos_bit = 13` as well as `cos_bit = 10`.
+   - Removed `cin[64]` and `rin[64]` buffers/copy loops from `svt_av1_fwd_txfm2d_64x64_energy_lbd_avx512`.
+2. **`Source/API/EbSvtAv1Enc.h`:** bumped `SVT_AV1_HYBRID_VERSION` to `"h_v2.51"`.
+
+### Codegen, Verification & 15W Interleaved Benchmark
+- **Disassembly (`objdump -d -M intel`):**
+  - `fdct64_x32_eo_13`: `2,643 → 2,038` insns | `sub rsp: 4,040 B → 2,760 B` | `zmm_stack_refs: 154 → 129` | **`vpsrad_imm: 0 → 264`, `vpsrad_reg: 264 → 0`**.
+  - `fdct64_x32_eo_10`: `1,931` insns | `sub rsp: 2,760 B` | `zmm_stack_refs: 126` | **`vpsrad_imm: 264`, `vpsrad_reg: 0`**.
+  - `svt_av1_fwd_txfm2d_64x64_energy_lbd_avx512`: `sub rsp: 20,736 B → 16,704 B` (`4 KB` smaller).
+- **`SIGPROF` (`sym_h_v250_10b.txt → sym_h_v251_10b.txt`, `59,431 → 60,527` total):**
+  - `fdct64_x32_eo_13` (`336`) + `fdct64_x32_eo_10` (`365`) = **`701`** vs `fdct64_x32_eo_avx512` **`820`** (**85.49%** of prior, **14.51% fewer samples**).
+  - `svt_av1_fwd_txfm2d_64x64_energy_lbd_avx512`: **`411 → 283`** (**68.86%** of prior, **31.14% fewer samples**).
+  - **Combined target total:** **`1,231 (2.07%) → 984 (1.63%)`** (**79.94%** of `h_v2.50`, **`20.06%` fewer samples / `25.1%` faster**, `0.45 pp` lower share).
+- **Bit-exact SHA-256:** **8/8 PASS** with all 4 hybrid flags enabled (4× 10-bit + 4× 8-bit on `H_10s` CRF 24/32/36 and `testsrc2` CRF 34).
+- **10-bit `h_v2.51_10b` (`H_10s.y4m`, Preset 5, CRF 34, `--output-depth 10`, `WARMUP=2`, `RUNS=6`, 15W TDP):** `2322 → 2304 MHz`, `74.2 → 73.8°C`, **Bit-exact: YES** (`fd47462b023a6b38...`; `base r3` replaced attempt 1).
+  - **Wall:** `11.4650 → 10.1700s` (**88.70%** of baseline, **12.73% faster**; best round `10.13s`)
+  - **FPS:** `22.125 → 24.959` (**112.81%** of baseline, **12.81% faster**; peak `25.052 fps`)
+  - **User CPU:** `72.25 → 63.42s` (**87.78%** of baseline, **13.92% faster**, **`8.83s` saved**)
+- **8-bit `h_v2.51_8b` (`H_10s.y4m`, Preset 5, CRF 34, `WARMUP=2`, `RUNS=6`, 15W TDP):** `2310 → 2332 MHz`, `74.1 → 74.2°C`, **Bit-exact: YES** (`be178d39abd6ba73...`; `hyb r4` replaced attempt 1).
+  - **Wall:** `8.8850 → 7.9950s` (**89.98%** of baseline, **11.13% faster**; best round `7.95s`)
+  - **FPS:** `28.562 → 31.772` (**111.24%** of baseline, **11.24% faster**; peak `32.005 fps`)
+  - **User CPU:** `57.19 → 50.90s` (**89.00%** of baseline, **12.36% faster**, **`6.29s` saved** — new 8-bit CPU savings high)
+
 
 
 

@@ -951,42 +951,51 @@ static INLINE void transpose_8x16_to_row16_avx512(const __m256i* r, int16_t* dst
     }
 }
 
-// Even/odd sequential split of fdct64_x32_avx512: halves peak live ZMM arrays.
-static void fdct64_x32_eo_avx512(const __m512i* in, __m512i* output, int cos_bit) {
-    const int32_t* cospi = cospi_arr(cos_bit);
-    const __m512i  rnd   = _mm512_set1_epi32(1 << (cos_bit - 1));
-    const __m512i  w32   = _mm512_set1_epi16((int16_t)(cospi[32] << (15 - cos_bit)));
-    const int16_t  c16 = (int16_t)cospi[16], c48 = (int16_t)cospi[48];
-    const int16_t  c32 = (int16_t)cospi[32];
-    const int16_t  c8 = (int16_t)cospi[8], c56 = (int16_t)cospi[56], c40 = (int16_t)cospi[40], c24 = (int16_t)cospi[24];
-    const int16_t  c4 = (int16_t)cospi[4], c60 = (int16_t)cospi[60], c36 = (int16_t)cospi[36], c28 = (int16_t)cospi[28];
-    const int16_t  c20 = (int16_t)cospi[20], c44 = (int16_t)cospi[44], c52 = (int16_t)cospi[52],
-                   c12 = (int16_t)cospi[12];
-    const int16_t  c2 = (int16_t)cospi[2], c62 = (int16_t)cospi[62], c34 = (int16_t)cospi[34], c30 = (int16_t)cospi[30];
-    const int16_t  c46 = (int16_t)cospi[46], c18 = (int16_t)cospi[18], c50 = (int16_t)cospi[50],
-                   c14 = (int16_t)cospi[14];
-    const int16_t  c54 = (int16_t)cospi[54], c10 = (int16_t)cospi[10], c42 = (int16_t)cospi[42],
-                   c22 = (int16_t)cospi[22];
-    const int16_t  c38 = (int16_t)cospi[38], c26 = (int16_t)cospi[26], c58 = (int16_t)cospi[58], c6 = (int16_t)cospi[6];
-    const int16_t  c63 = (int16_t)cospi[63], c1 = (int16_t)cospi[1], c31 = (int16_t)cospi[31], c33 = (int16_t)cospi[33];
-    const int16_t  c47 = (int16_t)cospi[47], c17 = (int16_t)cospi[17], c49 = (int16_t)cospi[49],
-                   c15 = (int16_t)cospi[15];
-    const int16_t  c55 = (int16_t)cospi[55], c9 = (int16_t)cospi[9], c41 = (int16_t)cospi[41], c23 = (int16_t)cospi[23];
-    const int16_t  c39 = (int16_t)cospi[39], c25 = (int16_t)cospi[25], c57 = (int16_t)cospi[57], c7 = (int16_t)cospi[7];
-    const int16_t  c59 = (int16_t)cospi[59], c5 = (int16_t)cospi[5], c37 = (int16_t)cospi[37], c27 = (int16_t)cospi[27];
-    const int16_t  c43 = (int16_t)cospi[43], c21 = (int16_t)cospi[21], c53 = (int16_t)cospi[53],
-                   c11 = (int16_t)cospi[11];
-    const int16_t  c51 = (int16_t)cospi[51], c13 = (int16_t)cospi[13], c19 = (int16_t)cospi[19],
-                   c45 = (int16_t)cospi[45];
-    const int16_t  c35 = (int16_t)cospi[35], c29 = (int16_t)cospi[29], c3 = (int16_t)cospi[3], c61 = (int16_t)cospi[61];
+static const int16_t cospi_q10_512[64] = {
+    1024, 1024, 1023, 1021, 1019, 1016, 1013, 1009, 1004, 999, 993, 987, 980, 972, 964, 955,
+    946,  936,  926,  915,  903,  891,  878,  865,  851,  837, 822, 807, 792, 775, 759, 742,
+    724,  706,  688,  669,  650,  630,  610,  590,  569,  548, 526, 505, 483, 460, 438, 415,
+    392,  369,  345,  321,  297,  273,  249,  224,  200,  175, 150, 125, 100, 75,  50,  25,
+};
+
+static const int16_t cospi_q13_512[64] = {
+    8192, 8190, 8182, 8170, 8153, 8130, 8103, 8071, 8035, 7993, 7946, 7895, 7839, 7779, 7713, 7643,
+    7568, 7489, 7405, 7317, 7225, 7128, 7027, 6921, 6811, 6698, 6580, 6458, 6333, 6203, 6070, 5933,
+    5793, 5649, 5501, 5351, 5197, 5040, 4880, 4717, 4551, 4383, 4212, 4038, 3862, 3683, 3503, 3320,
+    3135, 2948, 2760, 2570, 2378, 2185, 1990, 1795, 1598, 1401, 1202, 1003, 803,  603,  402,  201,
+};
+
+// Even/odd sequential split of fdct64_x32_avx512 with compile-time cos_bit specialization
+// and direct input reads (eliminates cin/rin stack copies and variable vpsrad shifts).
+static inline __attribute__((always_inline)) void fdct64_x32_eo_core(
+    const int16_t* in_ptr, const int64_t in_stride, __m512i* output, const int16_t* c, const int cos_bit) {
+    const __m512i rnd = _mm512_set1_epi32(1 << (cos_bit - 1));
+    const __m512i w32 = _mm512_set1_epi16((int16_t)(c[32] << (15 - cos_bit)));
+    const int16_t c16 = c[16], c48 = c[48], c32 = c[32];
+    const int16_t c8 = c[8], c56 = c[56], c40 = c[40], c24 = c[24];
+    const int16_t c4 = c[4], c60 = c[60], c36 = c[36], c28 = c[28];
+    const int16_t c20 = c[20], c44 = c[44], c52 = c[52], c12 = c[12];
+    const int16_t c2 = c[2], c62 = c[62], c34 = c[34], c30 = c[30];
+    const int16_t c46 = c[46], c18 = c[18], c50 = c[50], c14 = c[14];
+    const int16_t c54 = c[54], c10 = c[10], c42 = c[42], c22 = c[22];
+    const int16_t c38 = c[38], c26 = c[26], c58 = c[58], c6 = c[6];
+    const int16_t c63 = c[63], c1 = c[1], c31 = c[31], c33 = c[33];
+    const int16_t c47 = c[47], c17 = c[17], c49 = c[49], c15 = c[15];
+    const int16_t c55 = c[55], c9 = c[9], c41 = c[41], c23 = c[23];
+    const int16_t c39 = c[39], c25 = c[25], c57 = c[57], c7 = c[7];
+    const int16_t c59 = c[59], c5 = c[5], c37 = c[37], c27 = c[27];
+    const int16_t c43 = c[43], c21 = c[21], c53 = c[53], c11 = c[11];
+    const int16_t c51 = c[51], c13 = c[13], c19 = c[19], c45 = c[45];
+    const int16_t c35 = c[35], c29 = c[29], c3 = c[3], c61 = c[61];
+
+#define LOAD_IN(idx) _mm512_loadu_si512((const void*)(in_ptr + (idx) * in_stride))
 
     // --- EVEN HALF: outputs 0, 2, ..., 62 ---
     {
         __m512i x1[28], x2[32], x3[24];
-        // Fuse x1[i] = in[i] + in[63-i] directly into x2 (eliminates 2 KiB stack write + read).
         for (int i = 0; i < 16; i++) {
-            const __m512i a = A16(in[i], in[63 - i]);
-            const __m512i b = A16(in[31 - i], in[32 + i]);
+            const __m512i a = A16(LOAD_IN(i), LOAD_IN(63 - i));
+            const __m512i b = A16(LOAD_IN(31 - i), LOAD_IN(32 + i));
             x2[i]           = A16(a, b);
             x2[31 - i]      = S16(a, b);
         }
@@ -1099,14 +1108,13 @@ static void fdct64_x32_eo_avx512(const __m512i* in, __m512i* output, int cos_bit
     // --- ODD HALF: outputs 1, 3, ..., 63 ---
     {
         __m512i o1[32], o2[16], o3[32], t1[32], t2[32];
-        // Fuse o1[8..23] directly into o2 (cuts o1 stack writes/reads in half).
         for (int i = 0; i < 8; i++) {
-            o1[31 - i] = S16(in[i], in[63 - i]);
-            o1[i]      = S16(in[31 - i], in[32 + i]);
+            o1[31 - i] = S16(LOAD_IN(i), LOAD_IN(63 - i));
+            o1[i]      = S16(LOAD_IN(31 - i), LOAD_IN(32 + i));
         }
         for (int i = 0; i < 8; i++) {
-            const __m512i a = S16(in[23 - i], in[40 + i]);
-            const __m512i b = S16(in[8 + i], in[55 - i]);
+            const __m512i a = S16(LOAD_IN(23 - i), LOAD_IN(40 + i));
+            const __m512i b = S16(LOAD_IN(8 + i), LOAD_IN(55 - i));
             btf_c32_x32(w32, a, b, &o2[i], &o2[15 - i]);
         }
         for (int i = 0; i < 8; i++) {
@@ -1194,6 +1202,17 @@ static void fdct64_x32_eo_avx512(const __m512i* in, __m512i* output, int cos_bit
         btf16_1_x32(c35, c29, o3[14], o3[17], &output[29], &output[35], rnd, cos_bit);
         btf16_1_x32(c3, c61, o3[15], o3[16], &output[61], &output[3], rnd, cos_bit);
     }
+
+#undef LOAD_IN
+}
+
+static __attribute__((noinline)) void fdct64_x32_eo_13(const int16_t* in_ptr, const int64_t in_stride,
+                                                       __m512i* output) {
+    fdct64_x32_eo_core(in_ptr, in_stride, output, cospi_q13_512, 13);
+}
+
+static __attribute__((noinline)) void fdct64_x32_eo_10(const int16_t* in_ptr, __m512i* output) {
+    fdct64_x32_eo_core(in_ptr, 64, output, cospi_q10_512, 10);
 }
 
 static INLINE __m512i energy_acc_i32_avx512(__m512i acc, const __m512i v) {
@@ -1512,11 +1531,8 @@ uint64_t svt_av1_fwd_txfm2d_64x64_energy_lbd_avx512(int16_t* input, int32_t* out
     // Column pass in int16 (even/odd split) + fused int16 transpose straight into row16.
     // Tracks unsigned max |row16| across the entire 64x64 block for free (handles -32768 safely).
     for (int g2 = 0; g2 < 2; g2++) {
-        __m512i cin[64], cout[64];
-        for (int p = 0; p < 64; p++) {
-            cin[p] = _mm512_loadu_si512((const void*)(input + p * stride + 32 * g2));
-        }
-        fdct64_x32_eo_avx512(cin, cout, 13);
+        __m512i cout[64];
+        fdct64_x32_eo_13(input + 32 * g2, (int64_t)stride, cout);
         const int col_base = 32 * g2;
         for (int rb = 0; rb < 64; rb += 8) {
             __m256i lo[8], hi[8];
@@ -1541,13 +1557,10 @@ uint64_t svt_av1_fwd_txfm2d_64x64_energy_lbd_avx512(int16_t* input, int32_t* out
     // Covers 99.4% of TX_64X64 blocks on H_10s Preset 5 CRF 34!
     if (_mm512_cmple_epu16_mask(rmax, _mm512_set1_epi16(384)) == 0xffffffffu) {
         __m512i es0 = _mm512_setzero_si512(), es1 = _mm512_setzero_si512();
-        __m512i rin[64], rout[64];
+        __m512i rout[64];
 
         // First 32 rows (g32 = 0): keep k = 0..31 in kept[64], accumulate energy for k = 32..63.
-        for (int p = 0; p < 64; p++) {
-            rin[p] = _mm512_load_si512((const void*)(row16 + p * 64));
-        }
-        fdct64_x32_eo_avx512(rin, rout, 10);
+        fdct64_x32_eo_10(row16, rout);
         for (int k = 0; k < 32; k++) {
             const __m512i vr = _mm512_srai_epi16(_mm512_adds_epi16(rout[k], r2), 2);
             kept[k * 2 + 0]  = _mm512_cvtepi16_epi32(_mm512_castsi512_si256(vr));
@@ -1561,10 +1574,7 @@ uint64_t svt_av1_fwd_txfm2d_64x64_energy_lbd_avx512(int16_t* input, int32_t* out
         }
 
         // Second 32 rows (g32 = 1): accumulate energy for all k = 0..63 directly via vpmaddwd.
-        for (int p = 0; p < 64; p++) {
-            rin[p] = _mm512_load_si512((const void*)(row16 + p * 64 + 32));
-        }
-        fdct64_x32_eo_avx512(rin, rout, 10);
+        fdct64_x32_eo_10(row16 + 32, rout);
         for (int k = 0; k < 64; k += 2) {
             const __m512i v0 = _mm512_srai_epi16(_mm512_adds_epi16(rout[k + 0], r2), 2);
             const __m512i v1 = _mm512_srai_epi16(_mm512_adds_epi16(rout[k + 1], r2), 2);
