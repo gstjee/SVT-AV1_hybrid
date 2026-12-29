@@ -1,99 +1,317 @@
-# Scalable Video Technology for AV1 (SVT-AV1 Encoder)
+# SVT-AV1_hybrid
 
-The Scalable Video Technology for AV1 (SVT-AV1 Encoder) is an
-AV1-compliant software encoder library. The work on the SVT-AV1 encoder
-targets the development of a production-quality AV1-encoder with performance
-levels applicable to a wide range of applications, from premium VOD to
-real-time and live encoding/transcoding.
+Bit-exact **Vulkan Compute** + **AVX-512 / VNNI** hybrid fork of **SVT-AV1** (`v4.3.1`, upstream base commit `997cac9`), tuned primarily for **Preset 5 @ 1080p** on Intel Tiger Lake-LP (**Core i7-1185G7**, 4C/8T, AVX-512F/BW/VL/VNNI/VBMI + **Iris Xe** GT2 96 EUs, Vulkan 1.4 / Mesa ANV).
 
-The SVT-AV1 project was initially founded by Intel in partnership with Netflix,
-and was then [adopted](https://aomedia.org/press%20releases/aomedia-software-implementation-working-group-to-bring-av1-to-more-video-platforms/)
-by the Alliance of Open Media (AOM) Software Implementation Working Group
-(SIWG), in August 2020, to carry on the group's mission.
+> For general SVT-AV1 documentation, encoder presets, architecture, and upstream usage, see the official [SVT-AV1 README](https://github.com/AOMediaCodec/SVT-AV1/blob/main/README.md) and the upstream [`Docs/`](Docs/) directory.
 
-The canonical URL for this project is at <https://github.com/AOMediaCodec/SVT-AV1>
+## Key Design Goals
+
+- **100% bit-exact output:** Every active optimization (CPU SIMD, RDOQ, CfL, intra, and Vulkan compute offloads) is verified via SHA-256 against the unmodified baseline (`OriginalBin_LTO_on_PGO_off`, built from `997cac9` with `LTO=ON, PGO=OFF`).
+- **Dual-path runtime toggles:** All Vulkan offloads and CPU/SIMD optimizations are gated behind explicit CLI flags (default `0`), keeping upstream behavior intact when disabled.
+- **Repeatable 15W testing:** Build, profiling, and interleaved benchmark scripts lock power/fan limits on the target laptop (with automatic `EXIT` restore) so numbers stay comparable across versions.
+- **FFmpeg-ready packaging:** `--dist` builds LTO+PGO static and shared tarballs with `lib/` layout, `-lvulkan` in `SvtAv1Enc.pc` `Libs.private`, and no baked `RPATH`/`RUNPATH`, guarded by automated pre/post verification.
+
+---
+
+## Performance Snapshot
+
+Measured on `H_10s.y4m` (1080p), **Preset 5**, **CRF 34**, **15W TDP lock** (fan 3), all 4 recommended CPU flags ON, vs `OriginalBin_LTO_on_PGO_off`:
+
+### Current `HEAD` / `HybridBin` (`h_v3.1`, `LTO=ON, PGO=OFF`, `WARMUP=1, RUNS=6`)
+
+| Bit Depth | Wall Time (s) | Enc FPS | User CPU (s) | SHA-256 Bit-Exact |
+| :--- | :--- | :--- | :--- | :--- |
+| **8-bit** | `8.8800 → 7.9550` (**89.58%**, **11.63% faster**) | `28.5625 → 31.9365` (**111.81%**, **11.81% faster**) | `56.5700 → 49.7250` (**87.90%**, **12.10% less** CPU / **13.77% faster**) | PASS (`be178d39...`) |
+| **10-bit** | `11.5400 → 10.1400` (**87.87%**, **13.81% faster**) | `21.9750 → 25.0250` (**113.88%**, **13.88% faster**) | `71.71 → 62.62` (**87.32%**, **12.68% less** CPU / **14.52% faster**) | PASS (`fd47462b...`) |
+
+### Packaged `dist/` Snapshot (`h_v3.0`, `LTO=ON, PGO=ON`, `WARMUP=2, RUNS=10`)
+
+> **Note:** Prebuilt tarballs currently committed in `dist/` are at tag **`h_v3.0`** (`30b9da1`). `HEAD` / `HybridBin/` is at **`h_v3.1`**. Rebuild with `--dist` to refresh `dist/`.
+
+| Bit Depth | Wall Time (s) | Enc FPS | User CPU (s) | SHA-256 Bit-Exact |
+| :--- | :--- | :--- | :--- | :--- |
+| **8-bit** | `8.7400 → 7.8650` (**89.99%**, **11.13% faster**) | `29.038 → 32.325` (**111.32%**, **11.32% faster**) | `56.88 → 50.47` (**88.73%**, **11.27% less** CPU / **12.70% faster**) | PASS (`be178d39...`) |
+| **10-bit** | `11.3250 → 10.0350` (**88.61%**, **12.86% faster**) | `22.370 → 25.296` (**113.08%**, **13.08% faster**) | `72.18 → 63.37` (**87.79%**, **12.21% less** CPU / **13.90% faster**) | PASS (`fd47462b...`) |
+
+For the full 100% pipeline CPU breakdown (`SIGPROF`), per-symbol status, remaining AVX2 targets, and reverted experiments, see [OPTIMIZATION_STATUS.md](OPTIMIZATION_STATUS.md).
+
+---
+
+## Development & Release Flow
+
+```mermaid
+flowchart LR
+    A["Edit Source (SIMD / Codec / Vulkan)"] --> B["build_hybrid.sh --inc --disable-pgo"]
+    B --> C["prof/profile_p5_1080p.sh (15W SIGPROF)"]
+    C --> D["verify_bitexact.sh (SHA-256)"]
+    D --> E["bench_p5_1080p.sh (15W Interleaved)"]
+    E --> F{"Release milestone?"}
+    F -- "No" --> A
+    F -- "Yes" --> G["build_hybrid.sh --dist (verify_dist --pre / --post)"]
+    G --> H["Commit dist/*.tar.gz + git tag h_vX.Y + push"]
+    H --> I["release.yml publishes GitHub Release"]
+    I --> J["FFmpeg-Builds fetches latest tarball"]
+```
+
+---
+
+## Project Layout
+
+| Path | Purpose |
+| :--- | :--- |
+| `Source/Lib/VulkanHybrid/` | Zero-copy Vulkan compute runtime (`vk_hybrid_*.c/.h`) and GLSL shaders (`shaders/*.comp`: CDEF, MCTF, TPL, PA, HME) |
+| `Source/Lib/ASM_AVX512/`, `Source/Lib/ASM_AVX2/` | Native AVX-512/VNNI kernels and dispatch cleanups (quantize, transforms, intra, convolve, variance, CDEF, DLF, loop restoration, temporal filter, downsample) |
+| `Source/API/EbSvtAv1Enc.h` | Defines `SVT_AV1_HYBRID_VERSION` (printed by `--version` and runtime banner) |
+| `tools/hybrid_bench/` | Build, verification, power-lock, clip config, and interleaved benchmark scripts + `results.tsv` |
+| `tools/hybrid_bench/prof/` | `LD_PRELOAD` `SIGPROF` profiler (`prof_sigprof.c`, `profile_p5_1080p.sh`) and Python analysis scripts (`symbolize.py`, `prof_diff.py`, `prof_disasm.py`) |
+| `dist/` | Packaged FFmpeg-compatible `svt-av1-hybrid-static.tar.gz` and `svt-av1-hybrid-shared.tar.gz` |
+| `.github/workflows/` | `release.yml` (publishes `dist/*.tar.gz` on `h_v*` tag push); `basic.yml` and `extended.yml` (manual `workflow_dispatch` only) |
+
+---
+
+## CLI Reference
+
+Current `HybridBin/SvtAv1EncApp --version`:
+
+```text
+SVT-AV1 v4.3.1-g514d84a (release, hybrid h_v3.1)
+```
+
+### Recommended Performance Flags
+
+Printed in `--help` and in the runtime `Svt[info]` banner right after `[asm level selected ...]`:
+
+```text
+--enable-avx512-tx-opt 1 --enable-cfl-opt 1 --enable-optb-opt 1 --enable-intra-opt 1
+```
+
+### CPU & SIMD Optimization Options
+
+| Flag | Default | Description |
+| :--- | :---: | :--- |
+| `--enable-avx512-tx-opt [0-1]` | `0` | Native AVX-512BW/VL quantize, lowbd int16 txfms, `nz_ctx`, `err`, `satd`, `sad16/32`, and `var32x8/64x16` (bit-exact 8-bit) |
+| `--enable-cfl-opt [0-1]` | `0` | CfL redundancy elimination (DC/winner `UV_LOOP` reuse) + fused AVX-512 CfL residual (bit-exact 8-bit) |
+| `--enable-optb-opt [0-1]` | `0` | Bit-exact RDOQ `optimize_b` fast paths (inline `get_eob_cost`, `eob==1` DC fast path, `rdmult` div removal, streamlined `eob_loop`) |
+| `--enable-intra-opt [0-1]` | `0` | Bit-exact AVX-512VL-VNNI `filter_intra` (no stack buffer/`memcpy`) + AVX-512BW/VL `smooth`/`smooth_v`/`smooth_h` (`w=16/32/64`) |
+
+> Note: Unflagged SIMD/codec improvements (10-bit AVX-512 kernels, `svt_av1_mv_bit_cost` inlining, packed `log_scale > 0` quantize, `downsample_2d` AVX-512, etc.) are always active when built on AVX-512 hardware.
+
+### Vulkan Hybrid Options
+
+| Flag | Default | Status | Description |
+| :--- | :---: | :---: | :--- |
+| `--enable-vk-hybrid [0-1]` | `0` | Active | Master Vulkan compute hybrid offload switch |
+| `--enable-cdef-hybrid [0-1]` | `0` | Active | Offload CDEF strength search to Vulkan iGPU (bit-exact 8-bit 4:2:0 SB64) |
+| `--enable-mctf-hybrid [0-1]` | `0` | Active | Offload MCTF / temporal filtering to Vulkan iGPU (bit-exact 8-bit 4:2:0) |
+| `--enable-tpl-hybrid [0-1]` | `0` | Active | Offload TPL source search (`SAD`/`N4-DCT`/`quant`) to Vulkan iGPU (bit-exact 8-bit) |
+| `--vk-hybrid-stats [0-1]` | `0` | Active | Print per-stage Vulkan GPU timings and dispatch stats |
+| `--enable-pa-hybrid [0-1]` | `0` | `[stub]` | Offload picture analysis downsample/SEA/var to Vulkan iGPU |
+| `--enable-me-hybrid [0-1]` | `0` | `[stub]` | Offload open-loop HME + full-pel integer ME to Vulkan iGPU |
+| `--enable-wiener-hybrid [0-1]` | `0` | `[stub]` | Offload Wiener stats/refinement to Vulkan iGPU |
+| `--enable-dlf-hybrid [0-1]` | `0` | `[stub]` | Offload DLF search & filtering to Vulkan iGPU |
+| `--enable-sgr-hybrid [0-1]` | `0` | `[stub]` | Offload SGR restoration search (M0–M3) to Vulkan iGPU |
+| `--enable-gm-hybrid [0-1]` | `0` | `[stub]` | Offload global motion detection to Vulkan iGPU |
+| `--enable-warp-hybrid [0-1]` | `0` | `[stub]` | Offload warped motion affine batch eval to Vulkan iGPU |
+| `--enable-post-hybrid [0-1]` | `0` | `[stub]` | Offload format convert/super-res/metrics to Vulkan iGPU |
+
+### Encoding Examples
+
+**`SvtAv1EncApp` (8-bit, from `HybridBin/` — `$ORIGIN` RPATH is embedded, no `LD_LIBRARY_PATH` required):**
+
+```bash
+./HybridBin/SvtAv1EncApp \
+  --preset 5 --crf 34 \
+  --enable-avx512-tx-opt 1 --enable-cfl-opt 1 --enable-optb-opt 1 --enable-intra-opt 1 \
+  -i input.y4m -b output_8b.ivf
+```
+
+**`SvtAv1EncApp` (10-bit):**
+
+```bash
+./HybridBin/SvtAv1EncApp \
+  --preset 5 --crf 34 --input-depth 10 --output-depth 10 \
+  --enable-avx512-tx-opt 1 --enable-cfl-opt 1 --enable-optb-opt 1 --enable-intra-opt 1 \
+  -i input_10b.y4m -b output_10b.ivf
+```
+
+**`SvtAv1EncApp` with active Vulkan compute stages + stats:**
+
+```bash
+./HybridBin/SvtAv1EncApp \
+  --preset 5 --crf 34 \
+  --enable-vk-hybrid 1 --enable-mctf-hybrid 1 --enable-tpl-hybrid 1 --enable-cdef-hybrid 1 \
+  --vk-hybrid-stats 1 \
+  -i input.y4m -b output_vk.ivf
+```
+
+**FFmpeg (`libsvtav1` built against `SVT-AV1_hybrid`):**
+
+```bash
+# 8-bit
+ffmpeg -y -i input.mp4 \
+  -c:v libsvtav1 -preset 5 -crf 34 -c:a copy \
+  -svtav1-params "enable-avx512-tx-opt=1:enable-cfl-opt=1:enable-optb-opt=1:enable-intra-opt=1" \
+  output_8b.mp4
+
+# 10-bit
+ffmpeg -y -i input.mp4 \
+  -c:v libsvtav1 -preset 5 -crf 34 -pix_fmt yuv420p10le -c:a copy \
+  -svtav1-params "enable-avx512-tx-opt=1:enable-cfl-opt=1:enable-optb-opt=1:enable-intra-opt=1" \
+  output_10b.mp4
+```
+
+---
+
+## Building & Packaging
+
+All builds go through [`tools/hybrid_bench/build_hybrid.sh`](tools/hybrid_bench/build_hybrid.sh). During builds it temporarily sets `fan_yoga_gen6 level 7` and clears `cpuguard` overrides, then restores the previous state (with a 5s cooldown) on exit.
+
+### Common Build Commands
+
+```bash
+# Fast incremental dev rebuild (LTO=ON, PGO=OFF must already be configured once)
+./tools/hybrid_bench/build_hybrid.sh --inc --disable-pgo
+
+# Clean Release configure + build into HybridBin/ (LTO=ON, PGO=OFF, SP=OFF, RPATH=$ORIGIN)
+./tools/hybrid_bench/build_hybrid.sh --disable-pgo
+
+# Release build with PGO (auto-fetches/caches objective-1-fast in tools/hybrid_bench/.pgo_cache/)
+./tools/hybrid_bench/build_hybrid.sh --enable-pgo
+
+# FFmpeg-compatible static + shared distribution tarballs into dist/
+./tools/hybrid_bench/build_hybrid.sh --dist
+```
+
+### `build_hybrid.sh` Options
+
+| Option | Description |
+| :--- | :--- |
+| `--release` / `--debug` | Build type (`Release` default; outputs to `HybridBin/` or `HybridBin_Debug/`) |
+| `--inc` | Incremental rebuild in an existing configured build tree |
+| `--dist` | Build `svt-av1-hybrid-static.tar.gz` and `svt-av1-hybrid-shared.tar.gz` (`LTO=ON, PGO=ON, ENABLE_STACK_PROTECTOR=OFF, CMAKE_SKIP_RPATH=ON, CMAKE_INSTALL_LIBDIR=lib`) and run `verify_dist.sh --pre` / `--post` |
+| `--enable-lto` / `--disable-lto` | Toggle LTO (`ON` by default) |
+| `--enable-pgo` / `--disable-pgo` | Toggle PGO (`ON` by default; caches `objective-1-fast`) |
+| `--pgo-videos-dir <dir>` | Custom directory of `.y4m` clips for PGO training |
+| `--out-dir <dir>` | Override output directory |
+
+### CMake Flag
+
+Vulkan support is controlled by `-DSVT_AV1_VULKAN=ON` (default `ON` in `Source/Lib/CMakeLists.txt`). When detected, `SVT_AV1_HAVE_VULKAN=1` is defined, `VULKAN_HYBRID` object files are linked into `SvtAv1Enc`, and `-lvulkan` is appended to `Libs.private` in `SvtAv1Enc.pc`.
+
+> **Environment Note:** `power_env.sh` calls `fan_yoga_gen6` and `cpuguard` (Lenovo Yoga Gen 6 helpers on the development laptop). On other machines, either build with upstream `Build/linux/build.sh` directly or adapt `tools/hybrid_bench/power_env.sh`.
+
+### Distribution Verification (`verify_dist.sh`)
+
+`build_hybrid.sh --dist` automatically invokes [`tools/hybrid_bench/verify_dist.sh`](tools/hybrid_bench/verify_dist.sh), which can also be run standalone:
+
+```bash
+./tools/hybrid_bench/verify_dist.sh          # run both --pre and --post
+./tools/hybrid_bench/verify_dist.sh --pre    # source/config checks before --dist
+./tools/hybrid_bench/verify_dist.sh --post   # tarball/link/RPATH checks after --dist
+```
+
+- **`--pre` checks:** `SVT_AV1_HYBRID_VERSION` macro present; zero `@PLT` references in `Source/**/*.{c,h}` (unsafe for static LTO); inline `__asm__` named `call`/`jmp` audit; `-DCMAKE_INSTALL_LIBDIR=lib` in `build_hybrid.sh`; `-lvulkan` in `PC_LIBS_PRIVATE` (`Source/Lib/CMakeLists.txt`).
+- **`--post` checks:** `lib/` layout only (no `lib64/`); `-lvulkan` in `SvtAv1Enc.pc` `Libs.private`; `--version` smoke run for both tarballs; real static link smoke test via `pkg-config --static --cflags --libs SvtAv1Enc`; `readelf -d` check verifying zero `RPATH`/`RUNPATH` in shared `libSvtAv1Enc.so.*.*.*` and `bin/SvtAv1EncApp`.
+
+---
+
+## Profiling, Verification & Benchmarking
+
+Recommended iteration order after every code change: build → `SIGPROF` profile (check hotspot delta) → SHA-256 bit-exact check → 15W interleaved benchmark.
+
+### 1. Hotspot Profiling (`SIGPROF`, 15W-locked)
+
+[`tools/hybrid_bench/prof/profile_p5_1080p.sh`](tools/hybrid_bench/prof/profile_p5_1080p.sh) compiles `prof_sigprof.so` automatically, locks **fan level 3** and **15W TDP** (`LOCK_POWER=1`), runs **`WARMUP=1`** before sampling so sample counts stay repeatable across runs, and symbolizes results into `sym_<LABEL>.txt`.
+
+```bash
+# Profile HybridBin (8-bit) with recommended flags
+LABEL=v31_15w_8b ./tools/hybrid_bench/prof/profile_p5_1080p.sh CLIP_H10S \
+  --enable-avx512-tx-opt 1 --enable-cfl-opt 1 --enable-optb-opt 1 --enable-intra-opt 1
+
+# Profile HybridBin (10-bit)
+LABEL=v31_15w_10b ./tools/hybrid_bench/prof/profile_p5_1080p.sh CLIP_H10S \
+  --input-depth 10 --output-depth 10 \
+  --enable-avx512-tx-opt 1 --enable-cfl-opt 1 --enable-optb-opt 1 --enable-intra-opt 1
+
+# Compare two symbolized profiles (no +/- signs; reports % of baseline)
+python3 tools/hybrid_bench/prof/prof_diff.py \
+  tools/hybrid_bench/prof/sym_base_15w_8b.txt \
+  tools/hybrid_bench/prof/sym_v31_15w_8b.txt 40
+
+# Inspect hot instruction PCs inside a specific symbol
+python3 tools/hybrid_bench/prof/prof_disasm.py \
+  tools/hybrid_bench/prof/prof_v31_15w_8b.txt svt_aom_quantize_b_avx512
+```
+
+### 2. Bit-Exact SHA-256 Verification
+
+[`tools/hybrid_bench/verify_bitexact.sh`](tools/hybrid_bench/verify_bitexact.sh) compares `.ivf` SHA-256 hashes of `HybridBin/` against `OriginalBin_LTO_on_PGO_off/` across CRFs (default `24 32 36`):
+
+```bash
+CRFS="10 24 32 34 36" ./tools/hybrid_bench/verify_bitexact.sh CLIP_H10S \
+  --enable-avx512-tx-opt 1 --enable-cfl-opt 1 --enable-optb-opt 1 --enable-intra-opt 1
+```
+
+### 3. Interleaved 15W Benchmarks
+
+[`tools/hybrid_bench/bench_p5_1080p.sh`](tools/hybrid_bench/bench_p5_1080p.sh) alternates `base/hyb` and `hyb/base` each round under fan 3 + 15W TDP lock (`WARMUP=2, RUNS=4` default), applies outlier rerun/drop checks, verifies SHA-256 match, captures avg CPU MHz and max temperature, and appends rows to [`tools/hybrid_bench/results.tsv`](tools/hybrid_bench/results.tsv).
+
+```bash
+# Standard HybridBin vs OriginalBin_LTO_on_PGO_off
+WARMUP=1 RUNS=6 LABEL=h_v3.1_8b ./tools/hybrid_bench/bench_p5_1080p.sh CLIP_H10S \
+  --enable-avx512-tx-opt 1 --enable-cfl-opt 1 --enable-optb-opt 1 --enable-intra-opt 1
+
+# Benchmark a packaged dist tarball directly (static or shared)
+HYB_TAR=dist/svt-av1-hybrid-shared.tar.gz WARMUP=2 RUNS=10 NO_LOG=1 \
+  ./tools/hybrid_bench/bench_p5_1080p.sh CLIP_H10S \
+  --enable-avx512-tx-opt 1 --enable-cfl-opt 1 --enable-optb-opt 1 --enable-intra-opt 1
+```
+
+Default clip paths and parameters (`CLIP_H10S`, `CLIP_TESTSRC2`, `DEFAULT_PRESET=5`, `DEFAULT_CRF=34`, `DEFAULT_KEYINT=""`) live in [`tools/hybrid_bench/clips.conf`](tools/hybrid_bench/clips.conf).
+
+---
+
+## GitHub Releases & FFmpeg Integration
+
+### Release Workflow
+
+- [`.github/workflows/release.yml`](.github/workflows/release.yml) runs on pushes of tags matching **`h_v*`** and publishes `dist/*.tar.gz` via `softprops/action-gh-release@v2`.
+- Pushing `main` (or an amended commit on `main`) alone does **not** trigger a release.
+- Upstream CI workflows ([`basic.yml`](.github/workflows/basic.yml) and [`extended.yml`](.github/workflows/extended.yml)) are set to **`workflow_dispatch:` only** (manual trigger).
+
+To publish or republish a release after running `./tools/hybrid_bench/build_hybrid.sh --dist` and committing `dist/*.tar.gz`:
+
+```bash
+# New release tag (replace h_vX.Y with the current SVT_AV1_HYBRID_VERSION)
+git push origin main
+git tag h_vX.Y
+git push origin h_vX.Y
+
+# Move & republish an existing tag
+git tag -f h_vX.Y
+git push -f origin h_vX.Y
+```
+
+### Prebuilt Release URLs (for `FFmpeg-Builds` or standalone use)
+
+- Static: `https://github.com/gstjee/SVT-AV1_hybrid/releases/latest/download/svt-av1-hybrid-static.tar.gz`
+- Shared: `https://github.com/gstjee/SVT-AV1_hybrid/releases/latest/download/svt-av1-hybrid-shared.tar.gz`
+
+Both tarballs extract directly into a prefix containing `bin/`, `include/svt-av1/`, `lib/`, `lib/cmake/SVT-AV1/`, and `lib/pkgconfig/SvtAv1Enc.pc`. `SvtAv1Enc.pc` records the build-time local `prefix=` (standard for CMake relocatable drops) and includes `Libs.private: -lm -lvulkan`; downstream build scripts (such as `FFmpeg-Builds`) rewrite `prefix=` to their target `$FFBUILD_PREFIX` after extraction:
+
+```bash
+tar -xzf svt-av1-hybrid-static.tar.gz -C "$PREFIX"
+sed -i "s|^prefix=.*|prefix=$PREFIX|" "$PREFIX/lib/pkgconfig/SvtAv1Enc.pc"
+```
+
+---
+
+## Documentation Map
+
+- [OPTIMIZATION_STATUS.md](OPTIMIZATION_STATUS.md) — Live 100% full-encode pipeline CPU breakdown (8-bit & 10-bit), symbol-level sub-tables, remaining `AVX2` targets, and consolidated reverted-experiments log.
+- [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md) — Chronological engineering log for `LTO=ON, 15W` milestones (`h_v2.32`+), hardware capabilities, and tooling reference.
+- [docs/HISTORY_12W.md](docs/HISTORY_12W.md) — Archived initial design/roadmap (`§2–§6`) and `h_v0.4`–`h_v2.31` (12W / `LTO=OFF`) sections.
 
 ## License
 
-Up to v0.8.7, SVT-AV1 is licensed under the BSD-2-clause license and the
-Alliance for Open Media Patent License 1.0. See [LICENSE](LICENSE-BSD2.md) and
-[PATENTS](PATENTS.md) for details. Starting from v0.9, SVT-AV1 is licensed
-under the BSD-3-clause clear license and the Alliance for Open Media Patent
-License 1.0. See [LICENSE](LICENSE.md) and [PATENTS](PATENTS.md) for details.
-
-## Documentation
-
-**Guides**
-- [System Requirements](Docs/System-Requirements.md)
-- [How to run SVT-AV1 within ffmpeg](Docs/Ffmpeg.md)
-- [Standalone Encoder Usage](Docs/svt-av1_encoder_user_guide.md)
-- [List of All Parameters](Docs/Parameters.md)
-- [Build Guide](Docs/Build-Guide.md)
-- [ARM Build Guide](Docs/ARM-Build-Guide.md)
-
-**Common Questions/Issues**
-- [Why build with LTO?](Docs/CommonQuestions.md#why-build-with-lto)
-- [Why build with PGO?](Docs/CommonQuestions.md#why-build-with-pgo)
-- [What presets do](Docs/CommonQuestions.md#what-presets-do)
-- [Scene change detection](Docs/CommonQuestions.md#scene-change-detection)
-- [GOP size selection](Docs/CommonQuestions.md#gop-size-selection)
-- [Threading and efficiency](Docs/CommonQuestions.md#threading-and-efficiency)
-- [Practical advice about grain synthesis](Docs/CommonQuestions.md#practical-advice-about-grain-synthesis)
-- [Improving decoding performance](Docs/CommonQuestions.md#improving-decoding-performance)
-- [Tuning for animation](Docs/CommonQuestions.md#tuning-for-animation)
-- [8 vs. 10-bit encoding](Docs/CommonQuestions.md#8-or-10-bit-encoding)
-- [HDR and SDR video](Docs/CommonQuestions.md#hdr-and-sdr)
-- [Options that give the best encoding bang-for-buck](Docs/CommonQuestions.md#options-that-give-the-best-encoding-bang-for-buck)
-- [Multi-pass encoding](Docs/CommonQuestions.md#multi-pass-encoding)
-- [CBR, VBR, and CRF modes](Docs/CommonQuestions.md#bitrate-control-modes)
-
-**Presentations**
-- [Big Apple Video 2019](https://www.youtube.com/watch?v=lXqOaYNo8m0)
-- [Video @ Scale 2021](https://atscaleconference.com/videos/highly-efficient-svt-av1-based-solutions-for-vod-applications/?contact-form-id=124119&contact-form-sent=163268&contact-form-hash=d4bb3fd420fae91cd39c11bdb69f970a05a152a9&_wpnonce=bba8096d24#contact-form-124119)
-- [ICIP 2024](https://aomedia.org/docs/Software_Implementation_Working_Group_Update_ICIP2024.pdf)
-
-**Papers and Blogs**
-- [Netflix Blog 2020](https://netflixtechblog.com/svt-av1-an-open-source-av1-encoder-and-decoder-ad295d9b5ca2)
-- [SPIE 2020](https://www.spiedigitallibrary.org/conference-proceedings-of-spie/11510/1151021/The-SVT-AV1-encoder--overview-features-and-speed-quality/10.1117/12.2569270.full)
-- [SPIE 2021](https://www.spiedigitallibrary.org/conference-proceedings-of-spie/11842/118420T/Towards-much-better-SVT-AV1-quality-cycles-tradeoffs-for-VOD/10.1117/12.2595598.full)
-- [SVT-AV1 - Tech Blog 2022](https://networkbuilders.intel.com/blog/svt-av1-enables-highly-efficient-large-scale-video-on-demand-vod-services)
-- [SPIE 2022](https://www.spiedigitallibrary.org/conference-proceedings-of-spie/12226/122260S/Enhancing-SVT-AV1-with-LCEVC-to-improve-quality-cycles-trade/10.1117/12.2633882.full)
-- [Adaptive Steaming Common Test Conditions](https://aomedia.org/docs/SIWG-D001o.pdf)
-- [ICIP 2023](https://arxiv.org/abs/2307.05208)
-- [SPIE 2024](https://www.spiedigitallibrary.org/conference-proceedings-of-spie/13137/131370W/Benchmarking-hardware-and-software-encoder-quality-and-performance/10.1117/12.3031754.full)
-
-**Awards**
-- [IBC 2025 Innovation Award - Content Everywhere](https://aomedia.org/blog%20posts/SVT-AV1-Wins-IBC-2025-Innovation-Award-in-Content-Everywhere-Category/)
-
-**Design Documents**
-- [Encoder Design](Docs/svt-av1-encoder-design.md)
-
-**Technical Appendices**
-- [Adaptive Prediction Structure Appendix](Docs/Appendix-Adaptive-Prediction-Structure.md)
-- [Altref and Overlay Pictures Appendix](Docs/Appendix-Alt-Refs.md)
-- [CDEF Appendix](Docs/Appendix-CDEF.md)
-- [CfL Appendix](Docs/Appendix-CfL.md)
-- [Compliant Subpel Interpolation Filter Search Appendix](Docs/Appendix-Compliant-Subpel-Interpolation-Filter-Search.md)
-- [Compound Mode Prediction Appendix](Docs/Appendix-Compound-Mode-Prediction.md)
-- [Deblocking Loop Filter (LF) Appendix](Docs/Appendix-DLF.md)
-- [Film Grain Synthesis](Docs/Appendix-Film-Grain-Synthesis.md)
-- [Global Motion Appendix](Docs/Appendix-Global-Motion.md)
-- [Intra Block Copy Appendix](Docs/Appendix-Intra-Block-Copy.md)
-- [Local Warped Motion appendix](Docs/Appendix-Local-Warped-Motion.md)
-- [Mode Decision Appendix](Docs/Appendix-Mode-Decision.md)
-- [Motion Estimation Appendix](Docs/Appendix-Open-Loop-Motion-Estimation.md)
-- [Overlapped Block Motion Compensation Appendix](Docs/Appendix-Overlapped-Block-Motion-Compensation.md)
-- [Palette Prediction Appendix](Docs/Appendix-Palette-Prediction.md)
-- [Rate Control Appendix](Docs/Appendix-Rate-Control.md)
-- [Recursive Intra Appendix](Docs/Appendix-Recursive-Intra.md)
-- [Restoration Filter Appendix](Docs/Appendix-Restoration-Filter.md)
-- [SQ Weight Appendix](Docs/Appendix-SQ-Weight.md)
-- [Super-resolution Appendix](Docs/Appendix-Super-Resolution.md)
-- [Temporal Dependency Model](Docs/Appendix-TPL.md)
-- [Transform Search Appendix](Docs/Appendix-TX-Search.md)
-- [Reference Scaling Appendix](Docs/Appendix-Reference-Scaling.md)
-- [Variance Boost Appendix](Docs/Appendix-Variance-Boost.md)
-- [Anti-Aliasing Aware Screen Content Detection Mode Appendix](Docs/Appendix-Antialiasing-Aware-Screen-Content-Detection-Mode.md)
-
-**How Can I Contribute?**
-- [SVT-AV1 Contribution Guide](Docs/Contribute.md)
+Same terms as upstream SVT-AV1: see [LICENSE.md](LICENSE.md), [LICENSE-BSD2.md](LICENSE-BSD2.md), and [PATENTS.md](PATENTS.md).
