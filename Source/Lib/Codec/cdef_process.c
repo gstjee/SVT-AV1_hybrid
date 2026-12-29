@@ -866,7 +866,14 @@ EbErrorType svt_aom_cdef_kernel_iter(void* context) {
         if (is_lr) {
             svt_av1_loop_restoration_save_boundary_lines(cm->frame_to_show, cm, 1);
             if (is_16bit) {
-                set_unscaled_input_16bit(pcs);
+                const EbPictureBufferDesc* enh_unscaled = pcs->ppcs->enhanced_unscaled_pic;
+                const bool input_already_packed = enh_unscaled->bit_depth > EB_EIGHT_BIT &&
+                    enh_unscaled == pcs->ppcs->enhanced_pic &&
+                    scs->static_config.resize_mode == RESIZE_NONE &&
+                    !pcs->ppcs->frame_superres_enabled;
+                if (!input_already_packed) {
+                    set_unscaled_input_16bit(pcs);
+                }
             }
         }
 

@@ -3401,17 +3401,18 @@ void svt_aom_full_loop_uv(PictureControlSet* pcs, ModeDecisionContext* ctx, Mode
                         SVT_EFFECTIVE_HBD_MD(ctx->hbd_md),
                         effective_ac_bias);
 
-                    txb_full_distortion[DIST_SSIM][1][DIST_CALC_RESIDUAL] = svt_spatial_full_distortion_ssim_kernel(
-                        input_pic->u_buffer,
-                        input_chroma_txb_origin_index,
-                        input_pic->u_stride,
-                        cand_bf->recon->u_buffer,
-                        txb_uv_origin_index,
-                        cand_bf->recon->u_stride,
-                        cropped_tx_width_uv,
-                        cropped_tx_height_uv,
-                        SVT_EFFECTIVE_HBD_MD(ctx->hbd_md),
-                        effective_ac_bias);
+                    txb_full_distortion[DIST_SSIM][1][DIST_CALC_RESIDUAL] = cb_has_coeff
+                        ? svt_spatial_full_distortion_ssim_kernel(input_pic->u_buffer,
+                                                                  input_chroma_txb_origin_index,
+                                                                  input_pic->u_stride,
+                                                                  cand_bf->recon->u_buffer,
+                                                                  txb_uv_origin_index,
+                                                                  cand_bf->recon->u_stride,
+                                                                  cropped_tx_width_uv,
+                                                                  cropped_tx_height_uv,
+                                                                  SVT_EFFECTIVE_HBD_MD(ctx->hbd_md),
+                                                                  effective_ac_bias)
+                        : txb_full_distortion[DIST_SSIM][1][DIST_CALC_PREDICTION];
 
                     txb_full_distortion[DIST_SSIM][1][DIST_CALC_PREDICTION] <<= 4;
                     txb_full_distortion[DIST_SSIM][1][DIST_CALC_RESIDUAL] <<= 4;
@@ -3443,17 +3444,8 @@ void svt_aom_full_loop_uv(PictureControlSet* pcs, ModeDecisionContext* ctx, Mode
                         effective_ac_bias);
                 }
 
-                txb_full_distortion[DIST_SSD][1][DIST_CALC_RESIDUAL] = spatial_full_dist_type_fun(
-                    input_pic->u_buffer,
-                    input_chroma_txb_origin_index,
-                    input_pic->u_stride,
-                    cand_bf->recon->u_buffer,
-                    txb_uv_origin_index,
-                    cand_bf->recon->u_stride,
-                    cropped_tx_width_uv,
-                    cropped_tx_height_uv);
-                if (effective_ac_bias) {
-                    txb_full_distortion[DIST_SSD][1][DIST_CALC_RESIDUAL] += get_svt_psy_full_dist(
+                if (cb_has_coeff) {
+                    txb_full_distortion[DIST_SSD][1][DIST_CALC_RESIDUAL] = spatial_full_dist_type_fun(
                         input_pic->u_buffer,
                         input_chroma_txb_origin_index,
                         input_pic->u_stride,
@@ -3461,9 +3453,23 @@ void svt_aom_full_loop_uv(PictureControlSet* pcs, ModeDecisionContext* ctx, Mode
                         txb_uv_origin_index,
                         cand_bf->recon->u_stride,
                         cropped_tx_width_uv,
-                        cropped_tx_height_uv,
-                        SVT_EFFECTIVE_HBD_MD(ctx->hbd_md),
-                        effective_ac_bias);
+                        cropped_tx_height_uv);
+                    if (effective_ac_bias) {
+                        txb_full_distortion[DIST_SSD][1][DIST_CALC_RESIDUAL] += get_svt_psy_full_dist(
+                            input_pic->u_buffer,
+                            input_chroma_txb_origin_index,
+                            input_pic->u_stride,
+                            cand_bf->recon->u_buffer,
+                            txb_uv_origin_index,
+                            cand_bf->recon->u_stride,
+                            cropped_tx_width_uv,
+                            cropped_tx_height_uv,
+                            SVT_EFFECTIVE_HBD_MD(ctx->hbd_md),
+                            effective_ac_bias);
+                    }
+                } else {
+                    txb_full_distortion[DIST_SSD][1][DIST_CALC_RESIDUAL] =
+                        txb_full_distortion[DIST_SSD][1][DIST_CALC_PREDICTION];
                 }
 
                 txb_full_distortion[DIST_SSD][1][DIST_CALC_PREDICTION] <<= 4;
@@ -3602,17 +3608,18 @@ void svt_aom_full_loop_uv(PictureControlSet* pcs, ModeDecisionContext* ctx, Mode
                         SVT_EFFECTIVE_HBD_MD(ctx->hbd_md),
                         effective_ac_bias);
 
-                    txb_full_distortion[DIST_SSIM][2][DIST_CALC_RESIDUAL] = svt_spatial_full_distortion_ssim_kernel(
-                        input_pic->v_buffer,
-                        input_chroma_txb_origin_index,
-                        input_pic->v_stride,
-                        cand_bf->recon->v_buffer,
-                        txb_uv_origin_index,
-                        cand_bf->recon->v_stride,
-                        cropped_tx_width_uv,
-                        cropped_tx_height_uv,
-                        SVT_EFFECTIVE_HBD_MD(ctx->hbd_md),
-                        effective_ac_bias);
+                    txb_full_distortion[DIST_SSIM][2][DIST_CALC_RESIDUAL] = cr_has_coeff
+                        ? svt_spatial_full_distortion_ssim_kernel(input_pic->v_buffer,
+                                                                  input_chroma_txb_origin_index,
+                                                                  input_pic->v_stride,
+                                                                  cand_bf->recon->v_buffer,
+                                                                  txb_uv_origin_index,
+                                                                  cand_bf->recon->v_stride,
+                                                                  cropped_tx_width_uv,
+                                                                  cropped_tx_height_uv,
+                                                                  SVT_EFFECTIVE_HBD_MD(ctx->hbd_md),
+                                                                  effective_ac_bias)
+                        : txb_full_distortion[DIST_SSIM][2][DIST_CALC_PREDICTION];
 
                     txb_full_distortion[DIST_SSIM][2][DIST_CALC_PREDICTION] <<= 4;
                     txb_full_distortion[DIST_SSIM][2][DIST_CALC_RESIDUAL] <<= 4;
@@ -3644,17 +3651,8 @@ void svt_aom_full_loop_uv(PictureControlSet* pcs, ModeDecisionContext* ctx, Mode
                         effective_ac_bias);
                 }
 
-                txb_full_distortion[DIST_SSD][2][DIST_CALC_RESIDUAL] = spatial_full_dist_type_fun(
-                    input_pic->v_buffer,
-                    input_chroma_txb_origin_index,
-                    input_pic->v_stride,
-                    cand_bf->recon->v_buffer,
-                    txb_uv_origin_index,
-                    cand_bf->recon->v_stride,
-                    cropped_tx_width_uv,
-                    cropped_tx_height_uv);
-                if (effective_ac_bias) {
-                    txb_full_distortion[DIST_SSD][2][DIST_CALC_RESIDUAL] += get_svt_psy_full_dist(
+                if (cr_has_coeff) {
+                    txb_full_distortion[DIST_SSD][2][DIST_CALC_RESIDUAL] = spatial_full_dist_type_fun(
                         input_pic->v_buffer,
                         input_chroma_txb_origin_index,
                         input_pic->v_stride,
@@ -3662,9 +3660,23 @@ void svt_aom_full_loop_uv(PictureControlSet* pcs, ModeDecisionContext* ctx, Mode
                         txb_uv_origin_index,
                         cand_bf->recon->v_stride,
                         cropped_tx_width_uv,
-                        cropped_tx_height_uv,
-                        SVT_EFFECTIVE_HBD_MD(ctx->hbd_md),
-                        effective_ac_bias);
+                        cropped_tx_height_uv);
+                    if (effective_ac_bias) {
+                        txb_full_distortion[DIST_SSD][2][DIST_CALC_RESIDUAL] += get_svt_psy_full_dist(
+                            input_pic->v_buffer,
+                            input_chroma_txb_origin_index,
+                            input_pic->v_stride,
+                            cand_bf->recon->v_buffer,
+                            txb_uv_origin_index,
+                            cand_bf->recon->v_stride,
+                            cropped_tx_width_uv,
+                            cropped_tx_height_uv,
+                            SVT_EFFECTIVE_HBD_MD(ctx->hbd_md),
+                            effective_ac_bias);
+                    }
+                } else {
+                    txb_full_distortion[DIST_SSD][2][DIST_CALC_RESIDUAL] =
+                        txb_full_distortion[DIST_SSD][2][DIST_CALC_PREDICTION];
                 }
 
                 txb_full_distortion[DIST_SSD][2][DIST_CALC_PREDICTION] <<= 4;

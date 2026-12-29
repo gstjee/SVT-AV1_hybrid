@@ -651,6 +651,10 @@ static void tpl_mc_flow_dispenser_sb_generic(EncodeContext* enc_ctx, SequenceCon
         memset(&tpl_stats, 0, sizeof(tpl_stats));
 
         PredictionMode best_intra_mode = DC_PRED;
+        bool           src_tx_ready    = false;
+        bool           src_subpel_comp = false;
+        uint16_t       src_eob         = 0;
+        int64_t        src_rate_cost   = 0;
 
         TplSrcStats* tpl_src_stats_buffer =
             &pcs->pa_me_data->tpl_src_stats_buffer[(mb_origin_y >> 4) * aligned16_width + (mb_origin_x >> 4)];
@@ -979,6 +983,7 @@ static void tpl_mc_flow_dispenser_sb_generic(EncodeContext* enc_ctx, SequenceCon
                                                          false, // is16bit
                                                          false, // is_wm
                                                          NULL); // wm_params
+                        src_subpel_comp = true;
                     }
 
                     tpl_residual_fwd_txfm(tpl_ctrls,
@@ -1004,6 +1009,9 @@ static void tpl_mc_flow_dispenser_sb_generic(EncodeContext* enc_ctx, SequenceCon
 #endif
                 tpl_stats.srcrf_rate = (rate_cost << TPL_DEP_COST_SCALE_LOG2) << tpl_ctrls->subsample_tx;
                 tpl_stats.srcrf_dist = (recon_error << (TPL_DEP_COST_SCALE_LOG2)) << tpl_ctrls->subsample_tx;
+                src_tx_ready         = true;
+                src_eob              = eob;
+                src_rate_cost        = rate_cost;
             }
             if (scs->tpl_lad_mg > 0) {
                 //store src based stats
@@ -1027,8 +1035,9 @@ static void tpl_mc_flow_dispenser_sb_generic(EncodeContext* enc_ctx, SequenceCon
         }
 
         // Full-pel inter predicts straight from the reference; recon is written to dst_buffer
-        uint8_t* pred        = dst_buffer;
-        int      pred_stride = dst_buffer_stride;
+        uint8_t* pred         = dst_buffer;
+        int      pred_stride  = dst_buffer_stride;
+        bool     reuse_src_tx = false;
         //Recon path
         if (best_mode == NEWMV) {
             // inter recon with rec_picture as reference pic
@@ -1046,6 +1055,7 @@ static void tpl_mc_flow_dispenser_sb_generic(EncodeContext* enc_ctx, SequenceCon
             } else {
                 ref_pic_ptr =
                     (EbPictureBufferDesc*)pcs->tpl_data.tpl_ref_ds_ptr_array[list_index][ref_pic_index].picture_ptr;
+                reuse_src_tx = src_tx_ready;
             }
 
             int32_t ref_origin_index = ((int32_t)mb_origin_x + (final_best_mv.x >> 3)) +
@@ -1054,40 +1064,45 @@ static void tpl_mc_flow_dispenser_sb_generic(EncodeContext* enc_ctx, SequenceCon
             // Need to do compensation for subpel, otherwise, can get pixels directly from RECON picture
             uint8_t subpel_mv = (final_best_mv.x & 0x7 || final_best_mv.y & 0x7);
             if (subpel_mv) {
-                DECLARE_ALIGNED(32, uint16_t, tmp_dst_y[MAX_TPL_SAMPLES_PER_BLOCK]);
-                DECLARE_ALIGNED(16, uint8_t, seg_mask[2 * MAX_TPL_SAMPLES_PER_BLOCK]);
-                ConvolveParams conv_params_y = get_conv_params_no_round(
-                    0, tmp_dst_y, MAX_TPL_SIZE, 0 /*is_compound*/, 8 /*bit_depth*/);
+                if (reuse_src_tx && src_subpel_comp) {
+                    pred        = compensated_blk;
+                    pred_stride = size;
+                } else {
+                    DECLARE_ALIGNED(32, uint16_t, tmp_dst_y[MAX_TPL_SAMPLES_PER_BLOCK]);
+                    DECLARE_ALIGNED(16, uint8_t, seg_mask[2 * MAX_TPL_SAMPLES_PER_BLOCK]);
+                    ConvolveParams conv_params_y = get_conv_params_no_round(
+                        0, tmp_dst_y, MAX_TPL_SIZE, 0 /*is_compound*/, 8 /*bit_depth*/);
 
-                svt_aom_enc_make_inter_predictor(scs,
-                                                 ref_pic_ptr->y_buffer,
-                                                 NULL, // src_ptr_2b,
-                                                 dst_buffer,
-                                                 (int16_t)mb_origin_y,
-                                                 (int16_t)mb_origin_x,
-                                                 final_best_mv,
-                                                 &scs->sf_identity,
-                                                 &conv_params_y,
-                                                 0, // interp_filters
-                                                 0, // interinter_comp
-                                                 seg_mask,
-                                                 ref_pic_ptr->width,
-                                                 ref_pic_ptr->height,
-                                                 bsize, // bwidth
-                                                 bsize, // bheight
-                                                 block_size,
-                                                 &xd,
-                                                 ref_pic_ptr->y_stride,
-                                                 dst_buffer_stride,
-                                                 0,
-                                                 0, // ss_y,
-                                                 0, // ss_x,
-                                                 8, // Always 8bit,
-                                                 0, // use_intrabc,
-                                                 0,
-                                                 false, // is16bit
-                                                 false, // is_wm
-                                                 NULL); // wm_params
+                    svt_aom_enc_make_inter_predictor(scs,
+                                                     ref_pic_ptr->y_buffer,
+                                                     NULL, // src_ptr_2b,
+                                                     dst_buffer,
+                                                     (int16_t)mb_origin_y,
+                                                     (int16_t)mb_origin_x,
+                                                     final_best_mv,
+                                                     &scs->sf_identity,
+                                                     &conv_params_y,
+                                                     0, // interp_filters
+                                                     0, // interinter_comp
+                                                     seg_mask,
+                                                     ref_pic_ptr->width,
+                                                     ref_pic_ptr->height,
+                                                     bsize, // bwidth
+                                                     bsize, // bheight
+                                                     block_size,
+                                                     &xd,
+                                                     ref_pic_ptr->y_stride,
+                                                     dst_buffer_stride,
+                                                     0,
+                                                     0, // ss_y,
+                                                     0, // ss_x,
+                                                     8, // Always 8bit,
+                                                     0, // use_intrabc,
+                                                     0,
+                                                     false, // is16bit
+                                                     false, // is_wm
+                                                     NULL); // wm_params
+                }
             } else {
                 pred        = ref_pic_ptr->y_buffer + ref_origin_index;
                 pred_stride = ref_pic_ptr->y_stride;
@@ -1186,19 +1201,25 @@ static void tpl_mc_flow_dispenser_sb_generic(EncodeContext* enc_ctx, SequenceCon
             }
         }
 
-        tpl_residual_fwd_txfm(
-            tpl_ctrls, size, tx_size, src_diff, src_mb, input_pic->y_stride, pred, pred_stride, coeff);
-        TxCoeffShape pf_shape = pcs->tpl_ctrls.pf_shape;
+        uint16_t eob       = 0;
+        int64_t  rate_cost = 0;
 
-        uint16_t eob = 0;
+        if (reuse_src_tx) {
+            eob       = src_eob;
+            rate_cost = src_rate_cost;
+        } else {
+            tpl_residual_fwd_txfm(
+                tpl_ctrls, size, tx_size, src_diff, src_mb, input_pic->y_stride, pred, pred_stride, coeff);
+            TxCoeffShape pf_shape = pcs->tpl_ctrls.pf_shape;
 
-        get_quantize_error(&mb_plane, coeff, qcoeff, dqcoeff, tx_size, pf_shape, &eob, &recon_error, &sse);
+            get_quantize_error(&mb_plane, coeff, qcoeff, dqcoeff, tx_size, pf_shape, &eob, &recon_error, &sse);
 #if CONFIG_ENABLE_TPL_HQ
-        int64_t rate_cost = pcs->tpl_ctrls.compute_rate ? rate_estimator(qcoeff, eob, tx_size) : 0;
+            rate_cost = pcs->tpl_ctrls.compute_rate ? rate_estimator(qcoeff, eob, tx_size) : 0;
 #else
-        assert(!pcs->tpl_ctrls.compute_rate);
-        int64_t rate_cost = 0;
+            assert(!pcs->tpl_ctrls.compute_rate);
+            rate_cost = 0;
 #endif
+        }
 
         if (!disable_intra_pred || (pcs->tpl_data.is_ref)) {
             if (!eob && pred != dst_buffer) {

@@ -318,7 +318,10 @@ static void av1_encode_loop(PictureControlSet* pcs, EncDecContext* ed_ctx, uint3
     const uint32_t       qindex        = blk_ptr->qindex;
     const bool           is_16bit      = ed_ctx->is_16bit;
     const uint32_t       bit_depth     = ed_ctx->bit_depth;
-    EbPictureBufferDesc* input_samples = is_16bit ? ed_ctx->input_sample16bit_buffer : ed_ctx->input_samples;
+    const bool           use_frame16   = is_16bit && bit_depth > EB_EIGHT_BIT;
+    EbPictureBufferDesc* input_samples = use_frame16
+        ? pcs->input_frame16bit
+        : (is_16bit ? ed_ctx->input_sample16bit_buffer : ed_ctx->input_samples);
 
     const bool     is_inter       = is_inter_block(&blk_ptr->block_mi);
     const uint32_t round_origin_x = ROUND_UV(org_x); // for Chroma blocks with size of 4
@@ -334,7 +337,14 @@ static void av1_encode_loop(PictureControlSet* pcs, EncDecContext* ed_ctx, uint3
     uint32_t input_luma_offset, input_cb_offset, input_cr_offset;
     uint32_t pred_luma_offset, pred_cb_offset, pred_cr_offset;
     uint32_t scratch_luma_offset, scratch_cb_offset, scratch_cr_offset;
-    if (is_16bit) {
+    if (use_frame16) {
+        input_luma_offset = org_x + org_y * input_samples->y_stride;
+        input_cb_offset   = (round_origin_x >> 1) + (round_origin_y >> 1) * input_samples->u_stride;
+        input_cr_offset   = (round_origin_x >> 1) + (round_origin_y >> 1) * input_samples->v_stride;
+        pred_luma_offset  = (org_y * pred_samples->y_stride) + org_x;
+        pred_cb_offset    = (round_origin_x >> 1) + ((round_origin_y >> 1) * pred_samples->u_stride);
+        pred_cr_offset    = (round_origin_x >> 1) + ((round_origin_y >> 1) * pred_samples->v_stride);
+    } else if (is_16bit) {
         input_luma_offset = tx_org_x + tx_org_y * input_samples->y_stride;
         input_cb_offset   = ROUND_UV(tx_org_x) / 2 + ROUND_UV(tx_org_y) / 2 * input_samples->u_stride;
         input_cr_offset   = ROUND_UV(tx_org_x) / 2 + ROUND_UV(tx_org_y) / 2 * input_samples->v_stride;

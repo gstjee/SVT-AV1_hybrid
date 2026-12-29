@@ -627,6 +627,53 @@ void svt_aom_pack_highbd_pic(const EbPictureBufferDesc* pic_ptr, uint16_t* buffe
     }
 }
 
+void svt_aom_pack_highbd_pic_interior(const EbPictureBufferDesc* pic_ptr, uint16_t* buffer_16bit[3], uint32_t ss_x,
+                                      uint32_t ss_y) {
+    const uint32_t border_y   = pic_ptr->border;
+    const uint32_t border_uvx = pic_ptr->border >> ss_x;
+    const uint32_t border_uvy = pic_ptr->border >> ss_y;
+    const uint32_t width_y    = pic_ptr->width;
+    const uint32_t height_y   = pic_ptr->height;
+    const uint32_t width_uv   = (width_y + ss_x) >> ss_x;
+    const uint32_t height_uv  = (height_y + ss_y) >> ss_y;
+
+    uint16_t* dst_y = buffer_16bit[0 /*Y*/] + border_y + (border_y * pic_ptr->y_stride);
+    svt_aom_compressed_pack_sb(pic_ptr->y_buffer,
+                               pic_ptr->y_stride,
+                               pic_ptr->y_buffer_bit_inc,
+                               pic_ptr->y_stride / 4,
+                               dst_y,
+                               pic_ptr->y_stride,
+                               width_y,
+                               height_y);
+    svt_aom_generate_padding16_bit(dst_y, pic_ptr->y_stride, width_y, height_y, border_y, border_y);
+
+    if (buffer_16bit[1 /*U*/]) {
+        uint16_t* dst_u = buffer_16bit[1 /*U*/] + border_uvx + (border_uvy * pic_ptr->u_stride);
+        svt_aom_compressed_pack_sb(pic_ptr->u_buffer,
+                                   pic_ptr->u_stride,
+                                   pic_ptr->u_buffer_bit_inc,
+                                   pic_ptr->u_stride / 4,
+                                   dst_u,
+                                   pic_ptr->u_stride,
+                                   width_uv,
+                                   height_uv);
+        svt_aom_generate_padding16_bit(dst_u, pic_ptr->u_stride, width_uv, height_uv, border_uvx, border_uvy);
+    }
+    if (buffer_16bit[2 /*V*/]) {
+        uint16_t* dst_v = buffer_16bit[2 /*V*/] + border_uvx + (border_uvy * pic_ptr->v_stride);
+        svt_aom_compressed_pack_sb(pic_ptr->v_buffer,
+                                   pic_ptr->v_stride,
+                                   pic_ptr->v_buffer_bit_inc,
+                                   pic_ptr->v_stride / 4,
+                                   dst_v,
+                                   pic_ptr->v_stride,
+                                   width_uv,
+                                   height_uv);
+        svt_aom_generate_padding16_bit(dst_v, pic_ptr->v_stride, width_uv, height_uv, border_uvx, border_uvy);
+    }
+}
+
 void svt_aom_unpack_highbd_pic(uint16_t* buffer_highbd[3], EbPictureBufferDesc* pic_ptr, uint32_t ss_x, uint32_t ss_y) {
     uint16_t width  = pic_ptr->y_stride;
     uint16_t height = (uint16_t)(pic_ptr->border * 2 + pic_ptr->height);
@@ -666,5 +713,47 @@ void svt_aom_unpack_highbd_pic(uint16_t* buffer_highbd[3], EbPictureBufferDesc* 
             comp_stride_cr,
             (width + ss_x) >> ss_x,
             (height + ss_y) >> ss_y);
+    }
+}
+
+void svt_aom_unpack_highbd_pic_interior(uint16_t* buffer_highbd[3], EbPictureBufferDesc* pic_ptr, uint32_t ss_x,
+                                        uint32_t ss_y) {
+    const uint32_t border_y   = pic_ptr->border;
+    const uint32_t border_uvx = pic_ptr->border >> ss_x;
+    const uint32_t border_uvy = pic_ptr->border >> ss_y;
+    const uint32_t width_y    = pic_ptr->width;
+    const uint32_t height_y   = pic_ptr->height;
+    const uint32_t width_uv   = (width_y + ss_x) >> ss_x;
+    const uint32_t height_uv  = (height_y + ss_y) >> ss_y;
+
+    svt_unpack_and_2bcompress(buffer_highbd[0 /*Y*/] + border_y + (border_y * pic_ptr->y_stride),
+                              pic_ptr->y_stride,
+                              pic_ptr->y_buffer,
+                              pic_ptr->y_stride,
+                              pic_ptr->y_buffer_bit_inc,
+                              pic_ptr->y_stride / 4,
+                              width_y,
+                              height_y);
+
+    if (buffer_highbd[1 /*U*/]) {
+        svt_unpack_and_2bcompress(buffer_highbd[1 /*U*/] + border_uvx + (border_uvy * pic_ptr->u_stride),
+                                  pic_ptr->u_stride,
+                                  pic_ptr->u_buffer,
+                                  pic_ptr->u_stride,
+                                  pic_ptr->u_buffer_bit_inc,
+                                  pic_ptr->u_stride / 4,
+                                  width_uv,
+                                  height_uv);
+    }
+
+    if (buffer_highbd[2 /*V*/]) {
+        svt_unpack_and_2bcompress(buffer_highbd[2 /*V*/] + border_uvx + (border_uvy * pic_ptr->v_stride),
+                                  pic_ptr->v_stride,
+                                  pic_ptr->v_buffer,
+                                  pic_ptr->v_stride,
+                                  pic_ptr->v_buffer_bit_inc,
+                                  pic_ptr->v_stride / 4,
+                                  width_uv,
+                                  height_uv);
     }
 }

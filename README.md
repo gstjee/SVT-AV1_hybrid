@@ -17,14 +17,14 @@ Bit-exact **Vulkan Compute** + **AVX-512 / VNNI** hybrid fork of **SVT-AV1** (`v
 
 Measured on `H_10s.y4m` (1080p), **Preset 5**, **CRF 34**, **15W TDP lock** (fan 3), `WARMUP=1, RUNS=8`, all 4 recommended CPU flags ON, vs **`OriginalBin/ffmpeg_builds`** (`997cac9`, exact `FFmpeg-Builds` `linux64` flags: `SVT_AV1_LTO=OFF, PGO=OFF, NATIVE=OFF, SP=ON`):
 
-### Current `HEAD` / `HybridBin` (`h_v3.2`, `LTO=ON, PGO=OFF, SP=OFF, NATIVE=OFF`)
+### Current `HEAD` / `HybridBin` (`h_v3.3`, `LTO=ON, PGO=OFF, SP=OFF, NATIVE=OFF`, `WARMUP=1, RUNS=6`)
 
 | Bit Depth | Wall Time (s) | Enc FPS | User CPU (s) | SHA-256 Bit-Exact |
 | :--- | :--- | :--- | :--- | :--- |
-| **8-bit** | `9.5100 → 7.9150` (**83.23%**, **20.15% faster**) | `26.648 → 32.147` (**120.64%**, **20.64% faster**) | `61.6900 → 50.1750` (**81.33%**, **18.67% less** CPU / **22.95% faster**, `11.52s` saved) | PASS (`be178d39...`) |
-| **10-bit** | `12.2700 → 10.0700` (**82.07%**, **21.85% faster**) | `20.625 → 25.198` (**122.17%**, **22.17% faster**) | `77.9700 → 63.0200` (**80.83%**, **19.17% less** CPU / **23.72% faster**, `14.95s` saved) | PASS (`fd47462b...`) |
+| **8-bit** | `9.3050 → 7.7100` (**82.86%**, **20.69% faster**) | `27.237 → 32.927` (**120.89%**, **20.89% faster**) | `60.90 → 49.40` (**81.12%**, **18.88% less** CPU / **23.28% faster**, `11.50s` saved) | PASS (`be178d39...`) |
+| **10-bit** | `11.9600 → 9.6850` (**80.98%**, **23.49% faster**) | `21.177 → 26.234` (**123.88%**, **23.88% faster**) | `77.07 → 61.21` (**79.42%**, **20.58% less** CPU / **25.91% faster**, `15.86s` saved) | PASS (`fd47462b...`) |
 
-### Packaged `dist/` (`h_v3.2`, `LTO=ON, PGO=ON, SP=OFF, NATIVE=OFF`, `10b P5 CRF 32/34/36` training)
+### Packaged `dist/` (`h_v3.2`, `LTO=ON, PGO=ON, SP=OFF, NATIVE=OFF`, `10b P5 CRF 32/34/36` training, `WARMUP=1, RUNS=8`)
 
 | Package / Bit Depth | Wall Time (s) | Enc FPS | User CPU (s) | SHA-256 Bit-Exact |
 | :--- | :--- | :--- | :--- | :--- |
@@ -74,7 +74,7 @@ flowchart LR
 Current `HybridBin/SvtAv1EncApp --version`:
 
 ```text
-SVT-AV1 v4.3.1-ged4231e (release, hybrid h_v3.2)
+SVT-AV1 v4.3.1-gc11ea0d (release, hybrid h_v3.3)
 ```
 
 ### Recommended Performance Flags

@@ -107,29 +107,35 @@ static void av1_make_masked_scaled_inter_predictor(
         int32_t   src_stride16;
         if (src_ptr_2b) {
             // pack the reference into temp 16bit buffer
-            uint8_t  offset       = INTERPOLATION_OFFSET;
+            uint8_t  ox           = INTERPOLATION_OFFSET;
+            uint8_t  oy           = INTERPOLATION_OFFSET;
             uint32_t width_scale  = 1;
             uint32_t height_scale = 1;
             if (sf->is_scaled) {
                 width_scale  = sf->x_scale_fp != REF_NO_SCALE ? 2 : 1;
                 height_scale = sf->y_scale_fp != REF_NO_SCALE ? 2 : 1;
+            } else if (subpel_params->xs == SCALE_SUBPEL_SHIFTS && subpel_params->ys == SCALE_SUBPEL_SHIFTS) {
+                ox = (subpel_params->subpel_x >> SCALE_EXTRA_BITS) ? 4 : 0;
+                oy = (subpel_params->subpel_y >> SCALE_EXTRA_BITS) ? 4 : 0;
             }
+            const int32_t pack_w = bwidth * width_scale + (ox << 1);
+            const int32_t pack_h = bheight * height_scale + (oy << 1);
             // optimize stride from MAX_SB_SIZE to bwidth to minimum the block buffer size
-            src_stride16 = bwidth * width_scale + (offset << 1);
+            src_stride16 = pack_w;
             // 16-byte align of src16
             if (src_stride16 % 8) {
                 src_stride16 = ALIGN_POWER_OF_TWO(src_stride16, 3);
             }
 
-            svt_aom_pack_block(src_ptr - offset - (offset * src_stride),
+            svt_aom_pack_block(src_ptr - ox - (oy * src_stride),
                                src_stride,
-                               src_ptr_2b - offset - (offset * src_stride),
+                               src_ptr_2b - ox - (oy * src_stride),
                                src_stride,
                                src16,
                                src_stride16,
-                               bwidth * width_scale + (offset << 1),
-                               bheight * height_scale + (offset << 1));
-            src_ptr_10b = src16 + offset + (offset * src_stride16);
+                               pack_w,
+                               pack_h);
+            src_ptr_10b = src16 + ox + (oy * src_stride16);
         } else {
             src_ptr_10b  = (uint16_t*)src_ptr;
             src_stride16 = src_stride;
@@ -2689,29 +2695,35 @@ void svt_aom_enc_make_inter_predictor(SequenceControlSet* scs, uint8_t* src_ptr,
             int32_t   src_stride16;
             if (src_ptr_2b) {
                 // pack the reference into temp 16bit buffer
-                uint8_t  offset       = INTERPOLATION_OFFSET;
+                uint8_t  ox           = INTERPOLATION_OFFSET;
+                uint8_t  oy           = INTERPOLATION_OFFSET;
                 uint32_t width_scale  = 1;
                 uint32_t height_scale = 1;
                 if (sf->is_scaled) {
                     width_scale  = sf->x_scale_fp != REF_NO_SCALE ? 2 : 1;
                     height_scale = sf->y_scale_fp != REF_NO_SCALE ? 2 : 1;
+                } else if (subpel_params.xs == SCALE_SUBPEL_SHIFTS && subpel_params.ys == SCALE_SUBPEL_SHIFTS) {
+                    ox = (subpel_params.subpel_x >> SCALE_EXTRA_BITS) ? 4 : 0;
+                    oy = (subpel_params.subpel_y >> SCALE_EXTRA_BITS) ? 4 : 0;
                 }
+                const int32_t pack_w = blk_width * width_scale + (ox << 1);
+                const int32_t pack_h = blk_height * height_scale + (oy << 1);
                 // optimize stride from MAX_SB_SIZE to blk_width to minimum the block buffer size
-                src_stride16 = blk_width * width_scale + (offset << 1);
+                src_stride16 = pack_w;
                 // 16-byte align of src16
                 if (src_stride16 % 8) {
                     src_stride16 = ALIGN_POWER_OF_TWO(src_stride16, 3);
                 }
 
-                svt_aom_pack_block(src_mod - offset - (offset * src_stride),
+                svt_aom_pack_block(src_mod - ox - (oy * src_stride),
                                    src_stride,
-                                   src_mod_2b - offset - (offset * src_stride),
+                                   src_mod_2b - ox - (oy * src_stride),
                                    src_stride,
                                    src16,
                                    src_stride16,
-                                   blk_width * width_scale + (offset << 1),
-                                   blk_height * height_scale + (offset << 1));
-                src16_ptr = src16 + offset + (offset * src_stride16);
+                                   pack_w,
+                                   pack_h);
+                src16_ptr = src16 + ox + (oy * src_stride16);
             } else {
                 src16_ptr    = (uint16_t*)src_mod;
                 src_stride16 = src_stride;
@@ -2997,14 +3009,15 @@ static void av1_inter_prediction_light_pd1(SequenceControlSet* scs, ModeDecision
 // svt_aom_inter_prediction, with the chroma block size for the MV clamp.
 static void plain_chroma_inter_prediction(SequenceControlSet* scs, ModeDecisionContext* ctx, const BlockModeInfo* bmi,
                                           EbPictureBufferDesc* ref_pic_0, EbPictureBufferDesc* ref_pic_1,
-                                          EbPictureBufferDesc* pred_pic) {
+                                          EbPictureBufferDesc* pred_pic, uint8_t hbd_md) {
     const uint8_t  bwidth_uv   = ctx->blk_geom->bwidth_uv;
     const uint8_t  bheight_uv  = ctx->blk_geom->bheight_uv;
     const int16_t  org_x_uv    = ROUND_UV(ctx->blk_org_x) / 2;
     const int16_t  org_y_uv    = ROUND_UV(ctx->blk_org_y) / 2;
     const uint8_t  is_compound = has_second_ref(bmi);
-    ConvolveParams conv_cb     = get_conv_params_no_round(0, ctx->tmp_conv_buf, 64, is_compound, EB_EIGHT_BIT);
-    ConvolveParams conv_cr = get_conv_params_no_round(0, &ctx->tmp_conv_buf[64 * 64], 64, is_compound, EB_EIGHT_BIT);
+    const int32_t  bit_depth   = hbd_md ? EB_TEN_BIT : EB_EIGHT_BIT;
+    ConvolveParams conv_cb     = get_conv_params_no_round(0, ctx->tmp_conv_buf, 64, is_compound, bit_depth);
+    ConvolveParams conv_cr = get_conv_params_no_round(0, &ctx->tmp_conv_buf[64 * 64], 64, is_compound, bit_depth);
 
     for (int i = 0; i < 1 + is_compound; i++) {
         EbPictureBufferDesc* ref_pic = i ? ref_pic_1 : ref_pic_0;
@@ -3028,8 +3041,12 @@ static void plain_chroma_inter_prediction(SequenceControlSet* scs, ModeDecisionC
         if (i) {
             conv_cb.do_average = conv_cr.do_average = 1;
         }
+        uint8_t* u_2b = hbd_md ? ADD_OFFSET_OR_NULL(ref_pic->u_buffer_bit_inc, pos_x + pos_y * ref_pic->u_stride_bit_inc)
+                               : NULL;
+        uint8_t* v_2b = hbd_md ? ADD_OFFSET_OR_NULL(ref_pic->v_buffer_bit_inc, pos_x + pos_y * ref_pic->v_stride_bit_inc)
+                               : NULL;
         svt_inter_predictor_light_pd1(ref_pic->u_buffer + pos_x + pos_y * ref_pic->u_stride,
-                                      NULL,
+                                      u_2b,
                                       ref_pic->u_stride,
                                       pred_pic->u_buffer,
                                       pred_pic->u_stride,
@@ -3038,9 +3055,9 @@ static void plain_chroma_inter_prediction(SequenceControlSet* scs, ModeDecisionC
                                       bmi->interp_filters,
                                       &subpel_params,
                                       &conv_cb,
-                                      EB_EIGHT_BIT);
+                                      bit_depth);
         svt_inter_predictor_light_pd1(ref_pic->v_buffer + pos_x + pos_y * ref_pic->v_stride,
-                                      NULL,
+                                      v_2b,
                                       ref_pic->v_stride,
                                       pred_pic->v_buffer,
                                       pred_pic->v_stride,
@@ -3049,7 +3066,7 @@ static void plain_chroma_inter_prediction(SequenceControlSet* scs, ModeDecisionC
                                       bmi->interp_filters,
                                       &subpel_params,
                                       &conv_cr,
-                                      EB_EIGHT_BIT);
+                                      bit_depth);
     }
 }
 
@@ -3964,9 +3981,8 @@ EbErrorType svt_aom_inter_pu_prediction_av1(uint8_t hbd_md, ModeDecisionContext*
     const uint8_t                is_compound = is_inter_compound_mode(cand->block_mi.mode);
 
     EbPictureBufferDesc* ref_pic_list0 = svt_aom_get_ref_pic_buffer(pcs, cand->block_mi.ref_frame[0]);
-    ;
-    EbPictureBufferDesc* ref_pic_list1 = svt_aom_get_ref_pic_buffer(pcs, cand->block_mi.ref_frame[1]);
-    ;
+    EbPictureBufferDesc* ref_pic_list1 = is_compound ? svt_aom_get_ref_pic_buffer(pcs, cand->block_mi.ref_frame[1])
+                                                     : NULL;
     if (cand_bf->cand->block_mi.use_intrabc) {
         svt_aom_get_recon_pic(pcs, &ref_pic_list0, hbd_md);
         ref_pic_list1 = NULL;
@@ -3997,7 +4013,7 @@ EbErrorType svt_aom_inter_pu_prediction_av1(uint8_t hbd_md, ModeDecisionContext*
     if (component_mask & PICTURE_BUFFER_DESC_LUMA_MASK) {
         cand_bf->dct_dct_key = 0;
     }
-    if (!hbd_md && is_plain_luma_pred(pcs, ctx, cand) &&
+    if (is_plain_luma_pred(pcs, ctx, cand) &&
         (component_mask == PICTURE_BUFFER_DESC_LUMA_MASK ||
          (ctx->blk_geom->bwidth > 4 && ctx->blk_geom->bheight > 4))) {
         if (component_mask & PICTURE_BUFFER_DESC_LUMA_MASK) {
@@ -4008,12 +4024,13 @@ EbErrorType svt_aom_inter_pu_prediction_av1(uint8_t hbd_md, ModeDecisionContext*
                                            ref_pic_list1,
                                            cand_bf->pred,
                                            PICTURE_BUFFER_DESC_LUMA_MASK,
-                                           0,
+                                           hbd_md,
                                            &pcs->scs->sf_identity,
                                            &pcs->scs->sf_identity);
         }
         if (component_mask & PICTURE_BUFFER_DESC_CHROMA_MASK) {
-            plain_chroma_inter_prediction(pcs->scs, ctx, &cand->block_mi, ref_pic_list0, ref_pic_list1, cand_bf->pred);
+            plain_chroma_inter_prediction(
+                pcs->scs, ctx, &cand->block_mi, ref_pic_list0, ref_pic_list1, cand_bf->pred, hbd_md);
         }
         return EB_ErrorNone;
     }

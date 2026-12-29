@@ -1301,30 +1301,38 @@ void svt_inter_predictor_light_pd1(uint8_t* src, uint8_t* src_2b, int32_t src_st
         // should pack enough buffer for scaled reference
         DECLARE_ALIGNED(16, uint16_t, src16[PACKED_BUFFER_SIZE * 4]);
         int32_t src_stride16;
-        // pack the reference into temp 16bit buffer
-        uint8_t  offset       = INTERPOLATION_OFFSET;
-        uint32_t width_scale  = 1;
-        uint32_t height_scale = 1;
+        SubpelParams sp;
+        uint8_t      ox           = INTERPOLATION_OFFSET;
+        uint8_t      oy           = INTERPOLATION_OFFSET;
+        uint32_t     width_scale  = 1;
+        uint32_t     height_scale = 1;
         if (is_scaled) {
             width_scale  = subpel_params->xs != SCALE_SUBPEL_SHIFTS ? 2 : 1;
             height_scale = subpel_params->ys != SCALE_SUBPEL_SHIFTS ? 2 : 1;
+        } else {
+            sp = *subpel_params;
+            revert_scale_extra_bits(&sp);
+            ox = sp.subpel_x ? 4 : 0;
+            oy = sp.subpel_y ? 4 : 0;
         }
+        const int32_t pack_w = w * width_scale + (ox << 1);
+        const int32_t pack_h = h * height_scale + (oy << 1);
         // optimize stride from MAX_SB_SIZE to bwidth to minimum the block buffer size
-        src_stride16 = w * width_scale + (offset << 1);
+        src_stride16 = pack_w;
         // 16-byte align of src16
         if (src_stride16 % 8) {
             src_stride16 = ALIGN_POWER_OF_TWO(src_stride16, 3);
         }
 
-        svt_aom_pack_block(src - offset - (offset * src_stride),
+        svt_aom_pack_block(src - ox - (oy * src_stride),
                            src_stride,
-                           src_2b - offset - (offset * src_stride),
+                           src_2b - ox - (oy * src_stride),
                            src_stride,
                            src16,
                            src_stride16,
-                           w * width_scale + (offset << 1),
-                           h * height_scale + (offset << 1));
-        uint16_t* src_10b = src16 + offset + (offset * src_stride16);
+                           pack_w,
+                           pack_h);
+        uint16_t* src_10b = src16 + ox + (oy * src_stride16);
         uint16_t* dst16   = (uint16_t*)dst;
 
         if (is_scaled) {
@@ -1343,8 +1351,6 @@ void svt_inter_predictor_light_pd1(uint8_t* src, uint8_t* src_2b, int32_t src_st
                                              conv_params,
                                              bd);
         } else {
-            SubpelParams sp = *subpel_params;
-            revert_scale_extra_bits(&sp);
             svt_aom_convolveHbd[sp.subpel_x != 0][sp.subpel_y != 0][conv_params->is_compound](src_10b,
                                                                                               src_stride16,
                                                                                               dst16,

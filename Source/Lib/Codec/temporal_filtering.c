@@ -2910,16 +2910,6 @@ static EbErrorType produce_temporally_filtered_pic(PictureParentControlSet** pcs
             uint32_t vk_sb_idx    = blk_row * blk_cols + blk_col;
             uint32_t vk_sb_cnt    = 0;
 
-#if SVT_AV1_HAVE_VULKAN
-            if (!vk_job) {
-#endif
-            // reset accumulator and count
-            memset(accumulator, 0, BLK_PELS * MAX_PLANES * sizeof(accumulator[0]));
-            memset(counter, 0, BLK_PELS * MAX_PLANES * sizeof(counter[0]));
-#if SVT_AV1_HAVE_VULKAN
-            }
-#endif
-
             EbByte    src_center_ptr[MAX_PLANES]           = {NULL};
             uint16_t* altref_buffer_highbd_ptr[MAX_PLANES] = {NULL};
             // Prep 8bit source if 8bit content or using 8bit for subpel
@@ -3482,9 +3472,6 @@ static EbErrorType produce_temporally_filtered_pic_ld(PictureParentControlSet** 
             int blk_y_src_offset  = (blk_col * TF_BW) + (blk_row * TF_BH) * stride[PLANE_Y];
             int blk_ch_src_offset = (blk_col * blk_width_ch) + (blk_row * blk_height_ch) * stride[PLANE_U];
 
-            // reset accumulator and count
-            memset(accumulator, 0, BLK_PELS * MAX_PLANES * sizeof(accumulator[0]));
-            memset(counter, 0, BLK_PELS * MAX_PLANES * sizeof(counter[0]));
             EbByte    src_center_ptr[MAX_PLANES]           = {NULL};
             uint16_t* altref_buffer_highbd_ptr[MAX_PLANES] = {NULL};
             // Prep 8bit source if 8bit content or using 8bit for subpel
@@ -4116,8 +4103,8 @@ EbErrorType svt_av1_init_temporal_filtering(PictureParentControlSet** pcs_list, 
                     EB_MALLOC_ARRAY(pcs_list[i]->altref_buffer_highbd[PLANE_U], central_picture_ptr->chroma_size);
                     EB_MALLOC_ARRAY(pcs_list[i]->altref_buffer_highbd[PLANE_V], central_picture_ptr->chroma_size);
                 }
-                // pack byte buffers to 16 bit buffer
-                svt_aom_pack_highbd_pic(pic_ptr_ref, pcs_list[i]->altref_buffer_highbd, ss_x, ss_y);
+                // pack byte buffers to 16 bit buffer (interior + 16-bit edge padding)
+                svt_aom_pack_highbd_pic_interior(pic_ptr_ref, pcs_list[i]->altref_buffer_highbd, ss_x, ss_y);
             }
         }
 
@@ -4376,7 +4363,7 @@ EbErrorType svt_av1_init_temporal_filtering(PictureParentControlSet** pcs_list, 
         }
 #endif
         if (is_highbd) {
-            svt_aom_unpack_highbd_pic(centre_pcs->altref_buffer_highbd, central_picture_ptr, ss_x, ss_y);
+            svt_aom_unpack_highbd_pic_interior(centre_pcs->altref_buffer_highbd, central_picture_ptr, ss_x, ss_y);
             EB_FREE_ARRAY(centre_pcs->altref_buffer_highbd[PLANE_Y]);
             if (centre_pcs->tf_ctrls.chroma_lvl) {
                 EB_FREE_ARRAY(centre_pcs->altref_buffer_highbd[PLANE_U]);

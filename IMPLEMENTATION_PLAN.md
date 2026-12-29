@@ -811,3 +811,46 @@ Overall takeaway: **`LTO=ON`** gives **2.7–3.8% faster** consistently across b
 - **`dist/shared` 8-bit:** wall `7.7050 → 7.5150s` (**97.53%**, **2.53% faster**), user `50.2300 → 48.8250s` (**97.20%**, **2.80% less** / **2.88% faster**, `1.40s` saved, **4/4** rounds faster).
 - **`dist/shared` 10-bit:** wall `9.8800 → 9.6900s` (**98.08%**, **1.96% faster**), user `63.1250 → 61.2200s` (**96.98%**, **3.02% less** / **3.11% faster**, `1.91s` saved, **4/4** rounds faster).
 *(Previously: 8-bit-only `dist/static` regressed 10-bit wall `9.7500 → 9.8850s` (`101.38%`, `0/4` wins); balanced 8b+10b P2+P5 recovered `1.48%` less 10b / `1.97%` less 8b user CPU on `static`; switching to `10b P5 CRF 32/34/36` improved further to `2.92%` less 10b / `3.24%` less 8b user CPU.)*
+
+## 83. `h_v3.3` — Tier 1 Redundancy Removal Batch (9 Structural Wins, `#6` Reverted)
+
+### Changes
+1. **#1 TPL duplicate `N4_sub_dct` + subpel reuse (`Source/Lib/Codec/src_ops_process.c`):** When `pcs->tpl_src_data_ready == 0 && best_mode == NEWMV && !ref_in_slide_window`, reuses `dqcoeff`, `src_eob`, `recon_error`, `sse`, `src_rate_cost`, and `compensated_blk` (when `use_sad_in_src_search && subpel_mv`) instead of repeating `tpl_residual_fwd_txfm`, `get_quantize_error`, `rate_estimator`, and `svt_aom_enc_make_inter_predictor`.
+2. **#2 10-bit axis-specific `INTERPOLATION_OFFSET` packing (`Source/Lib/Codec/inter_prediction.c`, `Source/Lib/Codec/enc_inter_prediction.c`):** For unscaled blocks, packs `ox = subpel_x ? 4 : 0`, `oy = subpel_y ? 4 : 0` (keeping `8` when scaled) instead of unconditionally packing an 8-px halo on all 4 sides.
+3. **#3 Skip redundant `set_unscaled_input_16bit` (`Source/Lib/Codec/cdef_process.c`):** Skipped when `enhanced_unscaled_pic->bit_depth > 8`, `enhanced_unscaled_pic == enhanced_pic`, `resize_mode == RESIZE_NONE`, and `!frame_superres_enabled`.
+4. **#4 Eliminated redundant 10-bit EncDec SB repack & 48 KB/SB copy (`Source/Lib/Codec/enc_dec_process.c`, `Source/Lib/Codec/coding_loop.c`):** Skips packing when `hbd_md == 1` (already packed in `pcs->input_frame16bit`), packs directly into `pcs->input_frame16bit` when `hbd_md == 0`, and reads `pcs->input_frame16bit` directly in `av1_encode_loop`.
+5. **#5 Interior-only 10-bit TF pack/unpack (`Source/Lib/Codec/pic_operators.h`, `Source/Lib/Codec/pic_operators.c`, `Source/Lib/Codec/temporal_filtering.c`):** Added `svt_aom_pack_highbd_pic_interior` (interior pack + `svt_aom_generate_padding16_bit`) and `svt_aom_unpack_highbd_pic_interior` (interior unpack only; `pad_and_decimate_filtered_pic` re-pads borders immediately after).
+6. **#7 Hoisted outer neighbor scans in `setup_ref_mv_list` (`Source/Lib/Codec/adaptive_mv_pred.c`):** Split the per-ref loop after temporal MFMV so `TOP-LEFT`, `ROW-3/5`, and `COL-3/5` run once via `scan_*_mbmi_all(..., count_newmv=0)`. Deleted now-dead `add_ref_mv_candidate`, `scan_row_mbmi`, `scan_col_mbmi`, and `scan_blk_mbmi`.
+7. **#9 `svt_aom_inter_pu_prediction_av1` light path for 10-bit (`Source/Lib/Codec/enc_inter_prediction.c`):** Guarded `ref_pic_list1` lookup on `is_compound`, extended `plain_chroma_inter_prediction` to accept `hbd_md`, and dropped the `!hbd_md` guard so plain 10-bit base frames route through `av1_inter_prediction_light_pd1`.
+8. **#10 Hoisted / reused spatial SSE & SSIM (`Source/Lib/Codec/product_coding_loop.c`, `Source/Lib/Codec/full_loop.c`):** Caches `DIST_CALC_PREDICTION` across `tx_type` iterations in `tx_type_search`, and reuses `DIST_CALC_RESIDUAL = DIST_CALC_PREDICTION` when `eob == 0` in `tx_type_search`, luma `full_loop`, and Cb/Cr `full_loop`.
+9. **#14 Removed dead 72 KB/block TF `memset`s (`Source/Lib/Codec/temporal_filtering.c`):** Deleted unconditional `accumulator`/`counter` zeroing in `produce_temporally_filtered_pic[_ld]` (overwritten by `apply_filtering_central[_highbd]`).
+10. **`Source/API/EbSvtAv1Enc.h`:** Bumped `SVT_AV1_HYBRID_VERSION` to `"h_v3.3"`.
+
+### Reverted
+- **#6 (`hor_6tap` `vpdpbusd` in `convolve_2d_avx512icl.c`):** Regressed `SIGPROF` (`971 → 1063` in 10b, `109.47%`; `935 → 1033` in 8b, `110.48%`). Microbenchmark confirmed 6 overlapping unaligned loads + `int32 → int16` pack/unpack overhead lose to `vpshufb`/`vpmaddubsw` on Tiger Lake (`w == 64`: `716.2 → 839.6 cyc` at `off=2`, `117.2%`; `w == 32`: `389.9 → 522.1 cyc` at `off=2`, `133.9%`). Reverted cleanly.
+
+### Verification
+- **`SIGPROF` (15W, `WARMUP=1`, `sym_v33_b1n6` / `sym_v33_b2` vs `sym_v31_15w`):**
+  - 10b `svt_enc_msb_pack2d_avx2_intrin_al`: `1128 → 911` (**80.76%**, **23.82% faster**)
+  - 10b `svt_compressed_packmsb_avx2_intrin`: `827 → 744` (**89.96%**, **11.16% faster**)
+  - 10b `svt_spatial_full_distortion_kernel_avx512vnni`: `499 → 438` (**87.78%**, **13.93% faster**)
+  - 10b `svt_full_distortion_kernel16_bits_avx512`: `372 → 324` (**87.10%**, **14.81% faster**)
+  - 10b `prepare_input_picture.lto_priv.0`: `303` samples (`0.52%`) → dropped out of Top 80
+  - 8b / 10b `setup_ref_mv_list`: `984 → 804` (**81.71%**, **22.39% faster**) / `928 → 852` (**91.81%**, **8.92% faster**)
+- **Bit-exact SHA-256 vs `OriginalBin/ffmpeg_builds`:** `H_10s.y4m` P5 CRF 34 **10b** PASS (`fd47462b023a6b38...`), **8b** PASS (`be178d39abd6ba73...`), `--tune 2` SSIM 10b 30f PASS (`474f5d2de15cad8a...`).
+
+### 15W Interleaved Benchmarks (`H_10s.y4m`, Preset 5, CRF 34, `WARMUP=1, RUNS=6`, 4 hybrid flags ON)
+- **`HybridBin/` (`h_v3.3`, `LTO=ON, PGO=OFF, SP=OFF, NATIVE=OFF`) vs `OriginalBin/ffmpeg_builds/`:**
+  - **10-bit (`2329 → 2317 MHz`, `72.2 → 71.8°C`, Bit-exact: YES; 1 base outlier rerun):**
+    - **Wall:** `11.9600 → 9.6850s` (**80.98%** of baseline, **23.49% faster**)
+    - **FPS:** `21.177 → 26.234` (**123.88%** of baseline, **23.88% faster**)
+    - **User CPU:** `77.07 → 61.21s` (**79.42%** of baseline, **20.58% less** / **25.91% faster**, **`15.86s` saved**)
+  - **8-bit (`2384 → 2338 MHz`, `72.9 → 72.8°C`, Bit-exact: YES; 1 base + 1 hyb outlier rerun):**
+    - **Wall:** `9.3050 → 7.7100s` (**82.86%** of baseline, **20.69% faster**)
+    - **FPS:** `27.237 → 32.927` (**120.89%** of baseline, **20.89% faster**)
+    - **User CPU:** `60.90 → 49.40s` (**81.12%** of baseline, **18.88% less** / **23.28% faster**, **`11.50s` saved**)
+- **Isolated A/B `h_v3.2` (`PGO=OFF`) vs `h_v3.3` (`PGO=OFF`, `1w 6r`, 15W, 4 flags ON):**
+  - **10-bit:** wall `10.0300 → 9.8350s` (**98.06%**, **1.98% faster**, 5/6 wins), user `62.6250 → 61.3700s` (**98.00%**, **2.00% less**, `1.25s` saved, **6/6** wins).
+  - **8-bit:** wall `7.9050 → 7.8400s` (**99.18%**, **0.83% faster**, 4/6 wins), user `49.9150 → 49.8300s` (**99.83%**, **0.17% less**, `0.09s` saved, 4/6 wins).
+
+*(Note: `dist/` tarballs were not rebuilt in this commit; still at `h_v3.2`.)*
