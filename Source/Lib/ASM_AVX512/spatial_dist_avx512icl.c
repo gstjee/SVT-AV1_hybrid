@@ -198,6 +198,34 @@ uint64_t svt_spatial_full_distortion_kernel_avx512vnni(uint8_t* input, uint32_t 
         return hsum_epi32_ymm(s);
     }
 
+    case 4: {
+        __m256i s = _mm256_setzero_si256();
+        for (; h >= 4; h -= 4, inp += 4 * input_stride, rec += 4 * recon_stride) {
+            const uint64_t a0 = (uint64_t)*(const uint32_t*)inp |
+                ((uint64_t)*(const uint32_t*)(inp + input_stride) << 32);
+            const uint64_t a1 = (uint64_t)*(const uint32_t*)(inp + 2 * input_stride) |
+                ((uint64_t)*(const uint32_t*)(inp + 3 * input_stride) << 32);
+            const uint64_t b0 = (uint64_t)*(const uint32_t*)rec |
+                ((uint64_t)*(const uint32_t*)(rec + recon_stride) << 32);
+            const uint64_t b1 = (uint64_t)*(const uint32_t*)(rec + 2 * recon_stride) |
+                ((uint64_t)*(const uint32_t*)(rec + 3 * recon_stride) << 32);
+            const __m128i  in = _mm_set_epi64x((int64_t)a1, (int64_t)a0);
+            const __m128i  re = _mm_set_epi64x((int64_t)b1, (int64_t)b0);
+            const __m256i  d  = _mm256_sub_epi16(_mm256_cvtepu8_epi16(in), _mm256_cvtepu8_epi16(re));
+            __asm__("vpdpwssd %[d], %[d], %[s]" : [s] "+v"(s) : [d] "v"(d));
+        }
+        uint32_t tail = 0;
+        while (h--) {
+            for (int c = 0; c < 4; c++) {
+                const int32_t diff = (int32_t)inp[c] - (int32_t)rec[c];
+                tail += (uint32_t)(diff * diff);
+            }
+            inp += input_stride;
+            rec += recon_stride;
+        }
+        return hsum_epi32_ymm(s) + tail;
+    }
+
     default:
         return svt_spatial_full_distortion_kernel_avx512(
             input, input_offset, input_stride, recon, recon_offset, recon_stride, area_width, area_height);

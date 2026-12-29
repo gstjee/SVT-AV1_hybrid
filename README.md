@@ -15,23 +15,30 @@ Bit-exact **Vulkan Compute** + **AVX-512 / VNNI** hybrid fork of **SVT-AV1** (`v
 
 ## Performance Snapshot
 
-Measured on `H_10s.y4m` (1080p), **Preset 5**, **CRF 34**, **15W TDP lock** (fan 3), `WARMUP=1, RUNS=8`, all 4 recommended CPU flags ON, vs **`OriginalBin/ffmpeg_builds`** (`997cac9`, exact `FFmpeg-Builds` `linux64` flags: `SVT_AV1_LTO=OFF, PGO=OFF, NATIVE=OFF, SP=ON`):
+Measured on `H_10s.y4m` (1080p), **Preset 5**, **CRF 34**, **15W TDP lock** (fan 3), `WARMUP=1`, all 4 recommended CPU flags ON, vs **`OriginalBin/ffmpeg_builds`** (`997cac9`, exact `FFmpeg-Builds` `linux64` flags: `SVT_AV1_LTO=OFF, PGO=OFF, NATIVE=OFF, SP=ON`):
 
-### Current `HEAD` / `HybridBin` (`h_v3.3`, `LTO=ON, PGO=OFF, SP=OFF, NATIVE=OFF`, `WARMUP=1, RUNS=6`)
+![Performance Snapshot](docs/assets/perf_snapshot.svg)
 
-| Bit Depth | Wall Time (s) | Enc FPS | User CPU (s) | SHA-256 Bit-Exact |
-| :--- | :--- | :--- | :--- | :--- |
-| **8-bit** | `9.3050 → 7.7100` (**82.86%**, **20.69% faster**) | `27.237 → 32.927` (**120.89%**, **20.89% faster**) | `60.90 → 49.40` (**81.12%**, **18.88% less** CPU / **23.28% faster**, `11.50s` saved) | PASS (`be178d39...`) |
-| **10-bit** | `11.9600 → 9.6850` (**80.98%**, **23.49% faster**) | `21.177 → 26.234` (**123.88%**, **23.88% faster**) | `77.07 → 61.21` (**79.42%**, **20.58% less** CPU / **25.91% faster**, `15.86s` saved) | PASS (`fd47462b...`) |
+### Current `HEAD` / `HybridBin` (`h_v3.4`, `LTO=ON, PGO=OFF, SP=OFF, NATIVE=OFF`, `WARMUP=1, RUNS=6`)
 
-### Packaged `dist/` (`h_v3.2`, `LTO=ON, PGO=ON, SP=OFF, NATIVE=OFF`, `10b P5 CRF 32/34/36` training, `WARMUP=1, RUNS=8`)
+| Bit Depth | Wall Time (s) | Enc FPS | User CPU (s) |
+| :---: | :---: | :---: | :---: |
+| **8-bit** | `9.4750 → 7.8750` (**16.89% less**) | `26.763 → 32.322` (**20.77% faster**) | `61.49 → 49.87` (**18.90% less**) |
+| **10-bit** | `12.1700 → 9.7150` (**20.17% less**) | `20.825 → 26.133` (**25.49% faster**) | `77.57 → 60.97` (**21.40% less**) |
 
-| Package / Bit Depth | Wall Time (s) | Enc FPS | User CPU (s) | SHA-256 Bit-Exact |
-| :--- | :--- | :--- | :--- | :--- |
-| **`static` 8-bit** (`287` `.gcda`) | `9.3650 → 7.5150` (**80.25%**, **24.62% faster**) | `27.064 → 33.807` (**124.92%**, **24.92% faster**) | `61.3550 → 48.3100` (**78.74%**, **21.26% less** CPU / **27.00% faster**, `13.05s` saved) | PASS (`be178d39...`) |
-| **`static` 10-bit** (`287` `.gcda`) | `12.0750 → 9.6650` (**80.04%**, **24.94% faster**) | `20.988 → 26.267` (**125.15%**, **25.15% faster**) | `78.0450 → 61.0450` (**78.22%**, **21.78% less** CPU / **27.85% faster**, `17.00s` saved) | PASS (`fd47462b...`) |
-| **`shared` 8-bit** (`288` `.gcda`) | `9.3600 → 7.5650` (**80.82%**, **23.73% faster**) | `27.099 → 33.541` (**123.78%**, **23.78% faster**) | `61.6350 → 48.7050` (**79.02%**, **20.98% less** CPU / **26.55% faster**, `12.93s` saved) | PASS (`be178d39...`) |
-| **`shared` 10-bit** (`288` `.gcda`) | `12.1300 → 9.7250` (**80.17%**, **24.73% faster**) | `20.881 → 26.117` (**125.07%**, **25.07% faster**) | `78.0650 → 61.4100` (**78.67%**, **21.33% less** CPU / **27.12% faster**, `16.66s` saved) | PASS (`fd47462b...`) |
+### Packaged `dist/` (`h_v3.4`, `static`, `LTO=ON, PGO=ON, SP=OFF, NATIVE=OFF`, `10b P5 CRF 32/34/36` training, `WARMUP=1, RUNS=8`)
+
+| Bit Depth | Wall Time (s) | Enc FPS | User CPU (s) |
+| :---: | :---: | :---: | :---: |
+| **8-bit** | `9.6400 → 7.9800` (**17.22% less**) | `26.323 → 31.871` (**21.07% faster**) | `61.56 → 49.94` (**18.89% less**) |
+| **10-bit** | `12.3750 → 9.8850` (**20.12% less**) | `20.466 → 25.708` (**25.62% faster**) | `77.55 → 61.05` (**21.28% less**) |
+
+### Isolated PGO Gain (`h_v3.4` `HybridBin` `PGO=OFF` vs `dist/static` `PGO=ON`, 4 hybrid flags ON on both, `-b /dev/null`, `WARMUP=1, RUNS=8`)
+
+| Bit Depth | `HybridBin` (`PGO=OFF`) | `dist/static` (`PGO=ON`) | Gain (`dist/static` vs `HybridBin`) | Wins (W / U) |
+| :---: | :---: | :---: | :---: | :---: |
+| **8-bit** | `7.840s` / `32.347` / `49.87s` | `7.595s` / `33.454` / `48.30s` | Wall **3.12% less**, FPS **3.42% faster**, User **3.13% less** | `6/8` / `8/8` |
+| **10-bit** | `9.750s` / `25.988` / `61.06s` | `9.435s` / `26.866` / `59.31s` | Wall **3.23% less**, FPS **3.38% faster**, User **2.87% less** | `8/8` / `8/8` |
 
 For the full 100% pipeline CPU breakdown (`SIGPROF`), per-symbol status, remaining AVX2 targets, and reverted experiments, see [OPTIMIZATION_STATUS.md](OPTIMIZATION_STATUS.md).
 
@@ -74,7 +81,7 @@ flowchart LR
 Current `HybridBin/SvtAv1EncApp --version`:
 
 ```text
-SVT-AV1 v4.3.1-gc11ea0d (release, hybrid h_v3.3)
+SVT-AV1 v4.3.1-g6db8db6 (release, hybrid h_v3.4)
 ```
 
 ### Recommended Performance Flags

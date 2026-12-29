@@ -451,7 +451,7 @@ static void cdef_seg_search(CdefContext* ctx, PictureControlSet* pcs, SequenceCo
                     if (need_to_reset) {
                         uint16_t* p = &in[(-toff_prev * CDEF_BSTRIDE - loff_prev)];
                         for (int r = 0; r < ysize_prev; r++) {
-                            svt_memset(p, (uint8_t)CDEF_VERY_LARGE, sizeof(p[0]) * xsize_prev);
+                            memset(p, (uint8_t)CDEF_VERY_LARGE, sizeof(p[0]) * xsize_prev);
                             p += CDEF_BSTRIDE;
                         }
                     }

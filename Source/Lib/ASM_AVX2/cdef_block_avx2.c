@@ -1215,17 +1215,17 @@ void svt_cdef_filter_block_avx2(uint8_t* dst8, uint16_t* dst16, int32_t dstride,
                                               8,
                                               subsampling_factor);
         } else if (bsize == BLOCK_8X4) {
-            svt_cdef_filter_block_8xn_16_avx2(in,
-                                              pri_strength,
-                                              sec_strength,
-                                              dir,
-                                              pri_damping,
-                                              sec_damping,
-                                              coeff_shift,
-                                              dst16,
-                                              dstride,
-                                              4,
-                                              subsampling_factor);
+            svt_cdef_filter_block_8xn_16(in,
+                                         pri_strength,
+                                         sec_strength,
+                                         dir,
+                                         pri_damping,
+                                         sec_damping,
+                                         coeff_shift,
+                                         dst16,
+                                         dstride,
+                                         4,
+                                         subsampling_factor);
         } else {
             assert(bsize == BLOCK_4X4);
 #if EN_AVX512_SUPPORT

@@ -31,22 +31,11 @@ static INLINE void sum32_to64_avx512(__m512i* const sum32, __m512i* const sum64)
 
 static INLINE void residual32x2_avx512(const uint8_t* input, const uint32_t input_stride, const uint8_t* pred,
                                        const uint32_t pred_stride, int16_t* residual, const uint32_t residual_stride) {
-    const __m512i zero  = _mm512_setzero_si512();
-    const __m512i idx   = _mm512_setr_epi64(0, 4, 1, 5, 2, 6, 3, 7);
-    const __m256i in0   = _mm256_loadu_si256((__m256i*)input);
-    const __m256i in1   = _mm256_loadu_si256((__m256i*)(input + input_stride));
-    const __m256i pr0   = _mm256_loadu_si256((__m256i*)pred);
-    const __m256i pr1   = _mm256_loadu_si256((__m256i*)(pred + pred_stride));
-    const __m512i in2   = _mm512_inserti64x4(_mm512_castsi256_si512(in0), in1, 1);
-    const __m512i pr2   = _mm512_inserti64x4(_mm512_castsi256_si512(pr0), pr1, 1);
-    const __m512i in3   = _mm512_permutexvar_epi64(idx, in2);
-    const __m512i pr3   = _mm512_permutexvar_epi64(idx, pr2);
-    const __m512i in_lo = _mm512_unpacklo_epi8(in3, zero);
-    const __m512i in_hi = _mm512_unpackhi_epi8(in3, zero);
-    const __m512i pr_lo = _mm512_unpacklo_epi8(pr3, zero);
-    const __m512i pr_hi = _mm512_unpackhi_epi8(pr3, zero);
-    const __m512i re_lo = _mm512_sub_epi16(in_lo, pr_lo);
-    const __m512i re_hi = _mm512_sub_epi16(in_hi, pr_hi);
+    const __m512i re_lo = _mm512_sub_epi16(_mm512_cvtepu8_epi16(_mm256_loadu_si256((const __m256i*)input)),
+                                           _mm512_cvtepu8_epi16(_mm256_loadu_si256((const __m256i*)pred)));
+    const __m512i re_hi = _mm512_sub_epi16(
+        _mm512_cvtepu8_epi16(_mm256_loadu_si256((const __m256i*)(input + input_stride))),
+        _mm512_cvtepu8_epi16(_mm256_loadu_si256((const __m256i*)(pred + pred_stride))));
     _mm512_storeu_si512((__m512i*)(residual + 0 * residual_stride), re_lo);
     _mm512_storeu_si512((__m512i*)(residual + 1 * residual_stride), re_hi);
 }
@@ -66,18 +55,10 @@ SIMD_INLINE void residual_kernel32_avx2(const uint8_t* input, const uint32_t inp
 }
 
 static INLINE void residual64_avx512(const uint8_t* const input, const uint8_t* const pred, int16_t* const residual) {
-    const __m512i zero  = _mm512_setzero_si512();
-    const __m512i idx   = _mm512_setr_epi64(0, 4, 1, 5, 2, 6, 3, 7);
-    const __m512i in0   = _mm512_loadu_si512((__m512i*)input);
-    const __m512i pr0   = _mm512_loadu_si512((__m512i*)pred);
-    const __m512i in1   = _mm512_permutexvar_epi64(idx, in0);
-    const __m512i pr1   = _mm512_permutexvar_epi64(idx, pr0);
-    const __m512i in_lo = _mm512_unpacklo_epi8(in1, zero);
-    const __m512i in_hi = _mm512_unpackhi_epi8(in1, zero);
-    const __m512i pr_lo = _mm512_unpacklo_epi8(pr1, zero);
-    const __m512i pr_hi = _mm512_unpackhi_epi8(pr1, zero);
-    const __m512i re_lo = _mm512_sub_epi16(in_lo, pr_lo);
-    const __m512i re_hi = _mm512_sub_epi16(in_hi, pr_hi);
+    const __m512i re_lo = _mm512_sub_epi16(_mm512_cvtepu8_epi16(_mm256_loadu_si256((const __m256i*)input)),
+                                           _mm512_cvtepu8_epi16(_mm256_loadu_si256((const __m256i*)pred)));
+    const __m512i re_hi = _mm512_sub_epi16(_mm512_cvtepu8_epi16(_mm256_loadu_si256((const __m256i*)(input + 32))),
+                                           _mm512_cvtepu8_epi16(_mm256_loadu_si256((const __m256i*)(pred + 32))));
     _mm512_storeu_si512((__m512i*)(residual + 0 * 32), re_lo);
     _mm512_storeu_si512((__m512i*)(residual + 1 * 32), re_hi);
 }
@@ -558,6 +539,27 @@ uint64_t svt_full_distortion_kernel16_bits_avx512(uint8_t* input, uint32_t input
                 inp += input_stride;
                 rec += recon_stride;
                 if ((h & 15) == 15) {
+                    sum32_to64_avx512(&sum32, &sum64);
+                }
+            }
+            sum32_to64_avx512(&sum32, &sum64);
+        } else if (area_width == 128) {
+            for (uint32_t h = 0; h < area_height; h++) {
+                const __m512i d0 = _mm512_sub_epi16(_mm512_loadu_si512((const __m512i*)inp),
+                                                    _mm512_loadu_si512((const __m512i*)rec));
+                const __m512i d1 = _mm512_sub_epi16(_mm512_loadu_si512((const __m512i*)(inp + 32)),
+                                                    _mm512_loadu_si512((const __m512i*)(rec + 32)));
+                const __m512i d2 = _mm512_sub_epi16(_mm512_loadu_si512((const __m512i*)(inp + 64)),
+                                                    _mm512_loadu_si512((const __m512i*)(rec + 64)));
+                const __m512i d3 = _mm512_sub_epi16(_mm512_loadu_si512((const __m512i*)(inp + 96)),
+                                                    _mm512_loadu_si512((const __m512i*)(rec + 96)));
+                sum32            = _mm512_add_epi32(sum32, _mm512_madd_epi16(d0, d0));
+                sum32            = _mm512_add_epi32(sum32, _mm512_madd_epi16(d1, d1));
+                sum32            = _mm512_add_epi32(sum32, _mm512_madd_epi16(d2, d2));
+                sum32            = _mm512_add_epi32(sum32, _mm512_madd_epi16(d3, d3));
+                inp += input_stride;
+                rec += recon_stride;
+                if ((h & 7) == 7) {
                     sum32_to64_avx512(&sum32, &sum64);
                 }
             }

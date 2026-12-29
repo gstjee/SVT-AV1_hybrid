@@ -854,3 +854,54 @@ Overall takeaway: **`LTO=ON`** gives **2.7–3.8% faster** consistently across b
   - **8-bit:** wall `7.9050 → 7.8400s` (**99.18%**, **0.83% faster**, 4/6 wins), user `49.9150 → 49.8300s` (**99.83%**, **0.17% less**, `0.09s` saved, 4/6 wins).
 
 *(Note: `dist/` tarballs were not rebuilt in this commit; still at `h_v3.2`.)*
+
+## 84. `h_v3.4` — 10-bit Luma Intra Edge Cache (`#8`) & Tier 2 CDEF / SIMD Wins (`#13`, `#17`)
+
+### Changes
+1. **#8 10-bit luma intra edge cache (`Source/Lib/Codec/md_process.h`, `Source/Lib/Codec/enc_intra_prediction.c`):** Extended `IntraEdgeCache` and `DrEdgeSlot` with `uint16_t` edge buffers, added `prepare_dr_edges_high` and `build_dr_predictor_cached_high`, and enabled caching for `is_16bit && !plane`. Eliminates `get_intra_edge_px`, double stack copies, and redundant `filter_intra_edge_high`/`upsample_intra_edge_high` across angle deltas.
+2. **#13 CDEF 10-bit (`Source/Lib/ASM_AVX2/cdef_block_avx2.c`, `Source/Lib/Codec/cdef_process.c`):** Dispatched `BLOCK_8X4` through RTCD `svt_cdef_filter_block_8xn_16` instead of hardcoding AVX2, and replaced indirect `svt_memset` with direct `memset` for the per-FB sentinel reset.
+3. **#17 SIMD kernels (`Source/Lib/ASM_AVX512/pic_operators_intrin_avx512.c`, `Source/Lib/ASM_AVX512/spatial_dist_avx512icl.c`):**
+   - `residual32x2_avx512` and `residual64_avx512`: replaced cross-lane `permutexvar_epi64` + `unpack(zero)` with direct `_mm512_cvtepu8_epi16`.
+   - `svt_full_distortion_kernel16_bits_avx512`: added `area_width == 128` path flushing `sum32_to64_avx512` every 8 rows instead of every row.
+   - `svt_spatial_full_distortion_kernel_avx512vnni`: added `case 4:` using `_mm256_dpwssd_epi32` so 4-wide blocks stop bouncing to non-VNNI.
+4. **`Source/API/EbSvtAv1Enc.h`:** Bumped `SVT_AV1_HYBRID_VERSION` to `"h_v3.4"`.
+
+### Verification
+- **`SIGPROF` (15W, `WARMUP=1`, `sym_v34_{10b,8b}.txt` vs `sym_v33_b2_{10b,8b}.txt`):**
+  - 10b total samples: `58310 → 57007` (**97.77%**, **2.28% faster**)
+  - 10b `build_intra_predictors_high`: `711 → 496` (**69.76%**, **43.35% faster**)
+  - 10b `get_intra_edge_px`: `461` samples (`0.79%`) → dropped completely out of Top 200
+- **Bit-exact SHA-256 vs `OriginalBin/ffmpeg_builds`:** `H_10s.y4m` P5 CRF 34 **10b** PASS (`fd47462b023a6b38...`), **8b** PASS (`be178d39abd6ba73...`).
+
+### 15W Interleaved Benchmarks (`H_10s.y4m`, Preset 5, CRF 34, `WARMUP=1, RUNS=6`, 4 hybrid flags ON)
+- **`HybridBin/` (`h_v3.4`, `LTO=ON, PGO=OFF, SP=OFF, NATIVE=OFF`) vs `OriginalBin/ffmpeg_builds/`:**
+  - **8-bit (`2342 → 2316 MHz`, `73.2 → 73.3°C`, Bit-exact: YES; 1 base + 1 hyb outlier rerun):**
+    - **Wall:** `9.4750 → 7.8750s` (**83.11%** of baseline, **16.89% less**)
+    - **FPS:** `26.763 → 32.322` (**120.77%** of baseline, **20.77% faster**)
+    - **User CPU:** `61.49 → 49.87s` (**81.10%** of baseline, **18.90% less**, **`11.62s` saved**)
+  - **10-bit (`2356 → 2288 MHz`, `72.4 → 72.2°C`, Bit-exact: YES; 1 base outlier rerun):**
+    - **Wall:** `12.1700 → 9.7150s` (**79.83%** of baseline, **20.17% less**)
+    - **FPS:** `20.825 → 26.133` (**125.49%** of baseline, **25.49% faster**)
+    - **User CPU:** `77.57 → 60.97s` (**78.60%** of baseline, **21.40% less**, **`16.60s` saved**)
+
+### Packaged `dist/` Refresh (`h_v3.4`, `LTO=ON, PGO=ON, SP=OFF, NATIVE=OFF, SKIP_INSTALL_RPATH=ON`, `10b P5 CRF 32/34/36` training)
+- `dist/svt-av1-hybrid-static.tar.gz` (`30M`, `g82cb21a`) and `dist/svt-av1-hybrid-shared.tar.gz` (`3.7M`, `g82cb21a`, `288` `.gcda`).
+- `verify_dist.sh --pre`: **5 passed, 0 failed** | `verify_dist.sh --post`: **9 passed, 0 failed** (zero `RPATH`/`RUNPATH`, `lib/` layout, `-lvulkan` in `SvtAv1Enc.pc` `Libs.private`, static link smoke test PASS).
+- **Vs `OriginalBin/ffmpeg_builds` (`H_10s.y4m`, Preset 5, CRF 34, 15W, fan 3, 4 hybrid flags ON):**
+  - **`dist/static` 8-bit (`1w 8r`):** wall `9.6400 → 7.9800s` (**82.78%**, **17.22% less**), fps `26.323 → 31.871` (**121.07%**, **21.07% faster**), user `61.56 → 49.94s` (**81.11%**, **18.89% less**, `11.62s` saved), SHA-256 PASS (`be178d39...`).
+  - **`dist/static` 10-bit (`1w 8r`):** wall `12.3750 → 9.8850s` (**79.88%**, **20.12% less**), fps `20.466 → 25.708` (**125.62%**, **25.62% faster**), user `77.55 → 61.05s` (**78.72%**, **21.28% less**, `16.50s` saved), SHA-256 PASS (`fd47462b...`).
+  - **`dist/shared` 10-bit (`1w 4r`):** wall `12.3900 → 9.8800s` (**79.74%**, **20.26% less**), fps `20.482 → 25.698` (**125.46%**, **25.46% faster**), user `77.93 → 61.24s` (**78.59%**, **21.41% less**, `16.69s` saved), SHA-256 PASS (`fd47462b...`).
+
+### Isolated PGO Gain (`h_v3.4` `HybridBin` `PGO=OFF` vs `dist/static`, `dist/shared` `PGO=ON`, 4 hybrid flags ON on both, `-b /dev/null`)
+
+| Bit Depth | Runs | `HybridBin` (`PGO=OFF`) | `dist/` (`PGO=ON`) | Gain (`dist/` vs `HybridBin`) | Wins (W / U) |
+| :--- | :---: | :---: | :---: | :--- | :---: |
+| **`dist/static` 8-bit** | `1w 8r` | `7.840s` / `32.347` / `49.87s` | `7.595s` / `33.454` / `48.30s` | Wall **3.12% less**, FPS **3.42% faster**, User **3.13% less** | `6/8` / `8/8` |
+| **`dist/static` 10-bit** | `1w 8r` | `9.750s` / `25.988` / `61.06s` | `9.435s` / `26.866` / `59.31s` | Wall **3.23% less**, FPS **3.38% faster**, User **2.87% less** | `8/8` / `8/8` |
+| **`dist/shared` 10-bit** | `1w 4r` | `9.755s` / `25.983` / `61.20s` | `9.485s` / `26.724` / `59.48s` | Wall **2.77% less**, FPS **2.85% faster**, User **2.81% less** | `3/4` / `4/4` |
+
+### Direct Same-Session `1w 8r` Progression (`v3.2 → v3.3 → v3.4`, 4 hybrid flags ON on both, `-b /dev/null`)
+- **`v3.2 → v3.3` `HybridBin`:** 8b user **99.66%** (`7/8`); 10b wall **98.07%** / fps **101.88%** / user **98.53%** (`7/8`, `8/8`).
+- **`v3.2 → v3.3` `dist/static`:** 8b user **99.80%** (`5/8`); 10b wall **97.68%** / fps **102.43%** / user **98.27%** (`7/8`, `8/8`).
+- **`v3.3 → v3.4` `HybridBin`:** 8b user **100.29%** (`1/8`); 10b wall **99.38%** / fps **100.75%** / user **99.25%** (`7/8`, `8/8`).
+- **`v3.3 → v3.4` `dist/static`:** 8b user **100.22%** (`3/8`); 10b wall **99.32%** / fps **100.73%** / user **99.21%** (`5/8`, `8/8`).

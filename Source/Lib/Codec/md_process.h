@@ -942,19 +942,36 @@ typedef struct TxbCtxCache {
 
 // Filtered/upsampled directional-intra edges, keyed by everything their preparation depends on within a block
 typedef struct DrEdgeSlot {
-    DECLARE_ALIGNED(32, uint8_t, above_data[64 * 2 + 48]);
-    DECLARE_ALIGNED(32, uint8_t, left_data[64 * 2 + 48]);
+    union {
+        struct {
+            DECLARE_ALIGNED(32, uint8_t, above_data[64 * 2 + 48]);
+            DECLARE_ALIGNED(32, uint8_t, left_data[64 * 2 + 48]);
+        };
+        struct {
+            DECLARE_ALIGNED(32, uint16_t, above_data16[64 * 2 + 48]);
+            DECLARE_ALIGNED(32, uint16_t, left_data16[64 * 2 + 48]);
+        };
+    };
     uint16_t key;
 } DrEdgeSlot;
 
-// 8-bit luma intra edge of the current block, shared by its MDS0 intra candidates (see svt_av1_intra_prediction)
+// Luma intra edge (8-bit or 10-bit) of the current block, shared by its MDS0 intra candidates
 typedef struct IntraEdgeCache {
-    bool       on;
-    bool       valid;
-    TxSize     tx_size;
-    int32_t    n_top_px, n_topright_px, n_left_px, n_bottomleft_px;
-    uint8_t    top[64 * 2 + 1];
-    uint8_t    left[64 * 2 + 1];
+    bool    on;
+    bool    valid;
+    uint8_t is_16bit;
+    TxSize  tx_size;
+    int32_t n_top_px, n_topright_px, n_left_px, n_bottomleft_px;
+    union {
+        struct {
+            uint8_t top[64 * 2 + 1];
+            uint8_t left[64 * 2 + 1];
+        };
+        struct {
+            uint16_t top16[64 * 2 + 1];
+            uint16_t left16[64 * 2 + 1];
+        };
+    };
     uint8_t    dr_count;
     DrEdgeSlot dr[DR_EDGE_SLOTS];
 } IntraEdgeCache;

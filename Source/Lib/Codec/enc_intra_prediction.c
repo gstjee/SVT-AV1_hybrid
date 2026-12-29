@@ -749,24 +749,41 @@ static void build_dr_predictor_cached(const MacroBlockD* xd, IntraEdgeCache* ec,
 }
 
 // Copies the luma neighbours every intra mode may read (the {2, 2} intra unit) and the edge availability.
-static void load_intra_edge(ModeDecisionContext* ctx, PictureControlSet* pcs, TxSize tx_size, IntraEdgeCache* ec) {
-    const NeighborArrayUnit* recon_neigh = ctx->recon_neigh_y;
+static void load_intra_edge(ModeDecisionContext* ctx, PictureControlSet* pcs, TxSize tx_size, IntraEdgeCache* ec,
+                            uint8_t is_16bit) {
+    const NeighborArrayUnit* recon_neigh = is_16bit ? ctx->luma_recon_na_16bit : ctx->recon_neigh_y;
     const int                bwidth      = ctx->blk_geom->bwidth;
     const int                bheight     = ctx->blk_geom->bheight;
     const int                blk_org_x   = ctx->blk_org_x;
     const int                blk_org_y   = ctx->blk_org_y;
     const int                sb_size     = pcs->ppcs->scs->sb_size;
-    if (blk_org_y != 0) {
-        // a 128-wide block (64x64 transforms) reads at most 128 top pixels
-        svt_memcpy(ec->top + 1, recon_neigh->top_array + blk_org_x, AOMMIN(bwidth * 2, 64 * 2));
-    }
-    if (blk_org_x != 0) {
-        const int multiplier = (blk_org_y % sb_size + bheight * 2) > sb_size ? 1 : 2;
-        svt_memcpy(ec->left + 1, recon_neigh->left_array + blk_org_y, bheight * multiplier);
-    }
-    if (blk_org_y != 0 && blk_org_x != 0) {
-        ec->top[0] = ec->left[0] =
-            recon_neigh->top_left_array[svt_aom_na_topleft_offset(recon_neigh, blk_org_x, blk_org_y)];
+    if (is_16bit) {
+        if (blk_org_y != 0) {
+            memcpy(ec->top16 + 1,
+                   recon_neigh->top_array + (blk_org_x << 1),
+                   (size_t)(AOMMIN(bwidth * 2, 64 * 2) << 1));
+        }
+        if (blk_org_x != 0) {
+            const int multiplier = (blk_org_y % sb_size + bheight * 2) > sb_size ? 1 : 2;
+            memcpy(ec->left16 + 1, recon_neigh->left_array + (blk_org_y << 1), (size_t)((bheight * multiplier) << 1));
+        }
+        if (blk_org_y != 0 && blk_org_x != 0) {
+            const uint32_t tl_offset = svt_aom_na_topleft_offset(recon_neigh, blk_org_x, blk_org_y);
+            ec->top16[0] = ec->left16[0] = ((uint16_t*)recon_neigh->top_left_array)[tl_offset];
+        }
+    } else {
+        if (blk_org_y != 0) {
+            // a 128-wide block (64x64 transforms) reads at most 128 top pixels
+            memcpy(ec->top + 1, recon_neigh->top_array + blk_org_x, (size_t)AOMMIN(bwidth * 2, 64 * 2));
+        }
+        if (blk_org_x != 0) {
+            const int multiplier = (blk_org_y % sb_size + bheight * 2) > sb_size ? 1 : 2;
+            memcpy(ec->left + 1, recon_neigh->left_array + blk_org_y, (size_t)(bheight * multiplier));
+        }
+        if (blk_org_y != 0 && blk_org_x != 0) {
+            ec->top[0] = ec->left[0] =
+                recon_neigh->top_left_array[svt_aom_na_topleft_offset(recon_neigh, blk_org_x, blk_org_y)];
+        }
     }
     get_intra_edge_px(ctx->blk_ptr->av1xd,
                       ctx->blk_geom->bsize,
@@ -780,10 +797,169 @@ static void load_intra_edge(ModeDecisionContext* ctx, PictureControlSet* pcs, Tx
                       &ec->n_topright_px,
                       &ec->n_left_px,
                       &ec->n_bottomleft_px);
+    ec->is_16bit = is_16bit;
     ec->tx_size  = tx_size;
     ec->valid    = true;
     ec->dr_count = 0;
 }
+
+#if CONFIG_ENABLE_HIGH_BIT_DEPTH
+static void prepare_dr_edges_high(const uint16_t* above_ref, const uint16_t* left_ref, uint16_t* above_data,
+                                  uint16_t* left_data, int32_t p_angle, int32_t txwpx, int32_t txhpx, int32_t filt_type,
+                                  int32_t disable_edge_filter, int32_t n_top_px, int32_t n_topright_px,
+                                  int32_t n_left_px, int32_t n_bottomleft_px, int32_t* upsample_above,
+                                  int32_t* upsample_left, int32_t bd) {
+    const int32_t need_above = p_angle < 180;
+    const int32_t need_left  = p_angle > 90;
+    const int32_t base       = 128 << (bd - 8);
+    uint16_t*     above_row  = above_data + 32;
+    uint16_t*     left_col   = left_data + 32;
+
+    if (need_left) {
+        const int32_t need_bottom            = p_angle > 180;
+        const int32_t num_left_pixels_needed = txhpx + (need_bottom ? txwpx : 0);
+        if (n_left_px > 0) {
+            int32_t i = n_left_px + (need_bottom && n_bottomleft_px > 0 ? n_bottomleft_px : 0);
+            memcpy(left_col, left_ref, (size_t)i * sizeof(uint16_t));
+            if (i < num_left_pixels_needed) {
+                svt_aom_memset16(&left_col[i], left_col[i - 1], num_left_pixels_needed - i);
+            }
+        } else {
+            svt_aom_memset16(left_col, n_top_px > 0 ? above_ref[0] : base + 1, num_left_pixels_needed);
+        }
+    }
+    if (need_above) {
+        const int32_t need_right            = p_angle < 90;
+        const int32_t num_top_pixels_needed = txwpx + (need_right ? txhpx : 0);
+        if (n_top_px > 0) {
+            int32_t i = n_top_px + (need_right && n_topright_px > 0 ? n_topright_px : 0);
+            memcpy(above_row, above_ref, (size_t)i * sizeof(uint16_t));
+            if (i < num_top_pixels_needed) {
+                svt_aom_memset16(&above_row[i], above_row[i - 1], num_top_pixels_needed - i);
+            }
+        } else {
+            svt_aom_memset16(above_row, n_left_px > 0 ? left_ref[0] : base - 1, num_top_pixels_needed);
+        }
+    }
+    if (n_top_px > 0 && n_left_px > 0) {
+        above_row[-1] = above_ref[-1];
+    } else if (n_top_px > 0) {
+        above_row[-1] = above_ref[0];
+    } else if (n_left_px > 0) {
+        above_row[-1] = left_ref[0];
+    } else {
+        above_row[-1] = (uint16_t)base;
+    }
+    left_col[-1] = above_row[-1];
+
+    *upsample_above = 0;
+    *upsample_left  = 0;
+    if (!disable_edge_filter) {
+        const int32_t need_right  = p_angle < 90;
+        const int32_t need_bottom = p_angle > 180;
+        if (p_angle != 90 && p_angle != 180) {
+            if (need_above && need_left && (txwpx + txhpx >= 24)) {
+                filter_intra_edge_corner_high(above_row, left_col);
+            }
+            if (need_above && n_top_px > 0) {
+                const int32_t strength = svt_aom_intra_edge_filter_strength(txwpx, txhpx, p_angle - 90, filt_type);
+                const int32_t n_px     = n_top_px + 1 + (need_right ? txhpx : 0);
+                svt_av1_filter_intra_edge_high(above_row - 1, n_px, strength);
+            }
+            if (need_left && n_left_px > 0) {
+                const int32_t strength = svt_aom_intra_edge_filter_strength(txhpx, txwpx, p_angle - 180, filt_type);
+                const int32_t n_px     = n_left_px + 1 + (need_bottom ? txwpx : 0);
+                svt_av1_filter_intra_edge_high(left_col - 1, n_px, strength);
+            }
+        }
+        *upsample_above = svt_aom_use_intra_edge_upsample(txwpx, txhpx, p_angle - 90, filt_type);
+        if (need_above && *upsample_above) {
+            svt_av1_upsample_intra_edge_high(above_row, txwpx + (need_right ? txhpx : 0), bd);
+        }
+        *upsample_left = svt_aom_use_intra_edge_upsample(txhpx, txwpx, p_angle - 180, filt_type);
+        if (need_left && *upsample_left) {
+            svt_av1_upsample_intra_edge_high(left_col, txhpx + (need_bottom ? txwpx : 0), bd);
+        }
+    }
+}
+
+static void build_dr_predictor_cached_high(const MacroBlockD* xd, IntraEdgeCache* ec, uint16_t* dst,
+                                           int32_t dst_stride, PredictionMode mode, int32_t angle_delta,
+                                           int32_t disable_edge_filter, int32_t bd) {
+    const TxSize    tx_size    = ec->tx_size;
+    const int32_t   txwpx      = tx_size_wide[tx_size];
+    const int32_t   txhpx      = tx_size_high[tx_size];
+    const int32_t   p_angle    = mode_to_angle_map[mode] + angle_delta * ANGLE_STEP;
+    const int32_t   need_above = p_angle < 180;
+    const int32_t   need_left  = p_angle > 90;
+    const uint16_t* above_ref  = ec->top16 + 1;
+    const uint16_t* left_ref   = ec->left16 + 1;
+    if ((!need_above && ec->n_left_px == 0) || (!need_left && ec->n_top_px == 0)) {
+        const int32_t base = 128 << (bd - 8);
+        const int32_t val  = need_left ? (ec->n_top_px > 0 ? above_ref[0] : base + 1)
+                                       : (ec->n_left_px > 0 ? left_ref[0] : base - 1);
+        for (int32_t i = 0; i < txhpx; ++i) {
+            svt_aom_memset16(dst, val, txwpx);
+            dst += dst_stride;
+        }
+        return;
+    }
+    const int32_t filt_type = get_filt_type(xd, PLANE_Y);
+    int32_t       key       = need_above | (need_left << 1) | ((p_angle < 90) << 2) | ((p_angle > 180) << 3);
+    if (!disable_edge_filter) {
+        const bool filt = p_angle != 90 && p_angle != 180;
+        const int  sa   = filt && need_above && ec->n_top_px > 0
+            ? svt_aom_intra_edge_filter_strength(txwpx, txhpx, p_angle - 90, filt_type)
+            : 0;
+        const int  sl   = filt && need_left && ec->n_left_px > 0
+            ? svt_aom_intra_edge_filter_strength(txhpx, txwpx, p_angle - 180, filt_type)
+            : 0;
+        const int  ua   = need_above && svt_aom_use_intra_edge_upsample(txwpx, txhpx, p_angle - 90, filt_type);
+        const int  ul   = need_left && svt_aom_use_intra_edge_upsample(txhpx, txwpx, p_angle - 180, filt_type);
+        key |= (filt << 4) | (sa << 5) | (sl << 8) | (ua << 11) | (ul << 12);
+    }
+    DrEdgeSlot* slot = NULL;
+    for (int i = 0; i < ec->dr_count; i++) {
+        if (ec->dr[i].key == key) {
+            slot = &ec->dr[i];
+            break;
+        }
+    }
+    int32_t upsample_above, upsample_left;
+    if (slot) {
+        upsample_above = (key >> 11) & 1;
+        upsample_left  = (key >> 12) & 1;
+    } else {
+        slot = &ec->dr[ec->dr_count < DR_EDGE_SLOTS ? ec->dr_count++ : DR_EDGE_SLOTS - 1];
+        prepare_dr_edges_high(above_ref,
+                              left_ref,
+                              slot->above_data16,
+                              slot->left_data16,
+                              p_angle,
+                              txwpx,
+                              txhpx,
+                              filt_type,
+                              disable_edge_filter,
+                              ec->n_top_px,
+                              ec->n_topright_px,
+                              ec->n_left_px,
+                              ec->n_bottomleft_px,
+                              &upsample_above,
+                              &upsample_left,
+                              bd);
+        slot->key = (uint16_t)key;
+    }
+    svt_aom_highbd_dr_predictor(dst,
+                                dst_stride,
+                                tx_size,
+                                slot->above_data16 + 32,
+                                slot->left_data16 + 32,
+                                upsample_above,
+                                upsample_left,
+                                p_angle,
+                                bd);
+}
+#endif
 
 /** IntraPrediction()
 is the main function to compute intra prediction for a PU
@@ -817,37 +993,69 @@ EbErrorType svt_av1_intra_prediction(uint8_t hbd_md, ModeDecisionContext* ctx, P
         int             ang = plane ? cand_bf->cand->block_mi.angle_delta[PLANE_TYPE_UV]
                                     : cand_bf->cand->block_mi.angle_delta[PLANE_TYPE_Y];
         IntraEdgeCache* ec  = &ctx->intra_edge;
-        if (CONFIG_ENABLE_INTRA_EDGE_CACHE && ec->on && !plane && !is_16bit &&
+        if (CONFIG_ENABLE_INTRA_EDGE_CACHE && ec->on && !plane &&
             !(cand_bf->cand->palette_info && cand_bf->cand->palette_size[0] > 0)) {
-            if (!ec->valid || ec->tx_size != tx_size) {
-                load_intra_edge(ctx, pcs, tx_size, ec);
+            if (!ec->valid || ec->tx_size != tx_size || ec->is_16bit != (uint8_t)is_16bit) {
+                load_intra_edge(ctx, pcs, tx_size, ec, (uint8_t)is_16bit);
             }
-            if (av1_is_directional_mode(mode) && cand_bf->cand->block_mi.filter_intra_mode == FILTER_INTRA_MODES) {
-                build_dr_predictor_cached(ctx->blk_ptr->av1xd,
-                                          ec,
-                                          cand_bf->pred->y_buffer,
-                                          cand_bf->pred->y_stride,
-                                          mode,
-                                          ang,
-                                          !pcs->scs->seq_header.enable_intra_edge_filter);
+            if (!is_16bit) {
+                if (av1_is_directional_mode(mode) && cand_bf->cand->block_mi.filter_intra_mode == FILTER_INTRA_MODES) {
+                    build_dr_predictor_cached(ctx->blk_ptr->av1xd,
+                                              ec,
+                                              cand_bf->pred->y_buffer,
+                                              cand_bf->pred->y_stride,
+                                              mode,
+                                              ang,
+                                              !pcs->scs->seq_header.enable_intra_edge_filter);
+                    continue;
+                }
+                build_intra_predictors(ctx->blk_ptr->av1xd,
+                                       ec->top + 1,
+                                       ec->left + 1,
+                                       cand_bf->pred->y_buffer,
+                                       cand_bf->pred->y_stride,
+                                       mode,
+                                       ang,
+                                       cand_bf->cand->block_mi.filter_intra_mode,
+                                       tx_size,
+                                       !pcs->scs->seq_header.enable_intra_edge_filter,
+                                       ec->n_top_px,
+                                       ec->n_topright_px,
+                                       ec->n_left_px,
+                                       ec->n_bottomleft_px,
+                                       PLANE_Y);
                 continue;
             }
-            build_intra_predictors(ctx->blk_ptr->av1xd,
-                                   ec->top + 1,
-                                   ec->left + 1,
-                                   cand_bf->pred->y_buffer,
-                                   cand_bf->pred->y_stride,
-                                   mode,
-                                   ang,
-                                   cand_bf->cand->block_mi.filter_intra_mode,
-                                   tx_size,
-                                   !pcs->scs->seq_header.enable_intra_edge_filter,
-                                   ec->n_top_px,
-                                   ec->n_topright_px,
-                                   ec->n_left_px,
-                                   ec->n_bottomleft_px,
-                                   PLANE_Y);
+#if CONFIG_ENABLE_HIGH_BIT_DEPTH
+            if (av1_is_directional_mode(mode) && cand_bf->cand->block_mi.filter_intra_mode == FILTER_INTRA_MODES) {
+                build_dr_predictor_cached_high(ctx->blk_ptr->av1xd,
+                                               ec,
+                                               (uint16_t*)cand_bf->pred->y_buffer,
+                                               cand_bf->pred->y_stride,
+                                               mode,
+                                               ang,
+                                               !pcs->scs->seq_header.enable_intra_edge_filter,
+                                               EB_TEN_BIT);
+                continue;
+            }
+            build_intra_predictors_high(ctx->blk_ptr->av1xd,
+                                        ec->top16 + 1,
+                                        ec->left16 + 1,
+                                        (uint16_t*)cand_bf->pred->y_buffer,
+                                        cand_bf->pred->y_stride,
+                                        mode,
+                                        ang,
+                                        cand_bf->cand->block_mi.filter_intra_mode,
+                                        tx_size,
+                                        !pcs->scs->seq_header.enable_intra_edge_filter,
+                                        ec->n_top_px,
+                                        ec->n_topright_px,
+                                        ec->n_left_px,
+                                        ec->n_bottomleft_px,
+                                        PLANE_Y,
+                                        EB_TEN_BIT);
             continue;
+#endif
         }
         const IntraSize    intra_size  = ang == 0 ? svt_aom_intra_unit[mode] : (IntraSize){2, 2};
         const int          bwidth      = plane ? ctx->blk_geom->bwidth_uv : ctx->blk_geom->bwidth;
