@@ -3,11 +3,17 @@
 
 Usage:
     prof_disasm.py <prof_txt> <symbol_substr> [dso_path] [top_n]
+    prof_disasm.py -h | --help
+
+Defaults:
+    dso_path  HybridBin/libSvtAv1Enc.so.4
+    top_n     15
 """
-import collections
 import os
 import subprocess
 import sys
+
+from prof_common import load_symbols, parse_prof
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_SO = os.path.normpath(
@@ -16,8 +22,11 @@ DEFAULT_SO = os.path.normpath(
 
 
 def main():
+    if len(sys.argv) >= 2 and sys.argv[1] in ("-h", "--help"):
+        print(__doc__.strip())
+        return
     if len(sys.argv) < 3:
-        sys.exit(f"Usage: {sys.argv[0]} <prof_txt> <symbol_substr> [dso_path] [top_n]")
+        sys.exit(f"Usage: {sys.argv[0]} <prof_txt> <symbol_substr> [dso_path] [top_n]  (or --help)")
 
     prof_path = sys.argv[1]
     query = sys.argv[2]
@@ -25,28 +34,13 @@ def main():
     top_n = int(sys.argv[4]) if len(sys.argv) >= 5 else 15
     dso_name = os.path.basename(so_path)
 
-    maps = []
-    samples = collections.Counter()
-    with open(prof_path) as f:
-        for ln in f:
-            p = ln.strip().split()
-            if not p:
-                continue
-            if p[0] == "MAP":
-                maps.append((int(p[1], 16), p[2] if len(p) > 2 else ""))
-            elif p[0] == "S":
-                samples[int(p[1], 16)] += int(p[2])
-    maps.sort()
+    _, maps, samples = parse_prof(prof_path)
     base = next((b for b, n in maps if dso_name in n), None)
     if base is None:
         sys.exit(f"DSO {dso_name} not found in {prof_path}")
 
-    nm = subprocess.check_output(["nm", "-n", "--defined-only", so_path], text=True)
-    syms = []
-    for ln in nm.splitlines():
-        p = ln.split()
-        if len(p) >= 3 and p[1] in ("t", "T", "w", "W"):
-            syms.append((int(p[0], 16), p[2]))
+    addrs, names = load_symbols(so_path)
+    syms = list(zip(addrs, names))
 
     matches = [i for i, (_, n) in enumerate(syms) if query in n]
     if not matches:

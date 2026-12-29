@@ -5,6 +5,7 @@ Reports new value as % of baseline plus explicit faster/slower wording (no +/- s
 
 Usage:
     prof_diff.py <base_sym_txt> <new_sym_txt> [top_n]
+    prof_diff.py -h | --help
 """
 import re
 import sys
@@ -44,8 +45,11 @@ def fmt_cmp(base, new):
 
 
 def main():
+    if len(sys.argv) >= 2 and sys.argv[1] in ("-h", "--help"):
+        print(__doc__.strip())
+        return
     if len(sys.argv) < 3:
-        sys.exit(f"Usage: {sys.argv[0]} <base_sym_txt> <new_sym_txt> [top_n]")
+        sys.exit(f"Usage: {sys.argv[0]} <base_sym_txt> <new_sym_txt> [top_n]  (or --help)")
     base_path, new_path = sys.argv[1], sys.argv[2]
     top_n = int(sys.argv[3]) if len(sys.argv) >= 4 else 25
 

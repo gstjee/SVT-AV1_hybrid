@@ -3,8 +3,8 @@
 > **Repository:** `SVT-AV1_hybrid/`  
 > **Upstream Base:** `SVT-AV1 v4.3.1-g534665c` (commit `997cac9`)  
 > **Primary Target:** **Preset 5 (`--preset 5`) @ 1080p**, 100% **bit-exact** output vs. baseline  
-> **Baseline Binary:** `OriginalBin_LTO_on_PGO_off/SvtAv1EncApp` (built from clean `997cac9` with `--enable-lto --disable-pgo`, default `ENABLE_STACK_PROTECTOR=ON`). *Historical `h_v0.x`–`h_v2.31` runs used `OriginalBin_LTO_PGO_off/` (LTO=OFF, PGO=OFF) at 12W TDP.*  
-> **Hybrid Output Dir:** `HybridBin/` (built with **`LTO=ON, PGO=OFF, ENABLE_STACK_PROTECTOR=OFF`** via `tools/hybrid_bench/build_hybrid.sh`; PGO dropped due to ~10.6 min build time and mixed target content).  
+> **Baseline Binary:** `OriginalBin/ffmpeg_builds/SvtAv1EncApp` (built from clean `997cac9` with exact `FFmpeg-Builds` `linux64` flags: `SVT_AV1_LTO=OFF, PGO=OFF, NATIVE=OFF, ENABLE_STACK_PROTECTOR=ON`). *Historical `h_v2.32`–`h_v3.1` runs used `OriginalBin/lto_on_pgo_off/` (`LTO=ON, PGO=OFF, NATIVE=ON, SP=ON`) at 15W TDP; `h_v0.x`–`h_v2.31` used `OriginalBin/lto_off_pgo_off/` (`LTO=OFF, PGO=OFF`) at 12W TDP.*  
+> **Hybrid Output Dir:** `HybridBin/` (built with **`LTO=ON, PGO=OFF, ENABLE_STACK_PROTECTOR=OFF, NATIVE=OFF`** via `tools/hybrid_bench/build_hybrid.sh`; PGO dropped due to ~10.6 min build time and mixed target content; `NATIVE=OFF` kept everywhere to streamline portability, `~0.23%–0.30%` user CPU vs `NATIVE=ON`).  
 > **TDP Lock:** **15W** (`PL1=PL2=15000000` µW, `Tau=100s`). Build/profile/bench power-lock commands are documented in [README.md](README.md#building--packaging).  
 > **Hybrid Versioning:** `h_v*.*` (starting at `h_v0.1`), printed both in `--help` and alongside `SVT [version]: SVT-AV1 Encoder Lib ...` at runtime.  
 > **Live Pipeline Status & Reverted Experiments:** [OPTIMIZATION_STATUS.md](OPTIMIZATION_STATUS.md)
@@ -57,18 +57,18 @@
 
 ### Changes
 1. **Build & Benchmark Transition (`LTO=ON, PGO=OFF` + 15W TDP Lock):**
-   - Built clean upstream baseline **`OriginalBin_LTO_on_PGO_off/`** from commit `997cac9` (`--enable-lto --disable-pgo`, default `ENABLE_STACK_PROTECTOR=ON`, `stack_chk_fail=1`, `8.0M`).
+   - Built clean upstream baseline **`OriginalBin/lto_on_pgo_off/`** (formerly `OriginalBin_LTO_on_PGO_off/`) from commit `997cac9` (`--enable-lto --disable-pgo`, default `ENABLE_STACK_PROTECTOR=ON`, `stack_chk_fail=1`, `8.0M`).
    - Dropped `PGO=ON` after measuring clean build times: `LTO=OFF, PGO=OFF` = **`134.98s` (`2m 15s`)** vs `LTO=ON, PGO=ON` (`H_10s.y4m` training) = **`637.37s` (`10m 37s`, `472.2%`, `4.72×` slower)**, with no representative mixed training corpus.
    - *(LTO linkage fix already amended into `h_v2.31` `7b11d6b`: changed `static` → `visibility("hidden")` on `convolve_x_sr_w8_16_vnni` and `jnt_convolve_x_w8_16_vnni` in `convolve_2d_avx512icl.c`.)*
 2. **`tools/hybrid_bench/build_hybrid.sh`:**
    - Switched to `--enable-lto --disable-pgo` (keeps `-DENABLE_STACK_PROTECTOR=OFF`, `stack_chk_fail=0`).
    - Added `fan_yoga_gen6 level 7` + `cpuguard clear-override-conf-flag` before build, and `EXIT`-trapped restore (`fan_yoga_gen6 level 3`, `cpuguard set 15 15 100 --override-conf`, `sleep 2`) after build.
 3. **`tools/hybrid_bench/bench_p5_1080p.sh` & `verify_bitexact.sh`:**
-   - Switched default `BASE_DIR` to `OriginalBin_LTO_on_PGO_off/` (overridable via `BASE_DIR=...`).
+   - Switched default `BASE_DIR` to `OriginalBin/lto_on_pgo_off/` (overridable via `BASE_DIR=...`).
 4. **`Source/API/EbSvtAv1Enc.h`:** bumped `SVT_AV1_HYBRID_VERSION` to `h_v2.32`.
-5. **`IMPLEMENTATION_PLAN.md`:** updated baseline/build/TDP rules to `OriginalBin_LTO_on_PGO_off/` + 15W TDP lock, moved **Tooling & Profiler Reference** right after `§6. Risk Checklist`, removed `(h_v2.25)` from its heading, and updated its contents.
+5. **`IMPLEMENTATION_PLAN.md`:** updated baseline/build/TDP rules to `OriginalBin/lto_on_pgo_off/` + 15W TDP lock, moved **Tooling & Profiler Reference** right after `§6. Risk Checklist`, removed `(h_v2.25)` from its heading, and updated its contents.
 
-### Verified 15W Benchmarks (`H_10s.y4m` only, Preset 5, CRF 34, `OriginalBin_LTO_on_PGO_off` vs `HybridBin`)
+### Verified 15W Benchmarks (`H_10s.y4m` only, Preset 5, CRF 34, `OriginalBin/lto_on_pgo_off` vs `HybridBin`)
 - **Quick check (`WARMUP=1`, `RUNS=3`, `h_v2.31_lto_15w_quick`, `69s`):**
   - PL1=PL2=`15000000` µW, `2303 → 2272 MHz`, `76.5 → 76.4°C`, 0 outliers, Bit-exact: YES
   - Wall: `8.9200 → 8.0800s` (**90.58%**, **10.40% faster**); FPS: `28.458 → 31.519` (**110.76%**, **10.76% faster**); User CPU: `57.29 → 51.32s` (**89.58%**, **11.63% faster**, `5.97s` saved).
@@ -742,7 +742,7 @@ Overall takeaway: **`LTO=ON`** gives **2.7–3.8% faster** consistently across b
 - **10/10 PASS** across CRFs `10, 24, 32, 34, 36` on both 8-bit and 10-bit (full-clip CRF 34 hashes: 8-bit `be178d39abd6ba73...`, 10-bit `fd47462b023a6b38...`; CRF 10: 8-bit `361bb333...`, 10-bit `614b5c3b...`).
 
 ### 15W Interleaved Benchmarks (`H_10s.y4m`, Preset 5, CRF 34, `WARMUP=1, RUNS=6`)
-- **Baseline (`OriginalBin_LTO_on_PGO_off`) vs `HybridBin` (`h_v3.1`):**
+- **Baseline (`OriginalBin/lto_on_pgo_off`) vs `HybridBin` (`h_v3.1`):**
   - **8-bit (`2351` to `2336 MHz`, `71.2` to `71.3°C`, 1 base + 1 hyb outlier rerun, Bit-exact: YES):**
     - **Wall:** `8.8800` to `7.9550s` (**89.58%** of baseline, **11.63% faster**)
     - **FPS:** `28.5625` to `31.9365` (**111.81%** of baseline, **11.81% faster**)

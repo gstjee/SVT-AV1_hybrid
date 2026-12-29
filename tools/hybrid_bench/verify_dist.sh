@@ -1,15 +1,20 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Standalone & reusable dist/packaging verification for SVT-AV1_hybrid.
-#
-# Usage:
-#   ./tools/hybrid_bench/verify_dist.sh            # run both --pre and --post
-#   ./tools/hybrid_bench/verify_dist.sh --pre      # source/config checks before --dist build
-#   ./tools/hybrid_bench/verify_dist.sh --post     # tarball/link/RPATH checks after --dist build
-#   ./tools/hybrid_bench/verify_dist.sh --dist-dir <dir>
-#
-# Exit status is non-zero if any check fails.
+usage() {
+    cat <<'EOF'
+Standalone & reusable dist/packaging verification for SVT-AV1_hybrid.
+
+Usage:
+  ./tools/hybrid_bench/verify_dist.sh            # run both --pre and --post
+  ./tools/hybrid_bench/verify_dist.sh --pre      # source/config checks before --dist build
+  ./tools/hybrid_bench/verify_dist.sh --post     # tarball/link/RPATH checks after --dist build
+  ./tools/hybrid_bench/verify_dist.sh --dist-dir <dir>
+  ./tools/hybrid_bench/verify_dist.sh -h | --help
+
+Exit status is non-zero if any check fails.
+EOF
+}
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
@@ -22,10 +27,7 @@ while [[ $# -gt 0 ]]; do
         --pre)      RUN_PRE=1; shift ;;
         --post)     RUN_POST=1; shift ;;
         --dist-dir) DIST_DIR="$2"; shift 2 ;;
-        -h|--help)
-            sed -n '3,11p' "$0"
-            exit 0
-            ;;
+        -h|--help)  usage; exit 0 ;;
         *)
             echo "[verify_dist] ERROR: unknown option: $1" >&2
             exit 2

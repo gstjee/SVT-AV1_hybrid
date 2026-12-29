@@ -1,24 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Build SVT-AV1 hybrid binary and copy Bin/<Release|Debug>/* into output dir.
-#
-# Usage:
-#   ./tools/hybrid_bench/build_hybrid.sh [options]
-#
-# Options:
-#   --release               Build Release (default)
-#   --debug                 Build Debug
-#   --inc                   Incremental rebuild using existing configured build tree
-#   --dist                  Build FFmpeg-compatible static + shared dist tarballs (LTO=ON, PGO=ON, SP=OFF, no RPATH)
-#   --enable-lto            Enable LTO (default)
-#   --disable-lto           Disable LTO
-#   --enable-pgo            Enable PGO (default; fetches & trains on objective-1-fast)
-#   --disable-pgo           Disable PGO
-#   --pgo-videos-dir <dir>  Use custom directory of .y4m clips for PGO instead of official objective-1-fast
-#   --out-dir <dir>         Output directory (default: HybridBin, HybridBin_Debug, or dist for --dist)
-#   -h, --help              Show this help
-
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BUILD_DIR="$REPO_ROOT/Build/linux"
@@ -27,6 +9,8 @@ PGO_CACHE_DIR="${PGO_CACHE_DIR:-$SCRIPT_DIR/.pgo_cache/objective-1-fast}"
 
 # shellcheck source=/dev/null
 source "$SCRIPT_DIR/power_env.sh"
+# shellcheck source=/dev/null
+source "$SCRIPT_DIR/common.sh"
 
 BUILD_MODE="release"
 INC=0
@@ -37,7 +21,37 @@ PGO_VIDEOS_DIR=""
 OUT_BIN_DIR=""
 
 usage() {
-    sed -n '4,21p' "$0" | sed 's/^# \{0,1\}//'
+    cat <<'EOF'
+Build SVT-AV1 hybrid binary and copy Bin/<Release|Debug>/* into output dir.
+Normal builds use SP=OFF, NATIVE=OFF, and $ORIGIN RUNPATH.
+Temporarily sets fan level 7 and clears cpuguard override during build, then restores on EXIT.
+
+Usage:
+  ./tools/hybrid_bench/build_hybrid.sh [options]
+
+Options:
+  --release               Build Release (default)
+  --debug                 Build Debug
+  --inc                   Incremental rebuild using existing configured build tree
+  --dist                  Build FFmpeg-compatible static + shared dist tarballs
+                          (LTO=ON, PGO=ON, SP=OFF, NATIVE=OFF, SKIP_RPATH=ON, CMAKE_INSTALL_LIBDIR=lib)
+  --enable-lto            Enable LTO (default)
+  --disable-lto           Disable LTO
+  --enable-pgo            Enable PGO (default; fetches & caches objective-1-fast)
+  --disable-pgo           Disable PGO
+  --pgo-videos-dir <dir>  Use custom directory of .y4m clips for PGO instead of objective-1-fast
+  --out-dir <dir>         Output directory (default: HybridBin, HybridBin_Debug, or dist for --dist)
+  -h, --help              Show this help
+
+Env overrides:
+  JOBS=<n>                Parallel build jobs (default: nproc)
+  PGO_CACHE_DIR=<dir>     Cache directory for objective-1-fast PGO clips
+
+Examples:
+  ./tools/hybrid_bench/build_hybrid.sh --inc --disable-pgo
+  ./tools/hybrid_bench/build_hybrid.sh --disable-pgo
+  ./tools/hybrid_bench/build_hybrid.sh --dist
+EOF
 }
 
 while [[ $# -gt 0 ]]; do
@@ -89,12 +103,7 @@ power_env_save
 BUILD_START_TS="$(date +%s)"
 on_exit() {
     power_env_restore 5
-    local elapsed=$(( $(date +%s) - BUILD_START_TS ))
-    if (( elapsed >= 60 )); then
-        echo "[build_hybrid] Time Taken: $((elapsed / 60))m $((elapsed % 60))s (${elapsed}s)"
-    else
-        echo "[build_hybrid] Time Taken: ${elapsed}s"
-    fi
+    echo "[build_hybrid] Time Taken: $(fmt_elapsed "$(( $(date +%s) - BUILD_START_TS ))")"
 }
 trap on_exit EXIT
 echo "[build_hybrid] Setting fan level 7 and clearing cpuguard override for build..."
@@ -147,6 +156,7 @@ if [[ "$DIST" -eq 1 ]]; then
             -DSVT_AV1_LTO=ON \
             "${pgo_cmake[@]}" \
             -DENABLE_STACK_PROTECTOR=OFF \
+            -DNATIVE=OFF \
             -DCMAKE_SKIP_RPATH=ON \
             -DCMAKE_INSTALL_LIBDIR=lib \
             -DCMAKE_INSTALL_PREFIX="$prefix"
@@ -211,7 +221,7 @@ else
     echo "[build_hybrid] $BUILD_SUBDIR configure + build ($LTO_FLAG ${PGO_FLAGS[*]}, -j$JOBS)..."
     (
         cd "$BUILD_DIR"
-        CC=gcc CXX=g++ ./build.sh "$BUILD_MODE" "$LTO_FLAG" "${PGO_FLAGS[@]}" --jobs="$JOBS" -- \
+        CC=gcc CXX=g++ ./build.sh "$BUILD_MODE" "$LTO_FLAG" "${PGO_FLAGS[@]}" --disable-native --jobs="$JOBS" -- \
             -DENABLE_STACK_PROTECTOR=OFF \
             -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
             -DCMAKE_INSTALL_RPATH='$ORIGIN'

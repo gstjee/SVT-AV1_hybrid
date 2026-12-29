@@ -5,7 +5,7 @@
 > **Chronological Changelog:** [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md) (`h_v2.32`+, `LTO=ON, 15W`) | **Archived 12W History:** [docs/HISTORY_12W.md](docs/HISTORY_12W.md) (`h_v0.4`–`h_v2.31`)
 > **Maintenance Rule:** Keep live pipeline tables, remaining `AVX2` lists, and new reverted experiments **here only** (never duplicate them into `IMPLEMENTATION_PLAN.md`).
 
-> **Note on `% less` / `% more` in `Status`:** Computed directly from back-to-back 15W-locked `OriginalBin_LTO_on_PGO_off` vs `HybridBin` (`h_v3.1`) `SIGPROF` sample counts (`8b`: `52,490 → 45,797`, **`12.8% less`**; `10b`: `66,854 → 57,722`, **`13.7% less`**). When code is split/inlined/renamed (e.g., `svt_av1_optimize_b` → `update_coeff_*`, or helpers inlined into `setup_ref_mv_list` / `Mode Decision` out of `Other / Misc`), individual symbols show `new/split` or `% more` while the parent total reflects the true net change.
+> **Note on `% less` / `% more` in `Status`:** Computed directly from back-to-back 15W-locked `OriginalBin/lto_on_pgo_off` vs `HybridBin` (`h_v3.1`) `SIGPROF` sample counts (`8b`: `52,490 → 45,797`, **`12.8% less`**; `10b`: `66,854 → 57,722`, **`13.7% less`**). When code is split/inlined/renamed (e.g., `svt_av1_optimize_b` → `update_coeff_*`, or helpers inlined into `setup_ref_mv_list` / `Mode Decision` out of `Other / Misc`), individual symbols show `new/split` or `% more` while the parent total reflects the true net change.
 
 > **Headline 15W Benchmarks (`h_v3.1` & `dist/`):** See [README.md](README.md#performance-snapshot) and [IMPLEMENTATION_PLAN.md §81](IMPLEMENTATION_PLAN.md#81-h_v31--inline-svt_av1_mv_bit_cost-remaining-avx2-dispatch-gaps-packed-log_scale--0-quantize-and-md_encode_block-sort-cache).
 

@@ -6,7 +6,7 @@ Bit-exact **Vulkan Compute** + **AVX-512 / VNNI** hybrid fork of **SVT-AV1** (`v
 
 ## Key Design Goals
 
-- **100% bit-exact output:** Every active optimization (CPU SIMD, RDOQ, CfL, intra, and Vulkan compute offloads) is verified via SHA-256 against the unmodified baseline (`OriginalBin_LTO_on_PGO_off`, built from `997cac9` with `LTO=ON, PGO=OFF`).
+- **100% bit-exact output:** Every active optimization (CPU SIMD, RDOQ, CfL, intra, and Vulkan compute offloads) is verified via SHA-256 against the unmodified upstream baseline (`OriginalBin/ffmpeg_builds/`, built from `997cac9` with exact `FFmpeg-Builds` `linux64` flags: `SVT_AV1_LTO=OFF, PGO=OFF, NATIVE=OFF, ENABLE_STACK_PROTECTOR=ON`).
 - **Dual-path runtime toggles:** All Vulkan offloads and CPU/SIMD optimizations are gated behind explicit CLI flags (default `0`), keeping upstream behavior intact when disabled.
 - **Repeatable 15W testing:** Build, profiling, and interleaved benchmark scripts lock power/fan limits on the target laptop (with automatic `EXIT` restore) so numbers stay comparable across versions.
 - **FFmpeg-ready packaging:** `--dist` builds LTO+PGO static and shared tarballs with `lib/` layout, `-lvulkan` in `SvtAv1Enc.pc` `Libs.private`, and no baked `RPATH`/`RUNPATH`, guarded by automated pre/post verification.
@@ -15,7 +15,7 @@ Bit-exact **Vulkan Compute** + **AVX-512 / VNNI** hybrid fork of **SVT-AV1** (`v
 
 ## Performance Snapshot
 
-Measured on `H_10s.y4m` (1080p), **Preset 5**, **CRF 34**, **15W TDP lock** (fan 3), all 4 recommended CPU flags ON, vs `OriginalBin_LTO_on_PGO_off`:
+Measured on `H_10s.y4m` (1080p), **Preset 5**, **CRF 34**, **15W TDP lock** (fan 3), all 4 recommended CPU flags ON, vs historical baseline `OriginalBin/lto_on_pgo_off` *(previous default prior to switching to `OriginalBin/ffmpeg_builds`)*:
 
 ### Current `HEAD` / `HybridBin` (`h_v3.1`, `LTO=ON, PGO=OFF`, `WARMUP=1, RUNS=6`)
 
@@ -166,13 +166,32 @@ ffmpeg -y -i input.mp4 \
 
 All builds go through [`tools/hybrid_bench/build_hybrid.sh`](tools/hybrid_bench/build_hybrid.sh). During builds it temporarily sets `fan_yoga_gen6 level 7` and clears `cpuguard` overrides, then restores the previous state (with a 5s cooldown) on exit.
 
+### Build Target Flag Matrix
+
+| Flag / Setting | `OriginalBin/ffmpeg_builds` *(baseline)* | `HybridBin/` *(dev)* | `--dist` (`dist/*.tar.gz`) |
+| :--- | :---: | :---: | :---: |
+| **Source** | Clean `997cac9` | `HEAD` (`h_v3.1`) | `HEAD` (`h_vX.Y`) |
+| **`CMAKE_BUILD_TYPE`** | `Release` (`-O3 -DNDEBUG`) | `Release` (`-O3 -DNDEBUG`) | `Release` (`-O3 -DNDEBUG`) |
+| **`SVT_AV1_LTO`** | `OFF` | `ON` | `ON` |
+| **`SVT_AV1_PGO`** | `OFF` | `OFF` *(via `--disable-pgo`)* | `ON` (`objective-1-fast`) |
+| **`NATIVE` (`-march=native`)** | `OFF` | `OFF` | `OFF` |
+| **`ENABLE_STACK_PROTECTOR`** | `ON` (`-fstack-protector-strong`) | `OFF` | `OFF` |
+| **`ENABLE_AVX512`** | `ON` | `ON` | `ON` |
+| **`SVT_AV1_VULKAN`** | *(not in upstream)* | `ON` | `ON` |
+| **`BUILD_SHARED_LIBS`** | `ON` *(for tooling)* | `ON` | `OFF` (`static`) + `ON` (`shared`) |
+| **`BUILD_APPS` / `BUILD_TESTING`** | `ON` / `OFF` | `ON` / `OFF` | `ON` / `OFF` |
+| **RPATH / `LIBDIR`** | `$ORIGIN` / `lib` | `$ORIGIN` / default | `CMAKE_SKIP_RPATH=ON` / `lib` |
+| **Extra env flags** | `FFmpeg-Builds` `linux64` flags (`-static-libgcc -static-libstdc++ -pipe -fPIC -DPIC -D_FORTIFY_SOURCE=2 -fstack-protector-strong -fstack-clash-protection -pthread -fvisibility=hidden -fno-semantic-interposition`, `-Wl,-z,relro,-z,now -lm`) | CMake defaults (`-mno-avx`, `-fno-stack-clash-protection`) | CMake defaults (`-mno-avx`, `-fno-stack-clash-protection`) |
+
+*(Legacy baselines kept under `OriginalBin/` for reference only: `lto_on_pgo_off`, `lto_off_pgo_off`, `lto_on_pgo_on` — built earlier with `NATIVE=ON, SP=ON`. For runtime encoder flags, see [CLI Reference](#cli-reference) above.)*
+
 ### Common Build Commands
 
 ```bash
 # Fast incremental dev rebuild (LTO=ON, PGO=OFF must already be configured once)
 ./tools/hybrid_bench/build_hybrid.sh --inc --disable-pgo
 
-# Clean Release configure + build into HybridBin/ (LTO=ON, PGO=OFF, SP=OFF, RPATH=$ORIGIN)
+# Clean Release configure + build into HybridBin/ (LTO=ON, PGO=OFF, SP=OFF, NATIVE=OFF, RPATH=$ORIGIN)
 ./tools/hybrid_bench/build_hybrid.sh --disable-pgo
 
 # Release build with PGO (auto-fetches/caches objective-1-fast in tools/hybrid_bench/.pgo_cache/)
@@ -188,7 +207,7 @@ All builds go through [`tools/hybrid_bench/build_hybrid.sh`](tools/hybrid_bench/
 | :--- | :--- |
 | `--release` / `--debug` | Build type (`Release` default; outputs to `HybridBin/` or `HybridBin_Debug/`) |
 | `--inc` | Incremental rebuild in an existing configured build tree |
-| `--dist` | Build `svt-av1-hybrid-static.tar.gz` and `svt-av1-hybrid-shared.tar.gz` (`LTO=ON, PGO=ON, ENABLE_STACK_PROTECTOR=OFF, CMAKE_SKIP_RPATH=ON, CMAKE_INSTALL_LIBDIR=lib`) and run `verify_dist.sh --pre` / `--post` |
+| `--dist` | Build `svt-av1-hybrid-static.tar.gz` and `svt-av1-hybrid-shared.tar.gz` (`LTO=ON, PGO=ON, ENABLE_STACK_PROTECTOR=OFF, NATIVE=OFF, CMAKE_SKIP_RPATH=ON, CMAKE_INSTALL_LIBDIR=lib`) and run `verify_dist.sh --pre` / `--post` |
 | `--enable-lto` / `--disable-lto` | Toggle LTO (`ON` by default) |
 | `--enable-pgo` / `--disable-pgo` | Toggle PGO (`ON` by default; caches `objective-1-fast`) |
 | `--pgo-videos-dir <dir>` | Custom directory of `.y4m` clips for PGO training |
@@ -245,7 +264,7 @@ python3 tools/hybrid_bench/prof/prof_disasm.py \
 
 ### 2. Bit-Exact SHA-256 Verification
 
-[`tools/hybrid_bench/verify_bitexact.sh`](tools/hybrid_bench/verify_bitexact.sh) compares `.ivf` SHA-256 hashes of `HybridBin/` against `OriginalBin_LTO_on_PGO_off/` across CRFs (default `24 32 36`):
+[`tools/hybrid_bench/verify_bitexact.sh`](tools/hybrid_bench/verify_bitexact.sh) compares `.ivf` SHA-256 hashes of `HybridBin/` against `OriginalBin/ffmpeg_builds/` across CRFs (default `CLIP_H10S`, `CRFS="24 32 36"`). Both sides accept directory, binary file, or tarball overrides (`BASE_DIR`/`BASE_BIN`/`BASE_TAR` and `HYB_DIR`/`HYB_BIN`/`HYB_TAR`).
 
 ```bash
 CRFS="10 24 32 34 36" ./tools/hybrid_bench/verify_bitexact.sh CLIP_H10S \
@@ -256,14 +275,16 @@ CRFS="10 24 32 34 36" ./tools/hybrid_bench/verify_bitexact.sh CLIP_H10S \
 
 [`tools/hybrid_bench/bench_p5_1080p.sh`](tools/hybrid_bench/bench_p5_1080p.sh) alternates `base/hyb` and `hyb/base` each round under fan 3 + 15W TDP lock (`WARMUP=2, RUNS=4` default), applies outlier rerun/drop checks, verifies SHA-256 match, captures avg CPU MHz and max temperature, and appends rows to [`tools/hybrid_bench/results.tsv`](tools/hybrid_bench/results.tsv).
 
+Both baseline and hybrid sides can be overridden with a directory, executable file, or `.tar.gz` tarball: `BASE_DIR` / `BASE_BIN` / `BASE_TAR` and `HYB_DIR` / `HYB_BIN` / `HYB_TAR` (`BASE_DIR`/`HYB_DIR` also accept a direct executable path).
+
 ```bash
-# Standard HybridBin vs OriginalBin_LTO_on_PGO_off
+# Standard HybridBin vs OriginalBin/ffmpeg_builds
 WARMUP=1 RUNS=6 LABEL=h_v3.1_8b ./tools/hybrid_bench/bench_p5_1080p.sh CLIP_H10S \
   --enable-avx512-tx-opt 1 --enable-cfl-opt 1 --enable-optb-opt 1 --enable-intra-opt 1
 
-# Benchmark a packaged dist tarball directly (static or shared)
-HYB_TAR=dist/svt-av1-hybrid-shared.tar.gz WARMUP=2 RUNS=10 NO_LOG=1 \
-  ./tools/hybrid_bench/bench_p5_1080p.sh CLIP_H10S \
+# Compare against an alternate baseline dir, binary, or tarball (and/or dist hybrid tar)
+BASE_DIR=OriginalBin/lto_on_pgo_off HYB_TAR=dist/svt-av1-hybrid-shared.tar.gz \
+  WARMUP=2 RUNS=10 NO_LOG=1 ./tools/hybrid_bench/bench_p5_1080p.sh CLIP_H10S \
   --enable-avx512-tx-opt 1 --enable-cfl-opt 1 --enable-optb-opt 1 --enable-intra-opt 1
 ```
 

@@ -3,12 +3,17 @@
 
 Usage:
     symbolize.py <prof_txt> [main_binary_path] [top_n]
+    symbolize.py -h | --help
+
+Env overrides:
+    PROF_MAIN_BIN  Default main binary path if omitted (default: HybridBin/SvtAv1EncApp)
 """
 import bisect
 import collections
 import os
-import subprocess
 import sys
+
+from prof_common import load_symbols, parse_prof
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_MAIN_BIN = os.path.normpath(
@@ -16,50 +21,19 @@ DEFAULT_MAIN_BIN = os.path.normpath(
 )
 
 
-def load_symbols(path):
-    for cmd in (["nm", "-n", "--defined-only", path], ["nm", "-D", "-n", "--defined-only", path]):
-        try:
-            out = subprocess.check_output(cmd, text=True, stderr=subprocess.DEVNULL)
-        except Exception:
-            out = ""
-        addrs, names = [], []
-        for ln in out.splitlines():
-            p = ln.split()
-            if len(p) >= 3 and p[1] in ("t", "T", "w", "W"):
-                addrs.append(int(p[0], 16))
-                names.append(p[2])
-        if addrs:
-            return addrs, names
-    return [], []
-
-
 def main():
+    if len(sys.argv) >= 2 and sys.argv[1] in ("-h", "--help"):
+        print(__doc__.strip())
+        return
     if len(sys.argv) < 2:
-        sys.exit(f"Usage: {sys.argv[0]} <prof_txt> [main_binary_path] [top_n]")
+        sys.exit(f"Usage: {sys.argv[0]} <prof_txt> [main_binary_path] [top_n]  (or --help)")
 
     prof_path = sys.argv[1]
     main_bin = sys.argv[2] if len(sys.argv) >= 3 else os.environ.get("PROF_MAIN_BIN", DEFAULT_MAIN_BIN)
     top_n = int(sys.argv[3]) if len(sys.argv) >= 4 else 60
 
-    maps = []
-    samples = collections.Counter()
-    meta = ""
-    with open(prof_path) as f:
-        for line in f:
-            parts = line.strip().split()
-            if not parts:
-                continue
-            if parts[0] == "MAP":
-                base = int(parts[1], 16)
-                name = parts[2] if len(parts) > 2 else ""
-                maps.append((base, name))
-            elif parts[0] == "S":
-                samples[int(parts[1], 16)] += int(parts[2])
-            elif parts[0] == "META":
-                meta = line.strip()
-
+    meta, maps, samples = parse_prof(prof_path)
     print(meta)
-    maps.sort()
     symtabs = {}
     for base, name in maps:
         path = main_bin if name == "<main>" else name
