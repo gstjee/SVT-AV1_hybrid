@@ -1439,9 +1439,6 @@ static bool vk_tpl_try_src_search_gpu(EncodeContext* enc_ctx, SequenceControlSet
         return false;
     }
 
-    double tp0 = scs->static_config.vk_hybrid_stats ? 0.0 : 0.0;
-    (void)tp0;
-
     VkHybridTplParams tp;
     memset(&tp, 0, sizeof(tp));
 

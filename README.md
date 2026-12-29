@@ -15,23 +15,23 @@ Bit-exact **Vulkan Compute** + **AVX-512 / VNNI** hybrid fork of **SVT-AV1** (`v
 
 ## Performance Snapshot
 
-Measured on `H_10s.y4m` (1080p), **Preset 5**, **CRF 34**, **15W TDP lock** (fan 3), all 4 recommended CPU flags ON, vs historical baseline `OriginalBin/lto_on_pgo_off` *(previous default prior to switching to `OriginalBin/ffmpeg_builds`)*:
+Measured on `H_10s.y4m` (1080p), **Preset 5**, **CRF 34**, **15W TDP lock** (fan 3), `WARMUP=1, RUNS=8`, all 4 recommended CPU flags ON, vs **`OriginalBin/ffmpeg_builds`** (`997cac9`, exact `FFmpeg-Builds` `linux64` flags: `SVT_AV1_LTO=OFF, PGO=OFF, NATIVE=OFF, SP=ON`):
 
-### Current `HEAD` / `HybridBin` (`h_v3.1`, `LTO=ON, PGO=OFF`, `WARMUP=1, RUNS=6`)
-
-| Bit Depth | Wall Time (s) | Enc FPS | User CPU (s) | SHA-256 Bit-Exact |
-| :--- | :--- | :--- | :--- | :--- |
-| **8-bit** | `8.8800 → 7.9550` (**89.58%**, **11.63% faster**) | `28.5625 → 31.9365` (**111.81%**, **11.81% faster**) | `56.5700 → 49.7250` (**87.90%**, **12.10% less** CPU / **13.77% faster**) | PASS (`be178d39...`) |
-| **10-bit** | `11.5400 → 10.1400` (**87.87%**, **13.81% faster**) | `21.9750 → 25.0250` (**113.88%**, **13.88% faster**) | `71.71 → 62.62` (**87.32%**, **12.68% less** CPU / **14.52% faster**) | PASS (`fd47462b...`) |
-
-### Packaged `dist/` Snapshot (`h_v3.0`, `LTO=ON, PGO=ON`, `WARMUP=2, RUNS=10`)
-
-> **Note:** Prebuilt tarballs currently committed in `dist/` are at tag **`h_v3.0`** (`30b9da1`). `HEAD` / `HybridBin/` is at **`h_v3.1`**. Rebuild with `--dist` to refresh `dist/`.
+### Current `HEAD` / `HybridBin` (`h_v3.2`, `LTO=ON, PGO=OFF, SP=OFF, NATIVE=OFF`)
 
 | Bit Depth | Wall Time (s) | Enc FPS | User CPU (s) | SHA-256 Bit-Exact |
 | :--- | :--- | :--- | :--- | :--- |
-| **8-bit** | `8.7400 → 7.8650` (**89.99%**, **11.13% faster**) | `29.038 → 32.325` (**111.32%**, **11.32% faster**) | `56.88 → 50.47` (**88.73%**, **11.27% less** CPU / **12.70% faster**) | PASS (`be178d39...`) |
-| **10-bit** | `11.3250 → 10.0350` (**88.61%**, **12.86% faster**) | `22.370 → 25.296` (**113.08%**, **13.08% faster**) | `72.18 → 63.37` (**87.79%**, **12.21% less** CPU / **13.90% faster**) | PASS (`fd47462b...`) |
+| **8-bit** | `9.5100 → 7.9150` (**83.23%**, **20.15% faster**) | `26.648 → 32.147` (**120.64%**, **20.64% faster**) | `61.6900 → 50.1750` (**81.33%**, **18.67% less** CPU / **22.95% faster**, `11.52s` saved) | PASS (`be178d39...`) |
+| **10-bit** | `12.2700 → 10.0700` (**82.07%**, **21.85% faster**) | `20.625 → 25.198` (**122.17%**, **22.17% faster**) | `77.9700 → 63.0200` (**80.83%**, **19.17% less** CPU / **23.72% faster**, `14.95s` saved) | PASS (`fd47462b...`) |
+
+### Packaged `dist/` (`h_v3.2`, `LTO=ON, PGO=ON, SP=OFF, NATIVE=OFF`, `10b P5 CRF 32/34/36` training)
+
+| Package / Bit Depth | Wall Time (s) | Enc FPS | User CPU (s) | SHA-256 Bit-Exact |
+| :--- | :--- | :--- | :--- | :--- |
+| **`static` 8-bit** (`287` `.gcda`) | `9.3650 → 7.5150` (**80.25%**, **24.62% faster**) | `27.064 → 33.807` (**124.92%**, **24.92% faster**) | `61.3550 → 48.3100` (**78.74%**, **21.26% less** CPU / **27.00% faster**, `13.05s` saved) | PASS (`be178d39...`) |
+| **`static` 10-bit** (`287` `.gcda`) | `12.0750 → 9.6650` (**80.04%**, **24.94% faster**) | `20.988 → 26.267` (**125.15%**, **25.15% faster**) | `78.0450 → 61.0450` (**78.22%**, **21.78% less** CPU / **27.85% faster**, `17.00s` saved) | PASS (`fd47462b...`) |
+| **`shared` 8-bit** (`288` `.gcda`) | `9.3600 → 7.5650` (**80.82%**, **23.73% faster**) | `27.099 → 33.541` (**123.78%**, **23.78% faster**) | `61.6350 → 48.7050` (**79.02%**, **20.98% less** CPU / **26.55% faster**, `12.93s` saved) | PASS (`be178d39...`) |
+| **`shared` 10-bit** (`288` `.gcda`) | `12.1300 → 9.7250` (**80.17%**, **24.73% faster**) | `20.881 → 26.117` (**125.07%**, **25.07% faster**) | `78.0650 → 61.4100` (**78.67%**, **21.33% less** CPU / **27.12% faster**, `16.66s` saved) | PASS (`fd47462b...`) |
 
 For the full 100% pipeline CPU breakdown (`SIGPROF`), per-symbol status, remaining AVX2 targets, and reverted experiments, see [OPTIMIZATION_STATUS.md](OPTIMIZATION_STATUS.md).
 
@@ -74,7 +74,7 @@ flowchart LR
 Current `HybridBin/SvtAv1EncApp --version`:
 
 ```text
-SVT-AV1 v4.3.1-g514d84a (release, hybrid h_v3.1)
+SVT-AV1 v4.3.1-ged4231e (release, hybrid h_v3.2)
 ```
 
 ### Recommended Performance Flags
@@ -170,17 +170,17 @@ All builds go through [`tools/hybrid_bench/build_hybrid.sh`](tools/hybrid_bench/
 
 | Flag / Setting | `OriginalBin/ffmpeg_builds` *(baseline)* | `HybridBin/` *(dev)* | `--dist` (`dist/*.tar.gz`) |
 | :--- | :---: | :---: | :---: |
-| **Source** | Clean `997cac9` | `HEAD` (`h_v3.1`) | `HEAD` (`h_vX.Y`) |
+| **Source** | Clean `997cac9` | `HEAD` (`h_v3.2`) | `HEAD` (`h_vX.Y`) |
 | **`CMAKE_BUILD_TYPE`** | `Release` (`-O3 -DNDEBUG`) | `Release` (`-O3 -DNDEBUG`) | `Release` (`-O3 -DNDEBUG`) |
 | **`SVT_AV1_LTO`** | `OFF` | `ON` | `ON` |
-| **`SVT_AV1_PGO`** | `OFF` | `OFF` *(via `--disable-pgo`)* | `ON` (`objective-1-fast`) |
+| **`SVT_AV1_PGO`** | `OFF` | `OFF` *(via `--disable-pgo`)* | `ON` (`objective-1-fast`, `10b P5 CRF 32/34/36`) |
 | **`NATIVE` (`-march=native`)** | `OFF` | `OFF` | `OFF` |
 | **`ENABLE_STACK_PROTECTOR`** | `ON` (`-fstack-protector-strong`) | `OFF` | `OFF` |
 | **`ENABLE_AVX512`** | `ON` | `ON` | `ON` |
 | **`SVT_AV1_VULKAN`** | *(not in upstream)* | `ON` | `ON` |
 | **`BUILD_SHARED_LIBS`** | `ON` *(for tooling)* | `ON` | `OFF` (`static`) + `ON` (`shared`) |
 | **`BUILD_APPS` / `BUILD_TESTING`** | `ON` / `OFF` | `ON` / `OFF` | `ON` / `OFF` |
-| **RPATH / `LIBDIR`** | `$ORIGIN` / `lib` | `$ORIGIN` / default | `CMAKE_SKIP_RPATH=ON` / `lib` |
+| **RPATH / `LIBDIR`** | `$ORIGIN` / `lib` | `$ORIGIN` / default | `CMAKE_SKIP_INSTALL_RPATH=ON` / `lib` |
 | **Extra env flags** | `FFmpeg-Builds` `linux64` flags (`-static-libgcc -static-libstdc++ -pipe -fPIC -DPIC -D_FORTIFY_SOURCE=2 -fstack-protector-strong -fstack-clash-protection -pthread -fvisibility=hidden -fno-semantic-interposition`, `-Wl,-z,relro,-z,now -lm`) | CMake defaults (`-mno-avx`, `-fno-stack-clash-protection`) | CMake defaults (`-mno-avx`, `-fno-stack-clash-protection`) |
 
 *(Legacy baselines kept under `OriginalBin/` for reference only: `lto_on_pgo_off`, `lto_off_pgo_off`, `lto_on_pgo_on` — built earlier with `NATIVE=ON, SP=ON`. For runtime encoder flags, see [CLI Reference](#cli-reference) above.)*
@@ -207,7 +207,7 @@ All builds go through [`tools/hybrid_bench/build_hybrid.sh`](tools/hybrid_bench/
 | :--- | :--- |
 | `--release` / `--debug` | Build type (`Release` default; outputs to `HybridBin/` or `HybridBin_Debug/`) |
 | `--inc` | Incremental rebuild in an existing configured build tree |
-| `--dist` | Build `svt-av1-hybrid-static.tar.gz` and `svt-av1-hybrid-shared.tar.gz` (`LTO=ON, PGO=ON, ENABLE_STACK_PROTECTOR=OFF, NATIVE=OFF, CMAKE_SKIP_RPATH=ON, CMAKE_INSTALL_LIBDIR=lib`) and run `verify_dist.sh --pre` / `--post` |
+| `--dist` | Build `svt-av1-hybrid-static.tar.gz` and `svt-av1-hybrid-shared.tar.gz` (`LTO=ON, PGO=ON, ENABLE_STACK_PROTECTOR=OFF, NATIVE=OFF, CMAKE_SKIP_INSTALL_RPATH=ON, CMAKE_INSTALL_LIBDIR=lib`) and run `verify_dist.sh --pre` / `--post` |
 | `--enable-lto` / `--disable-lto` | Toggle LTO (`ON` by default) |
 | `--enable-pgo` / `--disable-pgo` | Toggle PGO (`ON` by default; caches `objective-1-fast`) |
 | `--pgo-videos-dir <dir>` | Custom directory of `.y4m` clips for PGO training |
@@ -273,18 +273,24 @@ CRFS="10 24 32 34 36" ./tools/hybrid_bench/verify_bitexact.sh CLIP_H10S \
 
 ### 3. Interleaved 15W Benchmarks
 
-[`tools/hybrid_bench/bench_p5_1080p.sh`](tools/hybrid_bench/bench_p5_1080p.sh) alternates `base/hyb` and `hyb/base` each round under fan 3 + 15W TDP lock (`WARMUP=2, RUNS=4` default), applies outlier rerun/drop checks, verifies SHA-256 match, captures avg CPU MHz and max temperature, and appends rows to [`tools/hybrid_bench/results.tsv`](tools/hybrid_bench/results.tsv).
+[`tools/hybrid_bench/bench_p5_1080p.sh`](tools/hybrid_bench/bench_p5_1080p.sh) defaults to **10-bit** (`OUTPUT_DEPTH=10`, forwarding `--output-depth 10` to both sides; pass `OUTPUT_DEPTH=8` for 8-bit) and `WARMUP=1, RUNS=4`, alternates `base/hyb` and `hyb/base` each round under fan 3 + 15W TDP lock, applies outlier rerun/drop checks, verifies SHA-256 match, captures avg CPU MHz and max temperature, and appends rows to [`tools/hybrid_bench/results.tsv`](tools/hybrid_bench/results.tsv).
 
 Both baseline and hybrid sides can be overridden with a directory, executable file, or `.tar.gz` tarball: `BASE_DIR` / `BASE_BIN` / `BASE_TAR` and `HYB_DIR` / `HYB_BIN` / `HYB_TAR` (`BASE_DIR`/`HYB_DIR` also accept a direct executable path).
 
+| Comparison (`H_10s.y4m`, P5, CRF 34, 15W, 4 hybrid flags ON) | Warmup / Runs | Bit Depths |
+| :--- | :---: | :--- |
+| **`HybridBin` vs `OriginalBin/ffmpeg_builds`** | `1w 6r` | **10-bit** default *(8-bit only for 8-bit changes, regression check, `--dist`, or when requested)* |
+| **`dist/static` vs `OriginalBin/ffmpeg_builds`** | `1w 8r` | **10-bit and 8-bit** |
+| **`dist/shared` vs `OriginalBin/ffmpeg_builds`** | `1w 4r` | **10-bit only** |
+
 ```bash
-# Standard HybridBin vs OriginalBin/ffmpeg_builds
-WARMUP=1 RUNS=6 LABEL=h_v3.1_8b ./tools/hybrid_bench/bench_p5_1080p.sh CLIP_H10S \
+# Standard HybridBin vs OriginalBin/ffmpeg_builds (defaults to 10-bit, WARMUP=1; add OUTPUT_DEPTH=8 for 8-bit)
+RUNS=6 LABEL=h_v3.2_10b ./tools/hybrid_bench/bench_p5_1080p.sh CLIP_H10S \
   --enable-avx512-tx-opt 1 --enable-cfl-opt 1 --enable-optb-opt 1 --enable-intra-opt 1
 
 # Compare against an alternate baseline dir, binary, or tarball (and/or dist hybrid tar)
 BASE_DIR=OriginalBin/lto_on_pgo_off HYB_TAR=dist/svt-av1-hybrid-shared.tar.gz \
-  WARMUP=2 RUNS=10 NO_LOG=1 ./tools/hybrid_bench/bench_p5_1080p.sh CLIP_H10S \
+  RUNS=4 NO_LOG=1 ./tools/hybrid_bench/bench_p5_1080p.sh CLIP_H10S \
   --enable-avx512-tx-opt 1 --enable-cfl-opt 1 --enable-optb-opt 1 --enable-intra-opt 1
 ```
 

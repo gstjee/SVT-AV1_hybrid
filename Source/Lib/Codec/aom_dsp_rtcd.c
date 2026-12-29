@@ -607,7 +607,8 @@ void svt_aom_setup_rtcd_internal(EbCpuFlags flags) {
     SET_SSE2_SSSE3(svt_aom_sub_pixel_variance4x8, svt_aom_sub_pixel_variance4x8_c, svt_aom_sub_pixel_variance4x8_sse2, svt_aom_sub_pixel_variance4x8_ssse3);
     SET_SSE2_SSSE3_AVX2_AVX512(svt_aom_sub_pixel_variance64x128, svt_aom_sub_pixel_variance64x128_c, svt_aom_sub_pixel_variance64x128_sse2, svt_aom_sub_pixel_variance64x128_ssse3, svt_aom_sub_pixel_variance64x128_avx2, svt_aom_sub_pixel_variance64x128_avx512);
 #if EN_AVX512_SUPPORT
-    svt_aom_sub_pixel_variance_cross_half = svt_aom_sub_pixel_variance_cross_half_avx512;
+    if (flags & EB_CPU_FLAGS_AVX512F)
+        svt_aom_sub_pixel_variance_cross_half = svt_aom_sub_pixel_variance_cross_half_avx512;
 #endif
     SET_SSE2_SSSE3(svt_aom_sub_pixel_variance64x16, svt_aom_sub_pixel_variance64x16_c, svt_aom_sub_pixel_variance64x16_sse2, svt_aom_sub_pixel_variance64x16_ssse3);
     SET_SSE2_SSSE3_AVX2_AVX512(svt_aom_sub_pixel_variance64x32, svt_aom_sub_pixel_variance64x32_c, svt_aom_sub_pixel_variance64x32_sse2, svt_aom_sub_pixel_variance64x32_ssse3, svt_aom_sub_pixel_variance64x32_avx2, svt_aom_sub_pixel_variance64x32_avx512);

@@ -3415,6 +3415,10 @@ void svt_aom_full_loop_uv(PictureControlSet* pcs, ModeDecisionContext* ctx, Mode
 
                     txb_full_distortion[DIST_SSIM][1][DIST_CALC_PREDICTION] <<= 4;
                     txb_full_distortion[DIST_SSIM][1][DIST_CALC_RESIDUAL] <<= 4;
+                    cb_full_distortion[DIST_SSIM][DIST_CALC_RESIDUAL] +=
+                        txb_full_distortion[DIST_SSIM][1][DIST_CALC_RESIDUAL];
+                    cb_full_distortion[DIST_SSIM][DIST_CALC_PREDICTION] +=
+                        txb_full_distortion[DIST_SSIM][1][DIST_CALC_PREDICTION];
                 }
                 txb_full_distortion[DIST_SSD][1][DIST_CALC_PREDICTION] = spatial_full_dist_type_fun(
                     input_pic->u_buffer,
@@ -3491,9 +3495,6 @@ void svt_aom_full_loop_uv(PictureControlSet* pcs, ModeDecisionContext* ctx, Mode
                     txb_full_distortion[DIST_SSD][1][DIST_CALC_PREDICTION], chroma_shift);
             }
             cand_bf->u_has_coeff |= ((cand_bf->eob.u[txb_itr] != 0) << txb_itr);
-            cb_full_distortion[DIST_SSIM][DIST_CALC_RESIDUAL] += txb_full_distortion[DIST_SSIM][1][DIST_CALC_RESIDUAL];
-            cb_full_distortion[DIST_SSIM][DIST_CALC_PREDICTION] +=
-                txb_full_distortion[DIST_SSIM][1][DIST_CALC_PREDICTION];
 
             cb_full_distortion[DIST_SSD][DIST_CALC_RESIDUAL] += txb_full_distortion[DIST_SSD][1][DIST_CALC_RESIDUAL];
             cb_full_distortion[DIST_SSD][DIST_CALC_PREDICTION] +=
@@ -3615,6 +3616,10 @@ void svt_aom_full_loop_uv(PictureControlSet* pcs, ModeDecisionContext* ctx, Mode
 
                     txb_full_distortion[DIST_SSIM][2][DIST_CALC_PREDICTION] <<= 4;
                     txb_full_distortion[DIST_SSIM][2][DIST_CALC_RESIDUAL] <<= 4;
+                    cr_full_distortion[DIST_SSIM][DIST_CALC_RESIDUAL] +=
+                        txb_full_distortion[DIST_SSIM][2][DIST_CALC_RESIDUAL];
+                    cr_full_distortion[DIST_SSIM][DIST_CALC_PREDICTION] +=
+                        txb_full_distortion[DIST_SSIM][2][DIST_CALC_PREDICTION];
                 }
                 txb_full_distortion[DIST_SSD][2][DIST_CALC_PREDICTION] = spatial_full_dist_type_fun(
                     input_pic->v_buffer,
@@ -3691,9 +3696,6 @@ void svt_aom_full_loop_uv(PictureControlSet* pcs, ModeDecisionContext* ctx, Mode
                     txb_full_distortion[DIST_SSD][2][DIST_CALC_PREDICTION], chroma_shift);
             }
             cand_bf->v_has_coeff |= ((cand_bf->eob.v[txb_itr] != 0) << txb_itr);
-            cr_full_distortion[DIST_SSIM][DIST_CALC_RESIDUAL] += txb_full_distortion[DIST_SSIM][2][DIST_CALC_RESIDUAL];
-            cr_full_distortion[DIST_SSIM][DIST_CALC_PREDICTION] +=
-                txb_full_distortion[DIST_SSIM][2][DIST_CALC_PREDICTION];
 
             cr_full_distortion[DIST_SSD][DIST_CALC_RESIDUAL] += txb_full_distortion[DIST_SSD][2][DIST_CALC_RESIDUAL];
             cr_full_distortion[DIST_SSD][DIST_CALC_PREDICTION] +=

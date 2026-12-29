@@ -756,3 +756,58 @@ Overall takeaway: **`LTO=ON`** gives **2.7–3.8% faster** consistently across b
   - **10-bit:** wall `10.0100` to `10.0100s` (**100.00%**), user CPU `62.53` to `62.52s` (**99.98%**, **0.02% faster**, 4/6 rounds lower user CPU).
 
 *(Note: `dist/` tarballs were not rebuilt in this commit; still at `h_v3.0`.)*
+
+## 82. `h_v3.2` — Fix 5 Latent Bugs & Portability Issues, Refresh `dist/` & Benchmark vs `OriginalBin/ffmpeg_builds`
+
+### Changes
+1. **`Source/Lib/Codec/aom_dsp_rtcd.c`:** Guarded `svt_aom_sub_pixel_variance_cross_half = svt_aom_sub_pixel_variance_cross_half_avx512;` with `if (flags & EB_CPU_FLAGS_AVX512F)` to avoid `SIGILL` on non-AVX-512 CPUs under `NATIVE=OFF`.
+2. **`Source/Lib/Codec/common_dsp_rtcd.c`:** Moved `svt_av1_highbd_dr_prediction_z2 = svt_av1_highbd_dr_prediction_z2_avx512;` inside `#if CONFIG_ENABLE_HIGH_BIT_DEPTH`.
+3. **`Source/Lib/Codec/pic_operators.c`:** Fixed `svt_aom_pack_2d_pic()` passing `v_stride` / `v_stride_bit_inc` instead of `u_stride` / `u_stride_bit_inc` for the U plane.
+4. **`Source/Lib/Codec/full_loop.c`:** Moved `cb_full_distortion[DIST_SSIM]` and `cr_full_distortion[DIST_SSIM]` accumulation inside `if (ssim_level == SSIM_LVL_1 || ssim_level == SSIM_LVL_3)` so uninitialized `txb_full_distortion[DIST_SSIM]` is never read when `ssim_level == 0`.
+5. **`Source/Lib/Codec/src_ops_process.c`:** Removed dead `double tp0 = scs->static_config.vk_hybrid_stats ? 0.0 : 0.0;` and `(void)tp0;`.
+6. **`Source/API/EbSvtAv1Enc.h`:** Bumped `SVT_AV1_HYBRID_VERSION` to `"h_v3.2"`.
+7. **`Build/pgohelper.cmake` & `tools/hybrid_bench/build_hybrid.sh` (PGO fix + targeted `10b P5 CRF 32/34/36` training):**
+   - Root cause #1 (silent shared PGO skip): `-DCMAKE_SKIP_RPATH=ON` stripped build-tree RPATH from `Bin/Release/SvtAv1EncApp`, causing `PGOGenerateProfile` to load system `/lib64/libSvtAv1Enc.so.4` (`4.3.0`) instead of the PGO-instrumented `Bin/Release/libSvtAv1Enc.so.4` (`undefined symbol: __gcov_indirect_call`, `0` `.gcda`, `288` `-Wmissing-profile` warnings). Switched to `-DCMAKE_SKIP_INSTALL_RPATH=ON`, passed `LD_LIBRARY_PATH="$BIN_SRC_DIR"` to `RunPGO`, added a fail-fast `gcda_count == 0` guard in `build_hybrid.sh`, and checked `RESULT_VARIABLE` (plus empty video list) in `pgohelper.cmake`.
+   - Root cause #2 (8-bit-only / Preset 2 dilution): first tested balanced 8b+10b P2+P5 passes (resolved the 10-bit regression vs `PGO=OFF`), then compared head-to-head (`1w 6r`, 15W) against targeted `10b P5 CRF 32/34/36` with all 4 hybrid flags ON on `stefan_sif.y4m`. Dropping the Preset 2 passes (which accounted for ~82% of training time with hybrid flags OFF) beat balanced training on **both** depths (`12/12` user CPU wins: 10b user `61.9950 → 61.0300s`, `98.44%`, `1.56% less`; 8b user `49.1350 → 48.6050s`, `98.92%`, `1.08% less`). Adopted `10b P5 CRF 32/34/36` as the `pgohelper.cmake` profile.
+8. **Rebuilt `HybridBin/` (`LTO=ON, PGO=OFF, SP=OFF, NATIVE=OFF`, `1m 42s`) and `dist/svt-av1-hybrid-{static,shared}.tar.gz` (`LTO=ON, PGO=ON, SP=OFF, NATIVE=OFF, SKIP_INSTALL_RPATH=ON`, `7m 19s`, `30M` / `3.7M`; `static` `287` `.gcda` / `1` `-Wmissing-profile` for `vector.c`, `shared` `288` `.gcda` / `0` `-Wmissing-profile`).**
+
+### Verification
+- `verify_dist.sh --pre`: **5 passed, 0 failed** | `verify_dist.sh --post`: **9 passed, 0 failed** (static link smoke test PASS, zero `RPATH`/`RUNPATH` on installed `libSvtAv1Enc.so.4.3.1` and `SvtAv1EncApp`, both tarballs report `h_v3.2`).
+- **Bit-exact SHA-256 vs `OriginalBin/ffmpeg_builds` (`H_10s.y4m`, Preset 5, 4 hybrid flags ON):** **8/8 PASS** (8-bit & 10-bit across CRFs `24, 32, 34, 36`; CRF 34: 8b `be178d39abd6ba73...`, 10b `fd47462b023a6b38...`).
+- **Portability & targeted checks:** `--asm avx2` 30f smoke PASS (8b & 10b); `--tune 2` SSIM 30f bit-exact PASS (`25e3a43e99a9faae...`); `--enable-vk-hybrid 1 --enable-tpl-hybrid 1` 20f smoke PASS.
+
+### 15W Interleaved Benchmarks vs `OriginalBin/ffmpeg_builds` (`H_10s.y4m`, Preset 5, CRF 34, `WARMUP=1, RUNS=8`, 4 hybrid flags ON)
+- **`HybridBin/` (`LTO=ON, PGO=OFF, SP=OFF, NATIVE=OFF`):**
+  - **8-bit (`2330 → 2356 MHz`, `74.1 → 73.8°C`, Bit-exact: YES):**
+    - **Wall:** `9.5100 → 7.9150s` (**83.23%** of baseline, **20.15% faster**)
+    - **FPS:** `26.648 → 32.147` (**120.64%** of baseline, **20.64% faster**)
+    - **User CPU:** `61.6900 → 50.1750s` (**81.33%** of baseline, **18.67% less** / **22.95% faster**, **`11.52s` saved**)
+  - **10-bit (`2316 → 2304 MHz`, `74.0 → 74.0°C`, Bit-exact: YES):**
+    - **Wall:** `12.2700 → 10.0700s` (**82.07%** of baseline, **21.85% faster**)
+    - **FPS:** `20.625 → 25.198` (**122.17%** of baseline, **22.17% faster**)
+    - **User CPU:** `77.9700 → 63.0200s` (**80.83%** of baseline, **19.17% less** / **23.72% faster**, **`14.95s` saved**)
+- **`dist/svt-av1-hybrid-static.tar.gz` (`LTO=ON, PGO=ON, SP=OFF, NATIVE=OFF`, `287` `.gcda`, `10b P5 CRF 32/34/36`):**
+  - **8-bit (`2328 → 2300 MHz`, `73.5 → 73.6°C`, Bit-exact: YES; 1 hyb outlier rerun):**
+    - **Wall:** `9.3650 → 7.5150s` (**80.25%** of baseline, **24.62% faster**)
+    - **FPS:** `27.064 → 33.807` (**124.92%** of baseline, **24.92% faster**)
+    - **User CPU:** `61.3550 → 48.3100s` (**78.74%** of baseline, **21.26% less** / **27.00% faster**, **`13.05s` saved**)
+  - **10-bit (`2308 → 2302 MHz`, `74.0 → 73.8°C`, Bit-exact: YES):**
+    - **Wall:** `12.0750 → 9.6650s` (**80.04%** of baseline, **24.94% faster**)
+    - **FPS:** `20.988 → 26.267` (**125.15%** of baseline, **25.15% faster**)
+    - **User CPU:** `78.0450 → 61.0450s` (**78.22%** of baseline, **21.78% less** / **27.85% faster**, **`17.00s` saved**)
+- **`dist/svt-av1-hybrid-shared.tar.gz` (`LTO=ON, PGO=ON, SP=OFF, NATIVE=OFF`, `288` `.gcda`, `10b P5 CRF 32/34/36`):**
+  - **8-bit (`2322 → 2301 MHz`, `74.2 → 74.1°C`, Bit-exact: YES; 2 hyb outliers rerun):**
+    - **Wall:** `9.3600 → 7.5650s` (**80.82%** of baseline, **23.73% faster**)
+    - **FPS:** `27.099 → 33.541` (**123.78%** of baseline, **23.78% faster**)
+    - **User CPU:** `61.6350 → 48.7050s` (**79.02%** of baseline, **20.98% less** / **26.55% faster**, **`12.93s` saved**)
+  - **10-bit (`2303 → 2287 MHz`, `74.2 → 74.2°C`, Bit-exact: YES):**
+    - **Wall:** `12.1300 → 9.7250s` (**80.17%** of baseline, **24.73% faster**)
+    - **FPS:** `20.881 → 26.117` (**125.07%** of baseline, **25.07% faster**)
+    - **User CPU:** `78.0650 → 61.4100s` (**78.67%** of baseline, **21.33% less** / **27.12% faster**, **`16.66s` saved**)
+
+### Isolated PGO Gain: `HybridBin` (`PGO=OFF`) vs `dist/` (`PGO=ON`, `10b P5 CRF 32/34/36`, 4 hybrid flags ON on both, 15W, `WARMUP=1, RUNS=4`)
+- **`dist/static` 8-bit:** wall `7.7400 → 7.4600s` (**96.38%**, **3.75% faster**), user `50.1700 → 48.5450s` (**96.76%**, **3.24% less** / **3.35% faster**, `1.62s` saved, **4/4** rounds faster).
+- **`dist/static` 10-bit:** wall `9.8500 → 9.5950s` (**97.41%**, **2.66% faster**), user `63.1650 → 61.3200s` (**97.08%**, **2.92% less** / **3.01% faster**, `1.84s` saved, **4/4** rounds faster).
+- **`dist/shared` 8-bit:** wall `7.7050 → 7.5150s` (**97.53%**, **2.53% faster**), user `50.2300 → 48.8250s` (**97.20%**, **2.80% less** / **2.88% faster**, `1.40s` saved, **4/4** rounds faster).
+- **`dist/shared` 10-bit:** wall `9.8800 → 9.6900s` (**98.08%**, **1.96% faster**), user `63.1250 → 61.2200s` (**96.98%**, **3.02% less** / **3.11% faster**, `1.91s` saved, **4/4** rounds faster).
+*(Previously: 8-bit-only `dist/static` regressed 10-bit wall `9.7500 → 9.8850s` (`101.38%`, `0/4` wins); balanced 8b+10b P2+P5 recovered `1.48%` less 10b / `1.97%` less 8b user CPU on `static`; switching to `10b P5 CRF 32/34/36` improved further to `2.92%` less 10b / `3.24%` less 8b user CPU.)*

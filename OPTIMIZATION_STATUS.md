@@ -7,7 +7,7 @@
 
 > **Note on `% less` / `% more` in `Status`:** Computed directly from back-to-back 15W-locked `OriginalBin/lto_on_pgo_off` vs `HybridBin` (`h_v3.1`) `SIGPROF` sample counts (`8b`: `52,490 → 45,797`, **`12.8% less`**; `10b`: `66,854 → 57,722`, **`13.7% less`**). When code is split/inlined/renamed (e.g., `svt_av1_optimize_b` → `update_coeff_*`, or helpers inlined into `setup_ref_mv_list` / `Mode Decision` out of `Other / Misc`), individual symbols show `new/split` or `% more` while the parent total reflects the true net change.
 
-> **Headline 15W Benchmarks (`h_v3.1` & `dist/`):** See [README.md](README.md#performance-snapshot) and [IMPLEMENTATION_PLAN.md §81](IMPLEMENTATION_PLAN.md#81-h_v31--inline-svt_av1_mv_bit_cost-remaining-avx2-dispatch-gaps-packed-log_scale--0-quantize-and-md_encode_block-sort-cache).
+> **Headline 15W Benchmarks (`h_v3.2` `HybridBin` & `dist/` vs `OriginalBin/ffmpeg_builds`):** See [README.md](README.md#performance-snapshot) and [IMPLEMENTATION_PLAN.md §82](IMPLEMENTATION_PLAN.md#82-h_v32--fix-5-latent-bugs--portability-issues-refresh-dist--benchmark-vs-originalbinffmpeg_builds). *(Table 1 `SIGPROF` captures remain from `h_v3.1`.)*
 
 ---
 
@@ -391,7 +391,7 @@
 | Area / Target | Experiment | Measured Result | Why Reverted |
 | :--- | :--- | :--- | :--- |
 | Compiler flags (`CMakeLists.txt`) | Drop `-mno-avx` (`-march=native` full AVX/AVX-512/FMA on `CODEC`) | `T1a` vs `h_v2.27` (12W): `10.6900 → 10.8350s` (`101.36%`, `1.34% slower`); 15W check: `10.0050 → 10.1300s` | Gain came from `SP=OFF`, not dropping `-mno-avx` |
-| PGO training (`pgohelper.cmake`) | Train `h_v3.0` dist with all 4 hybrid flags | 10b user `63.05 → 63.02s` (`99.94%`); 8b user `50.50 → 50.41s` (`99.82%`) | Flat |
+| PGO training (`pgohelper.cmake`) | Train `h_v3.0` shared dist with all 4 hybrid flags | 10b user `63.05 → 63.02s` (`99.94%`); 8b user `50.50 → 50.41s` (`99.82%`) | Invalidated: `CMAKE_SKIP_RPATH=ON` silently skipped shared PGO (`0` `.gcda`); fixed in `h_v3.2` with `SKIP_INSTALL_RPATH=ON` + `10b P5 CRF 32/34/36` |
 | Transforms (`TX_16X16` IDCT) | Fused 32-bit AVX-512 `TX_16X16` `DCT_DCT` IDCT | `SIGPROF`: `~710 → 875` (`~123%`) | Slower than dav1d 16-bit `eob`-pruned AVX2 |
 | Transforms (`16x16_N4_sub_dct`) | `vpdpwssd` VNNI rewrite | `1,941 B / 0 spills → 2,058 B / 13 spills` | `rnd` register pressure; ~200 samples are cold loads |
 | Transforms (`TX_16X32` IDCT) | 16-bit `eob`-pruned `TX_16X32` `DCT_DCT` VNNI | `TX_16X32` itself only `10` samples (`0.017%`) | Hot PCs were shared NASM subroutines |

@@ -514,11 +514,11 @@ void svt_aom_pack_2d_pic(EbPictureBufferDesc* input_picture, uint16_t* packed[3]
                                input_picture->height);
 
     svt_aom_compressed_pack_sb(input_picture->u_buffer,
-                               input_picture->v_stride,
+                               input_picture->u_stride,
                                input_picture->u_buffer_bit_inc,
-                               input_picture->v_stride_bit_inc >> 2,
+                               input_picture->u_stride_bit_inc >> 2,
                                (uint16_t*)packed[1],
-                               input_picture->v_stride,
+                               input_picture->u_stride,
                                input_picture->width >> 1,
                                input_picture->height >> 1);
 

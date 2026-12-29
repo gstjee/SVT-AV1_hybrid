@@ -26,8 +26,8 @@ Env overrides:
   CRF=34          CRF value (default from clips.conf)
   KEYINT=""       Keyint override (empty = encoder default)
   FRAMES=""       Limit encoded frames
-  OUTPUT_DEPTH="" Forward --output-depth to both binaries
-  WARMUP=2        Warmup passes per side
+  OUTPUT_DEPTH=10 Forward --output-depth to both binaries (default: 10; set 8 for 8-bit)
+  WARMUP=1        Warmup passes per side
   RUNS=4          Timed interleaved rounds
   NO_LOG=0        Set to 1 to skip appending to results.tsv
   LABEL=<ver>     Label recorded in results.tsv (default: hybrid version string)
@@ -75,10 +75,10 @@ resolve_clip bench "$CLIP_ARG" CLIP
 PRESET="${PRESET:-$DEFAULT_PRESET}"
 CRF="${CRF:-$DEFAULT_CRF}"
 KEYINT="${KEYINT-$DEFAULT_KEYINT}"
-WARMUP="${WARMUP:-2}"
+WARMUP="${WARMUP:-1}"
 RUNS="${RUNS:-4}"
 FRAMES="${FRAMES:-}"
-OUTPUT_DEPTH="${OUTPUT_DEPTH:-}"
+OUTPUT_DEPTH="${OUTPUT_DEPTH-10}"
 
 COMMON_ARGS=(--preset "$PRESET" --crf "$CRF" --no-progress 1)
 if [[ -n "$KEYINT" ]]; then COMMON_ARGS+=(--keyint "$KEYINT"); fi
@@ -150,7 +150,7 @@ median_col() {
     }'
 }
 
-echo "[bench] Clip=$CLIP_NAME preset=$PRESET crf=$CRF keyint=$KEYINT_LOG warmup=$WARMUP runs=$RUNS interleaved=1 version=$LABEL flags='$FLAG_STR'"
+echo "[bench] Clip=$CLIP_NAME depth=${OUTPUT_DEPTH:-input} preset=$PRESET crf=$CRF keyint=$KEYINT_LOG warmup=$WARMUP runs=$RUNS interleaved=1 version=$LABEL flags='$FLAG_STR'"
 
 for ((w = 1; w <= WARMUP; w++)); do
     LD_LIBRARY_PATH="$BASE_DIR" "$BASE_EXE" "${COMMON_ARGS[@]}" -i "$CLIP" -b "$TMP_DIR/w_base.ivf" >/dev/null 2>&1

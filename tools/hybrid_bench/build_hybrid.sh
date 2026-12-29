@@ -34,7 +34,7 @@ Options:
   --debug                 Build Debug
   --inc                   Incremental rebuild using existing configured build tree
   --dist                  Build FFmpeg-compatible static + shared dist tarballs
-                          (LTO=ON, PGO=ON, SP=OFF, NATIVE=OFF, SKIP_RPATH=ON, CMAKE_INSTALL_LIBDIR=lib)
+                          (LTO=ON, PGO=ON, SP=OFF, NATIVE=OFF, SKIP_INSTALL_RPATH=ON, CMAKE_INSTALL_LIBDIR=lib)
   --enable-lto            Enable LTO (default)
   --disable-lto           Disable LTO
   --enable-pgo            Enable PGO (default; fetches & caches objective-1-fast)
@@ -125,7 +125,7 @@ if [[ "$DIST" -eq 1 ]]; then
     # Fail fast if packaging/LTO static-link preconditions are broken.
     "$SCRIPT_DIR/verify_dist.sh" --pre
 
-    # FFmpeg-compatible dist mode: build static + shared (LTO=ON, PGO=ON, SP=OFF, no RPATH)
+    # FFmpeg-compatible dist mode: build static + shared (LTO=ON, PGO=ON, SP=OFF, no install RPATH)
     DIST_WORK="$BUILD_DIR/dist_work"
     rm -rf "$DIST_WORK" "$OUT_BIN_DIR"
     mkdir -p "$DIST_WORK" "$OUT_BIN_DIR"
@@ -145,7 +145,7 @@ if [[ "$DIST" -eq 1 ]]; then
             pgo_cmake+=(-DSVT_AV1_PGO_CUSTOM_VIDEOS="$RESOLVED_PGO_VIDEOS")
         fi
 
-        echo "[build_hybrid] --dist building $kind ($BUILD_SUBDIR, LTO=ON, PGO=ON, SP=OFF, SKIP_RPATH=ON, -j$JOBS)..."
+        echo "[build_hybrid] --dist building $kind ($BUILD_SUBDIR, LTO=ON, PGO=ON, SP=OFF, SKIP_INSTALL_RPATH=ON, -j$JOBS)..."
         cmake -S "$REPO_ROOT" -B "$bdir" "${GEN_ARG[@]}" \
             -DCMAKE_C_COMPILER=gcc \
             -DCMAKE_CXX_COMPILER=g++ \
@@ -157,11 +157,20 @@ if [[ "$DIST" -eq 1 ]]; then
             "${pgo_cmake[@]}" \
             -DENABLE_STACK_PROTECTOR=OFF \
             -DNATIVE=OFF \
-            -DCMAKE_SKIP_RPATH=ON \
+            -DCMAKE_SKIP_INSTALL_RPATH=ON \
             -DCMAKE_INSTALL_LIBDIR=lib \
             -DCMAKE_INSTALL_PREFIX="$prefix"
 
-        cmake --build "$bdir" --target RunPGO --parallel "$JOBS"
+        LD_LIBRARY_PATH="$BIN_SRC_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+            cmake --build "$bdir" --target RunPGO --parallel "$JOBS"
+
+        local gcda_count
+        gcda_count="$(find "$bdir" -name '*.gcda' | wc -l)"
+        echo "[build_hybrid] --dist $kind PGO profile files (.gcda): $gcda_count"
+        if [[ "$gcda_count" -eq 0 ]]; then
+            echo "[build_hybrid] ERROR: no .gcda files generated for --dist $kind; aborting!" >&2
+            exit 1
+        fi
 
         if [[ "$PGO_NEEDS_CACHE_SAVE" -eq 1 && -d "$bdir/objective-1-fast" ]]; then
             mkdir -p "$PGO_CACHE_DIR"
