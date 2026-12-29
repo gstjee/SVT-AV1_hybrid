@@ -901,6 +901,7 @@ RTCD_EXTERN void (*apply_filtering_central_highbd)(struct MeContext *me_ctx, EbP
 #endif
 void svt_aom_downsample_2d_sse4_1(uint8_t *input_samples, uint32_t input_stride, uint32_t input_area_width, uint32_t input_area_height, uint8_t *decim_samples, uint32_t decim_stride, uint32_t decim_step);
 void svt_aom_downsample_2d_avx2(uint8_t *input_samples, uint32_t input_stride, uint32_t input_area_width, uint32_t input_area_height, uint8_t *decim_samples, uint32_t decim_stride, uint32_t decim_step);
+void svt_aom_downsample_2d_avx512(uint8_t *input_samples, uint32_t input_stride, uint32_t input_area_width, uint32_t input_area_height, uint8_t *decim_samples, uint32_t decim_stride, uint32_t decim_step);
 RTCD_EXTERN void (*downsample_2d)(uint8_t *input_samples, uint32_t input_stride, uint32_t input_area_width, uint32_t input_area_height, uint8_t *decim_samples, uint32_t decim_stride, uint32_t decim_step);
 RTCD_EXTERN void(*svt_ext_sad_calculation_8x8_16x16)(uint8_t *src, uint32_t src_stride, uint8_t *ref, uint32_t ref_stride, uint32_t *p_best_sad_8x8, uint32_t *p_best_sad_16x16, uint32_t *p_best_mv8x8, uint32_t *p_best_mv16x16, uint32_t mv, uint32_t *p_sad16x16, bool sub_sad);
 void svt_ext_sad_calculation_8x8_16x16_c(uint8_t *src, uint32_t src_stride, uint8_t *ref,
@@ -1644,7 +1645,9 @@ void svt_lbd_fwd_txfm2d_16x16_dct_avx2(int16_t *input, int32_t *output, uint32_t
 void svt_lbd_fwd_txfm2d_32x32_dct_avx2(int16_t *input, int32_t *output, uint32_t stride);
 void svt_lbd_fwd_txfm2d_32x32_dct_avx512(int16_t *input, int32_t *output, uint32_t stride);
 void svt_lbd_fwd_txfm2d_16x32_dct_avx2(int16_t *input, int32_t *output, uint32_t stride);
+void svt_lbd_fwd_txfm2d_16x32_dct_avx512(int16_t *input, int32_t *output, uint32_t stride);
 void svt_lbd_fwd_txfm2d_32x16_dct_avx2(int16_t *input, int32_t *output, uint32_t stride);
+void svt_lbd_fwd_txfm2d_32x16_dct_avx512(int16_t *input, int32_t *output, uint32_t stride);
 
 void svt_av1_fwd_txfm2d_8x8_avx2(int16_t *input, int32_t *output, uint32_t input_stride, TxType transform_type, uint8_t  bit_depth);
 
@@ -2292,6 +2295,10 @@ unsigned int svt_aom_variance128x64_avx2(const uint8_t *src_ptr, int source_stri
 unsigned int svt_aom_variance128x128_avx2(const uint8_t *src_ptr, int source_stride, const uint8_t *ref_ptr, int ref_stride, unsigned int *sse);
 
 unsigned int svt_aom_variance16x16_avx512(const uint8_t *src_ptr, int source_stride, const uint8_t *ref_ptr, int ref_stride, unsigned int *sse);
+
+unsigned int svt_aom_variance16x32_avx512(const uint8_t *src_ptr, int source_stride, const uint8_t *ref_ptr, int ref_stride, unsigned int *sse);
+
+unsigned int svt_aom_variance16x64_avx512(const uint8_t *src_ptr, int source_stride, const uint8_t *ref_ptr, int ref_stride, unsigned int *sse);
 
 unsigned int svt_aom_variance32x8_avx512(const uint8_t *src_ptr, int source_stride, const uint8_t *ref_ptr, int ref_stride, unsigned int *sse);
 

@@ -587,6 +587,34 @@ static INLINE void quantize_b_32_packed(const __m512i* qs16, __m128i shift16, __
     }
 }
 
+// 32-wide packed kernel for log_scale > 0 (32x32 / 64x64): uses full unsigned 16x16->32
+// product (mullo + mulhi_epu16) before shifting right by log_scale so |q|*dequant never
+// overflows int16, and skips 32 zero coeffs per branch.
+static INLINE void quantize_b_32_packed_ls(const __m512i* qs16, __m128i shift16, __m128i ls16, __m128i inv_ls16,
+                                           __m512i cpk, const int16_t* iscan_ptr, __m512i iscan_perm, TranLow* qcoeff,
+                                           TranLow* dqcoeff, __m512i* eob16) {
+    const __m512i   abs  = _mm512_abs_epi16(cpk);
+    const __mmask32 keep = _mm512_cmpge_epi16_mask(abs, qs16[0]);
+
+    if (EB_UNLIKELY(keep)) {
+        __m512i q     = _mm512_adds_epi16(abs, qs16[1]);
+        q             = _mm512_add_epi16(q, _mm512_mulhi_epi16(q, qs16[2]));
+        q             = _mm512_sra_epi16(q, shift16);
+        q             = _mm512_maskz_mov_epi16(keep, q);
+        __m512i dq_lo = _mm512_mullo_epi16(q, qs16[3]);
+        __m512i dq_hi = _mm512_mulhi_epu16(q, qs16[3]);
+        __m512i dq    = _mm512_or_si512(_mm512_srl_epi16(dq_lo, ls16), _mm512_sll_epi16(dq_hi, inv_ls16));
+        q             = mm512_sign_epi16(q, cpk);
+        dq            = mm512_sign_epi16(dq, cpk);
+        store_quan_32_packed(q, qcoeff);
+        store_quan_32_packed(dq, dqcoeff);
+        update_eob_32_packed(dq, iscan_ptr, iscan_perm, eob16);
+    } else {
+        write_zero_32(qcoeff);
+        write_zero_32(dqcoeff);
+    }
+}
+
 void svt_aom_quantize_b_avx512(const TranLow* coeff_ptr, intptr_t n_coeffs, const int16_t* zbin_ptr,
                                const int16_t* round_ptr, const int16_t* quant_ptr, const int16_t* quant_shift_ptr,
                                TranLow* qcoeff_ptr, TranLow* dqcoeff_ptr, const int16_t* dequant_ptr, uint16_t* eob_ptr,
@@ -617,30 +645,62 @@ void svt_aom_quantize_b_avx512(const TranLow* coeff_ptr, intptr_t n_coeffs, cons
     uint16_t eob_out = 0;
     if (n_coeffs > 0) {
         update_qb_qp32_512(qp);
-        if (log_scale == 0 && n_coeffs >= 32) {
-            const __m512i qs16[4] = {
-                _mm512_set1_epi16(zbin_ptr[1]),
-                _mm512_set1_epi16(round_ptr[1]),
-                _mm512_set1_epi16(quant_ptr[1]),
-                _mm512_set1_epi16(dequant_ptr[1]),
-            };
-            const __m128i shift16    = _mm_cvtsi32_si128(16 - (int)svt_ctz((unsigned)(uint16_t)quant_shift_ptr[1]));
+        if (n_coeffs >= 32) {
             const __m512i iscan_perm = _mm512_setr_epi64(0, 4, 1, 5, 2, 6, 3, 7);
             __m512i       eob16      = _mm512_setzero_si512();
-            while (n_coeffs >= 32) {
-                quantize_b_32_packed(qs16,
-                                     shift16,
-                                     read_coeff_32_packed(coeff_ptr),
-                                     iscan,
-                                     iscan_perm,
-                                     qcoeff_ptr,
-                                     dqcoeff_ptr,
-                                     &eob16);
-                coeff_ptr += 32;
-                qcoeff_ptr += 32;
-                dqcoeff_ptr += 32;
-                iscan += 32;
-                n_coeffs -= 32;
+            if (log_scale == 0) {
+                const __m512i qs16[4] = {
+                    _mm512_set1_epi16(zbin_ptr[1]),
+                    _mm512_set1_epi16(round_ptr[1]),
+                    _mm512_set1_epi16(quant_ptr[1]),
+                    _mm512_set1_epi16(dequant_ptr[1]),
+                };
+                const __m128i shift16 = _mm_cvtsi32_si128(16 - (int)svt_ctz((unsigned)(uint16_t)quant_shift_ptr[1]));
+                while (n_coeffs >= 32) {
+                    quantize_b_32_packed(qs16,
+                                         shift16,
+                                         read_coeff_32_packed(coeff_ptr),
+                                         iscan,
+                                         iscan_perm,
+                                         qcoeff_ptr,
+                                         dqcoeff_ptr,
+                                         &eob16);
+                    coeff_ptr += 32;
+                    qcoeff_ptr += 32;
+                    dqcoeff_ptr += 32;
+                    iscan += 32;
+                    n_coeffs -= 32;
+                }
+            } else if (log_scale > 0 && log_scale < 16) {
+                const int16_t zb1 = (int16_t)(((uint16_t)zbin_ptr[1] + (uint16_t)log_scale) >> log_scale);
+                const int16_t rd1 = (int16_t)(((uint16_t)round_ptr[1] + (uint16_t)log_scale) >> log_scale);
+                const __m512i qs16[4] = {
+                    _mm512_set1_epi16(zb1),
+                    _mm512_set1_epi16(rd1),
+                    _mm512_set1_epi16(quant_ptr[1]),
+                    _mm512_set1_epi16(dequant_ptr[1]),
+                };
+                const __m128i shift16  = _mm_cvtsi32_si128(
+                    16 - log_scale - (int)svt_ctz((unsigned)(uint16_t)quant_shift_ptr[1]));
+                const __m128i ls16     = _mm_cvtsi32_si128(log_scale);
+                const __m128i inv_ls16 = _mm_cvtsi32_si128(16 - log_scale);
+                while (n_coeffs >= 32) {
+                    quantize_b_32_packed_ls(qs16,
+                                            shift16,
+                                            ls16,
+                                            inv_ls16,
+                                            read_coeff_32_packed(coeff_ptr),
+                                            iscan,
+                                            iscan_perm,
+                                            qcoeff_ptr,
+                                            dqcoeff_ptr,
+                                            &eob16);
+                    coeff_ptr += 32;
+                    qcoeff_ptr += 32;
+                    dqcoeff_ptr += 32;
+                    iscan += 32;
+                    n_coeffs -= 32;
+                }
             }
             eob_out = quant_gather_eob_512(eob16);
         }

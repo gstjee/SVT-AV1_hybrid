@@ -2005,7 +2005,7 @@ static const fwd_transform_1d_avx512 row_fwdtxfm_16x32_arr[TX_TYPES] = {
 /* call this function only for DCT_DCT, IDTX */
 void svt_av1_fwd_txfm2d_16x32_avx512(int16_t* input, int32_t* output, uint32_t stride, TxType tx_type, uint8_t bd) {
     if (bd == EB_EIGHT_BIT && tx_type == DCT_DCT) {
-        svt_lbd_fwd_txfm2d_16x32_dct_avx2(input, output, stride);
+        svt_lbd_fwd_txfm2d_16x32_dct_avx512(input, output, stride);
         return;
     }
     __m512i                       in[32];
@@ -2041,7 +2041,7 @@ void svt_av1_fwd_txfm2d_16x32_avx512(int16_t* input, int32_t* output, uint32_t s
 /* call this function only for DCT_DCT, IDTX */
 void svt_av1_fwd_txfm2d_32x16_avx512(int16_t* input, int32_t* output, uint32_t stride, TxType tx_type, uint8_t bd) {
     if (bd == EB_EIGHT_BIT && tx_type == DCT_DCT) {
-        svt_lbd_fwd_txfm2d_32x16_dct_avx2(input, output, stride);
+        svt_lbd_fwd_txfm2d_32x16_dct_avx512(input, output, stride);
         return;
     }
     __m512i                       in[32];

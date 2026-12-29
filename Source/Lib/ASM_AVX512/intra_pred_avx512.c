@@ -232,6 +232,74 @@ static void dr_prediction_z2_small_avx512(int32_t H, int32_t W, uint8_t* dst, pt
     }
 }
 
+// W in {4, 8} with upsample_above/upsample_left enabled (mirrors highbd_dr_prediction_z2_small_up_avx512).
+static void dr_prediction_z2_small_up_avx512(int32_t H, int32_t W, uint8_t* dst, ptrdiff_t stride, const uint8_t* above,
+                                             const uint8_t* left, int32_t ua, int32_t ul, int32_t dx, int32_t dy) {
+    const int32_t   min_x = -(1 << ua);
+    const int32_t   min_y = -(1 << ul);
+    const int32_t   l_cnt = H << ul;
+    const __mmask64 hmask = l_cnt >= 64 ? ~(__mmask64)0 : (((__mmask64)1 << l_cnt) - 1);
+    const __m512i   l0b   = _mm512_maskz_loadu_epi8(hmask, left + min_y);
+    const __m512i   l1b   = _mm512_maskz_loadu_epi8(hmask, left + min_y + 1);
+    const __m512i   l0_lo = _mm512_cvtepu8_epi16(_mm512_castsi512_si256(l0b));
+    const __m512i   l0_hi = _mm512_cvtepu8_epi16(_mm512_extracti64x4_epi64(l0b, 1));
+    const __m512i   l1_lo = _mm512_cvtepu8_epi16(_mm512_castsi512_si256(l1b));
+    const __m512i   l1_hi = _mm512_cvtepu8_epi16(_mm512_extracti64x4_epi64(l1b, 1));
+    const int32_t   a_cnt = (W << ua) + (1 << ua);
+    const __mmask32 amask = (__mmask32)((1u << a_cnt) - 1u);
+    const __m256i   a0b   = _mm256_maskz_loadu_epi8(amask, above + min_x);
+    const __m256i   a1b   = _mm256_maskz_loadu_epi8(amask, above + min_x + 1);
+    const __m512i   a0t   = _mm512_cvtepu8_epi16(a0b);
+    const __m512i   a1t   = _mm512_cvtepu8_epi16(a1b);
+    const __m512i   dy512 = _mm512_set1_epi16((int16_t)dy);
+    const int       log2w = W == 4 ? 2 : 3;
+    const int       rows  = 32 >> log2w;
+    const __m512i   lane  = _mm512_cvtepu8_epi16(_mm256_setr_epi8(
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+        16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31));
+    const __m512i   col    = _mm512_and_si512(lane, _mm512_set1_epi16((int16_t)(W - 1)));
+    const __m512i   col_ua = ua ? _mm512_slli_epi16(col, 1) : col;
+    const __m512i   colp1  = _mm512_add_epi16(col, _mm512_set1_epi16(1));
+    const __m512i   row6o  = _mm512_slli_epi16(_mm512_srli_epi16(lane, log2w), 6);
+    const int32_t   fbx    = 6 - ua;
+    const __m512i   c3f    = _mm512_set1_epi16(0x3f);
+    const __m512i   off_y  = _mm512_set1_epi16((int16_t)(-min_y));
+
+    for (int32_t r = 0; r < H; r += rows) {
+        __m512i bx = _mm512_setzero_si512(), sh = _mm512_setzero_si512();
+        for (int i = 0; i < rows; i++) {
+            const int32_t   x = -(r + i + 1) * dx;
+            const __mmask32 m = (__mmask32)((((uint64_t)1 << W) - 1) << (i * W));
+            bx                = _mm512_mask_set1_epi16(bx, m, (int16_t)((x >> fbx) - min_x));
+            sh                = _mm512_mask_set1_epi16(sh, m, (int16_t)(((x << ua) & 0x3f) >> 1));
+        }
+        const __m512i   idx = _mm512_add_epi16(bx, col_ua);
+        const __mmask32 lm  = _mm512_cmplt_epi16_mask(idx, _mm512_setzero_si512());
+        __m512i res = z2_interp_avx512(_mm512_permutexvar_epi16(idx, a0t), _mm512_permutexvar_epi16(idx, a1t), sh);
+        if (lm) {
+            const __m512i row6 = _mm512_add_epi16(_mm512_set1_epi16((int16_t)(r << 6)), row6o);
+            const __m512i y_c  = _mm512_sub_epi16(row6, _mm512_mullo_epi16(colp1, dy512));
+            const __m512i lidx = _mm512_add_epi16(ul ? _mm512_srai_epi16(y_c, 5) : _mm512_srai_epi16(y_c, 6), off_y);
+            const __m512i lsh  = _mm512_srli_epi16(_mm512_and_si512(ul ? _mm512_slli_epi16(y_c, 1) : y_c, c3f), 1);
+            const __m512i a0   = _mm512_permutex2var_epi16(l0_lo, lidx, l0_hi);
+            const __m512i a1   = _mm512_permutex2var_epi16(l1_lo, lidx, l1_hi);
+            res                = _mm512_mask_blend_epi16(lm, res, z2_interp_avx512(a0, a1, lsh));
+        }
+        DECLARE_ALIGNED(32, uint8_t, buf[32]);
+        _mm256_store_si256((__m256i*)buf, _mm512_cvtepi16_epi8(res));
+        const int n = H - r < rows ? H - r : rows;
+        if (W == 4) {
+            for (int i = 0; i < n; i++) {
+                memcpy(dst + (r + i) * stride, buf + i * 4, 4);
+            }
+        } else {
+            for (int i = 0; i < n; i++) {
+                memcpy(dst + (r + i) * stride, buf + i * 8, 8);
+            }
+        }
+    }
+}
+
 // Directional prediction, zone 2: 90 < angle < 180
 void svt_av1_dr_prediction_z2_avx512(uint8_t* dst, ptrdiff_t stride, int32_t bw, int32_t bh, const uint8_t* above,
                                      const uint8_t* left, int32_t upsample_above, int32_t upsample_left, int32_t dx,
@@ -240,7 +308,12 @@ void svt_av1_dr_prediction_z2_avx512(uint8_t* dst, ptrdiff_t stride, int32_t bw,
     assert(dy > 0);
     if (bw < 16) {
         if (upsample_above || upsample_left) {
-            svt_av1_dr_prediction_z2_avx2(dst, stride, bw, bh, above, left, upsample_above, upsample_left, dx, dy);
+            if (upsample_left && bh > 32) {
+                svt_av1_dr_prediction_z2_avx2(dst, stride, bw, bh, above, left, upsample_above, upsample_left, dx, dy);
+            } else {
+                dr_prediction_z2_small_up_avx512(
+                    bh, bw, dst, stride, above, left, upsample_above ? 1 : 0, upsample_left ? 1 : 0, dx, dy);
+            }
         } else {
             dr_prediction_z2_small_avx512(bh, bw, dst, stride, above, left, dx, dy);
         }

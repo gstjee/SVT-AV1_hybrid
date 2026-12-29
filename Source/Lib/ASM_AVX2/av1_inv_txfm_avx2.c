@@ -2909,6 +2909,13 @@ static INLINE bool dav1d_inv_txfm_dc_only_dct_avx2(const TranLow dc_in, uint8_t*
     return true;
 }
 
+// Keep the 8 KB dqcoeff_16[MAX_TX_SQUARE] buffer and row-copy work out of the
+// fast-path entry frame so DC-only and TX_16X16 DCT_DCT AVX-512 calls skip the
+// 8 KB stack allocation and 32-byte dynamic realignment.
+static __attribute__((noinline)) void dav1d_inv_txfm_add_body_avx2(const TranLow* dqcoeff, uint8_t* dst_r,
+                                                                   int32_t stride_r, uint8_t* dst_w, int32_t stride_w,
+                                                                   const TxfmParam* txfm_param);
+
 void svt_dav1d_inv_txfm_add_avx2(const TranLow* dqcoeff, uint8_t* dst_r, int32_t stride_r, uint8_t* dst_w,
                                  int32_t stride_w, const TxfmParam* txfm_param) {
     if (txfm_param->lossless) {
@@ -2933,53 +2940,119 @@ void svt_dav1d_inv_txfm_add_avx2(const TranLow* dqcoeff, uint8_t* dst_r, int32_t
         }
     }
 #endif
+    dav1d_inv_txfm_add_body_avx2(dqcoeff, dst_r, stride_r, dst_w, stride_w, txfm_param);
+}
+
+static __attribute__((noinline)) void dav1d_inv_txfm_add_body_avx2(const TranLow* dqcoeff, uint8_t* dst_r,
+                                                                   int32_t stride_r, uint8_t* dst_w, int32_t stride_w,
+                                                                   const TxfmParam* txfm_param) {
+    const TxSize tx_size = txfm_param->tx_size;
     DECLARE_ALIGNED(32, int16_t, dqcoeff_16[MAX_TX_SQUARE]);
 
     if (dst_r != dst_w) {
-        switch (txfm_param->tx_size) {
+        const int32_t h = tx_size_high[tx_size];
+        switch (tx_size) {
         case TX_4X4:
         case TX_4X8:
-        case TX_4X16:
-            for (int32_t i = 0; i < tx_size_high[tx_size]; i++) {
-                ((uint32_t*)(dst_w + i * stride_w))[0] = ((uint32_t*)(dst_r + i * stride_r))[0];
+        case TX_4X16: {
+            const uint8_t* sr = dst_r;
+            uint8_t*       sw = dst_w;
+            for (int32_t i = 0; i < h; i += 4) {
+                *(uint32_t*)sw = *(const uint32_t*)sr;
+                sr += stride_r; sw += stride_w;
+                *(uint32_t*)sw = *(const uint32_t*)sr;
+                sr += stride_r; sw += stride_w;
+                *(uint32_t*)sw = *(const uint32_t*)sr;
+                sr += stride_r; sw += stride_w;
+                *(uint32_t*)sw = *(const uint32_t*)sr;
+                sr += stride_r; sw += stride_w;
             }
             break;
+        }
         case TX_8X4:
         case TX_8X8:
         case TX_8X16:
-        case TX_8X32:
-            for (int32_t i = 0; i < tx_size_high[tx_size]; i++) {
-                ((uint64_t*)(dst_w + i * stride_w))[0] = ((uint64_t*)(dst_r + i * stride_r))[0];
+        case TX_8X32: {
+            const uint8_t* sr = dst_r;
+            uint8_t*       sw = dst_w;
+            for (int32_t i = 0; i < h; i += 4) {
+                *(uint64_t*)sw = *(const uint64_t*)sr;
+                sr += stride_r; sw += stride_w;
+                *(uint64_t*)sw = *(const uint64_t*)sr;
+                sr += stride_r; sw += stride_w;
+                *(uint64_t*)sw = *(const uint64_t*)sr;
+                sr += stride_r; sw += stride_w;
+                *(uint64_t*)sw = *(const uint64_t*)sr;
+                sr += stride_r; sw += stride_w;
             }
             break;
+        }
         case TX_16X4:
         case TX_16X8:
         case TX_16X16:
         case TX_16X32:
-        case TX_16X64:
-            for (int32_t i = 0; i < tx_size_high[tx_size]; i++) {
-                _mm_storeu_si128((__m128i*)(dst_w + i * stride_w), _mm_loadu_si128((__m128i*)(dst_r + i * stride_r)));
+        case TX_16X64: {
+            const uint8_t* sr = dst_r;
+            uint8_t*       sw = dst_w;
+            for (int32_t i = 0; i < h; i += 4) {
+                const __m128i r0 = _mm_loadu_si128((const __m128i*)sr);
+                sr += stride_r;
+                const __m128i r1 = _mm_loadu_si128((const __m128i*)sr);
+                sr += stride_r;
+                const __m128i r2 = _mm_loadu_si128((const __m128i*)sr);
+                sr += stride_r;
+                const __m128i r3 = _mm_loadu_si128((const __m128i*)sr);
+                sr += stride_r;
+                _mm_storeu_si128((__m128i*)sw, r0); sw += stride_w;
+                _mm_storeu_si128((__m128i*)sw, r1); sw += stride_w;
+                _mm_storeu_si128((__m128i*)sw, r2); sw += stride_w;
+                _mm_storeu_si128((__m128i*)sw, r3); sw += stride_w;
             }
             break;
+        }
         case TX_32X8:
         case TX_32X16:
         case TX_32X32:
-        case TX_32X64:
-            for (int32_t i = 0; i < tx_size_high[tx_size]; i++) {
-                _mm256_storeu_si256((__m256i*)(dst_w + i * stride_w),
-                                    _mm256_loadu_si256((__m256i*)(dst_r + i * stride_r)));
+        case TX_32X64: {
+            const uint8_t* sr = dst_r;
+            uint8_t*       sw = dst_w;
+            for (int32_t i = 0; i < h; i += 4) {
+                const __m256i r0 = _mm256_loadu_si256((const __m256i*)sr);
+                sr += stride_r;
+                const __m256i r1 = _mm256_loadu_si256((const __m256i*)sr);
+                sr += stride_r;
+                const __m256i r2 = _mm256_loadu_si256((const __m256i*)sr);
+                sr += stride_r;
+                const __m256i r3 = _mm256_loadu_si256((const __m256i*)sr);
+                sr += stride_r;
+                _mm256_storeu_si256((__m256i*)sw, r0); sw += stride_w;
+                _mm256_storeu_si256((__m256i*)sw, r1); sw += stride_w;
+                _mm256_storeu_si256((__m256i*)sw, r2); sw += stride_w;
+                _mm256_storeu_si256((__m256i*)sw, r3); sw += stride_w;
             }
             break;
+        }
         case TX_64X16:
         case TX_64X32:
-        case TX_64X64:
-            for (int32_t i = 0; i < tx_size_high[tx_size]; i++) {
-                _mm256_storeu_si256((__m256i*)(dst_w + i * stride_w),
-                                    _mm256_loadu_si256((__m256i*)(dst_r + i * stride_r)));
-                _mm256_storeu_si256((__m256i*)(dst_w + i * stride_w + 32),
-                                    _mm256_loadu_si256((__m256i*)(dst_r + i * stride_r + 32)));
+        case TX_64X64: {
+            const uint8_t* sr = dst_r;
+            uint8_t*       sw = dst_w;
+            for (int32_t i = 0; i < h; i += 2) {
+                const __m256i a0 = _mm256_loadu_si256((const __m256i*)sr);
+                const __m256i a1 = _mm256_loadu_si256((const __m256i*)(sr + 32));
+                sr += stride_r;
+                const __m256i b0 = _mm256_loadu_si256((const __m256i*)sr);
+                const __m256i b1 = _mm256_loadu_si256((const __m256i*)(sr + 32));
+                sr += stride_r;
+                _mm256_storeu_si256((__m256i*)sw, a0);
+                _mm256_storeu_si256((__m256i*)(sw + 32), a1);
+                sw += stride_w;
+                _mm256_storeu_si256((__m256i*)sw, b0);
+                _mm256_storeu_si256((__m256i*)(sw + 32), b1);
+                sw += stride_w;
             }
             break;
+        }
         default:
             assert(0);
         }

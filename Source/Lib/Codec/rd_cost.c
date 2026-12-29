@@ -54,19 +54,6 @@ int32_t svt_av1_mv_bit_cost_light(const Mv mv, const Mv ref) {
     return mv_rate;
 }
 
-int32_t svt_av1_mv_bit_cost(const Mv mv, const Mv ref, const int32_t* mvjcost, const int32_t* const mvcost[2],
-                            int32_t weight) {
-    // Restrict the size of the MV diff to be within the max AV1 range.  If the MV diff
-    // is outside this range, the diff will index beyond the cost array, causing a seg fault.
-    // Both the MVs and the MV diffs should be within the allowable range for accessing the MV cost
-    // infrastructure.
-    const int16_t x         = MIN(MAX(mv.x - ref.x, MV_LOW), MV_UPP);
-    const int16_t y         = MIN(MAX(mv.y - ref.y, MV_LOW), MV_UPP);
-    Mv            temp_diff = {{x, y}};
-
-    return ROUND_POWER_OF_TWO(svt_mv_cost(temp_diff, mvjcost, mvcost) * weight, 7);
-}
-
 /////////////////////////////COEFFICIENT CALCULATION //////////////////////////////////////////////
 static INLINE int32_t get_golomb_cost(int32_t abs_qc) {
     if (abs_qc >= 1 + NUM_BASE_LEVELS + COEFF_BASE_RANGE) {

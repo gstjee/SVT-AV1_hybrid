@@ -2813,6 +2813,62 @@ Overall takeaway: **`LTO=ON`** gives **2.7–3.8% faster** consistently across b
   - **FPS:** `29.038 → 32.325` (**111.32%** of baseline, **11.32% faster**)
   - **User CPU:** `56.88 → 50.47s` (**88.73%** of baseline, **12.70% faster**, **`6.41s` saved**)
 
+## 81. h_v3.1 — Inline `svt_av1_mv_bit_cost`, Remaining AVX2 Dispatch Gaps, Packed `log_scale > 0` Quantize, and `md_encode_block` Sort Cache
+
+### Root Causes & Audits
+- **Regression #1 (`svt_av1_mv_bit_cost`):** In `h_v2.33`, `svt_av1_mv_bit_cost` was inlined into callers. In `h_v3.0`, it became an out-of-line `175 B` function (`150` samples / `0.33%` on 8-bit, `172` samples / `0.29%` on 10-bit) clamping MV diffs via `MIN(MAX(...))` and calling `svt_mv_cost()`, which clamped a second time.
+- **Regression #2 (`md_encode_block` & `setup_ref_mv_list`):**
+  - `md_encode_block`'s class counting sort (`product_coding_loop.c`) strided `168` bytes (`0xa8`) across `ctx->fast_cand_array[i].cand_class` twice (counting pass + scatter pass).
+  - `setup_ref_mv_list` hot PCs (`0x33586` `INVALID_MV` check on `tpl_mvs`, `0x34d40` 12-byte stack linear scan, `0x34d60` MV scaling) remain memory-latency bound; no low-risk structural change was kept in `h_v3.1`.
+- **Regression #3 (`svt_aom_full_loop_uv`):** Flat PC distribution (`358` samples 8-bit / `458` 10-bit; top single PC only `7` / `13` samples), confirming no single hotspot regression to rewrite.
+- **Remaining 8-bit AVX2 Top-120 Functions & Missed Dispatch Gaps:**
+  - `svt_dav1d_inv_txfm_add_avx2` (`184` samples) allocated an `8 KB` `dqcoeff_16` frame and dynamic 32B realignment before DC-only / `TX_16X16 DCT_DCT` AVX-512 fast paths, with un-unrolled row copies.
+  - `svt_av1_dr_prediction_z2_avx2` (`100` samples) handled `bw < 16 && (upsample_above || upsample_left)` from `svt_av1_dr_prediction_z2_avx512`.
+  - `svt_aom_variance16x32` (`101` samples) and `svt_aom_variance16x64` were omitted from `variance_avx512.c` and `aom_dsp_rtcd.{c,h}` despite `variance16_avx512` already existing.
+  - `svt_aom_downsample_2d` (`98` samples 8-bit, ~`78` 10-bit) lacked an AVX-512 `decim_step == 2` path.
+  - `svt_av1_fwd_txfm2d_{16x32,32x16}_avx512` dispatched 8-bit `DCT_DCT` to AVX2 (`fdct32_x16_avx2`, `102` samples).
+- **Quantize (`svt_aom_quantize_b_avx512`):** `log_scale > 0` (`32x32` / `64x64`) fell into 16-wide `int32` `quantize_b_16_epi32`. Branchless `quantize_b_16_epi32` was tested and immediately reverted after `SIGPROF` (`583` to `850` 8-bit, `504` to `749` 10-bit) because most tail chunks at CRF 34 are zero.
+
+### Changes
+1. **`Source/Lib/Codec/rd_cost.h` & `Source/Lib/Codec/rd_cost.c`:** Inlined `svt_av1_mv_bit_cost` as `static INLINE` with a single cold unsigned range check, indexing `mvjcost`/`mvcost` directly; removed the out-of-line definition from `rd_cost.c`.
+2. **`Source/Lib/ASM_AVX512/intra_pred_avx512.c`:** Added 8-bit `dr_prediction_z2_small_up_avx512()` and dispatched `bw < 16 && (upsample_above || upsample_left)` (with `upsample_left && bh > 32` fallback to AVX2).
+3. **`Source/Lib/ASM_AVX2/av1_inv_txfm_avx2.c`:** Outlined `dav1d_inv_txfm_add_body_avx2()` (`noinline`) so DC-only and `TX_16X16 DCT_DCT` AVX-512 fast paths skip the `8 KB` stack frame and dynamic realignment; 4x/2x-unrolled the `dst_r -> dst_w` row-copy loops.
+4. **`Source/Lib/ASM_AVX512/variance_avx512.c`, `Source/Lib/Codec/aom_dsp_rtcd.{c,h}`:** Enabled `svt_aom_variance16x32_avx512` and `svt_aom_variance16x64_avx512`, and added `svt_aom_downsample_2d_avx512()` (`decim_step == 2`, 64-byte input / 32-byte `vpmovwb` output, masked tail; AVX2 fallback for other steps).
+5. **`Source/Lib/ASM_AVX512/lowbd_fwd_txfm2d_avx512.c`, `Source/Lib/ASM_AVX512/highbd_fwd_txfm_AVX512.c`, `Source/Lib/Codec/aom_dsp_rtcd.h`:** Added native AVX-512 `fdct16_x32_avx512`, `round_shift_sqrt2_x32`, `svt_lbd_fwd_txfm2d_16x32_dct_avx512`, and `svt_lbd_fwd_txfm2d_32x16_dct_avx512`, replacing AVX2 calls for 8-bit `DCT_DCT`.
+6. **`Source/Lib/ASM_AVX512/av1_quantize_avx512.c`:** Added `quantize_b_32_packed_ls()` for `log_scale > 0 && n_coeffs >= 32` using full unsigned 16x16 to 32 product (`mullo_epi16` + `mulhi_epu16`) shifted right by `log_scale` (no `int16` overflow), with `EB_UNLIKELY(keep)` so zero chunks execute a tight straight-line 13-instruction store loop (`0x613f20..0x613f6f`).
+7. **`Source/Lib/Codec/product_coding_loop.c`:** Cached `uint8_t cand_cls[MODE_DECISION_CANDIDATE_MAX_COUNT]` during `md_encode_block`'s Pass 1 counting sort and added a `fast_candidate_total_count == 1` fast path.
+8. **`Source/API/EbSvtAv1Enc.h`:** Bumped `SVT_AV1_HYBRID_VERSION` to `"h_v3.1"`.
+
+### `SIGPROF` Summary (`H_10s.y4m`, Preset 5, CRF 34, 4 hybrid flags ON)
+- `svt_av1_mv_bit_cost`: `172` to `0` (10-bit), `150` to `0` (8-bit).
+- `svt_av1_dr_prediction_z2` (8-bit): `z2_avx2` `100` to `0`; combined `z2_avx2` + `z2_avx512` `278` to `217` (`78.06%`, `21.94%` fewer samples).
+- `svt_dav1d_inv_txfm_add_avx2` (8-bit): `184` to `37` entry + `98` body = `135` (`73.37%`, `26.63%` fewer samples).
+- `svt_aom_variance16x32`: `101` (AVX2) to `71` (AVX-512, 8-bit, `70.30%`); `55` (10-bit).
+- `svt_aom_downsample_2d`: `98` (AVX2) to `71` (AVX-512, 8-bit, `72.45%`); `85` (10-bit).
+- `fdct32_x16_avx2` (8-bit): `102` to `0` (inlined into `16x32` `40` + `32x16` `69`).
+- `svt_aom_quantize_b_avx512`: `583` to `554` (8-bit, `95.03%`); `504` to `489` (10-bit, `97.02%`).
+- `md_encode_block`: `969` to `890` (10-bit, `91.85%`); `831` to `857` (8-bit).
+- Only `dav1d_inv_txfm_add_body_avx2` (`98`) and `svt_ext_sad_calculation_8x8_16x16_avx2_intrin` (`101`) remain non-AVX-512 in the 8-bit Top 120.
+
+### Bit-Exact SHA-256 Verification (`H_10s.y4m`, Preset 5, 4 hybrid flags ON)
+- **10/10 PASS** across CRFs `10, 24, 32, 34, 36` on both 8-bit and 10-bit (full-clip CRF 34 hashes: 8-bit `be178d39abd6ba73...`, 10-bit `fd47462b023a6b38...`; CRF 10: 8-bit `361bb333...`, 10-bit `614b5c3b...`).
+
+### 15W Interleaved Benchmarks (`H_10s.y4m`, Preset 5, CRF 34, `WARMUP=1, RUNS=6`)
+- **Baseline (`OriginalBin_LTO_on_PGO_off`) vs `HybridBin` (`h_v3.1`):**
+  - **8-bit (`2351` to `2336 MHz`, `71.2` to `71.3°C`, 1 base + 1 hyb outlier rerun, Bit-exact: YES):**
+    - **Wall:** `8.8800` to `7.9550s` (**89.58%** of baseline, **11.63% faster**)
+    - **FPS:** `28.562` to `31.937` (**111.82%** of baseline, **11.82% faster**)
+    - **User CPU:** `56.57` to `49.72s` (**87.89%** of baseline, **13.78% faster**, **`6.85s` saved**)
+  - **10-bit (`2352` to `2310 MHz`, `72.2` to `72.0°C`, Bit-exact: YES):**
+    - **Wall:** `11.5400` to `10.1400s` (**87.87%** of baseline, **13.81% faster**)
+    - **FPS:** `21.975` to `25.025` (**113.88%** of baseline, **13.88% faster**, new 10-bit FPS ratio record)
+    - **User CPU:** `71.71` to `62.62s` (**87.32%** of baseline, **14.52% faster**, **`9.09s` saved**)
+- **`h_v3.0` (`6a9ef0f:HybridBin`, PGO=OFF) vs `h_v3.1` (`HybridBin`, PGO=OFF, 4 hybrid flags on both):**
+  - **8-bit:** wall `7.9150` to `7.8600s` (**99.31%**, **0.70% faster**), user CPU `49.72` to `49.62s` (**99.80%**, **0.20% faster**, 6/6 rounds lower user CPU).
+  - **10-bit:** wall `10.0100` to `10.0100s` (**100.00%**), user CPU `62.53` to `62.52s` (**99.98%**, **0.02% faster**, 4/6 rounds lower user CPU).
+
+*(Note: `dist/` tarballs were not rebuilt in this commit; still at `h_v3.0`.)*
+
 
 
 

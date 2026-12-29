@@ -869,6 +869,8 @@ AOM_VAR_LOOP_AVX512(128, 128, 14, 16); // 128x16 * (128/16)
     }
 
 AOM_VAR_NO_LOOP_AVX512(16, 16, 8, 512);
+AOM_VAR_NO_LOOP_AVX512(16, 32, 9, 512);
+AOM_VAR_NO_LOOP_AVX512(16, 64, 10, 1024);
 AOM_VAR_NO_LOOP_AVX512(32, 8, 8, 512);
 AOM_VAR_NO_LOOP_AVX512(32, 16, 9, 512);
 AOM_VAR_NO_LOOP_AVX512(32, 32, 10, 1024);
@@ -876,6 +878,56 @@ AOM_VAR_NO_LOOP_AVX512(32, 64, 11, 2048);
 
 AOM_VAR_NO_LOOP_AVX512(64, 16, 10, 1024);
 AOM_VAR_NO_LOOP_AVX512(64, 32, 11, 2048);
+
+extern void svt_aom_downsample_2d_avx2(uint8_t* input_samples, uint32_t input_stride, uint32_t input_area_width,
+                                       uint32_t input_area_height, uint8_t* decim_samples, uint32_t decim_stride,
+                                       uint32_t decim_step);
+
+void svt_aom_downsample_2d_avx512(uint8_t* input_samples, uint32_t input_stride, uint32_t input_area_width,
+                                  uint32_t input_area_height, uint8_t* decim_samples, uint32_t decim_stride,
+                                  uint32_t decim_step) {
+    if (decim_step != 2) {
+        svt_aom_downsample_2d_avx2(
+            input_samples, input_stride, input_area_width, input_area_height, decim_samples, decim_stride, decim_step);
+        return;
+    }
+
+    const __m512i ones    = _mm512_set1_epi8(1);
+    const __m512i round_2 = _mm512_set1_epi16(2);
+    const uint32_t stride2 = input_stride << 1;
+    const uint32_t w64     = input_area_width & ~63u;
+    const uint32_t rem     = input_area_width - w64;
+    const __mmask64 in_mask  = rem ? (((uint64_t)1 << rem) - 1) : 0;
+    const uint32_t  out_rem  = rem >> 1;
+    const __mmask32 out_mask = out_rem ? (((uint32_t)1 << out_rem) - 1) : 0;
+    uint8_t* in_ptr          = input_samples + input_stride;
+    uint8_t* out_ptr         = decim_samples;
+
+    for (uint32_t vert_idx = 1; vert_idx < input_area_height; vert_idx += 2) {
+        const uint8_t* prev_in_line = in_ptr - input_stride;
+        uint32_t       dx           = 0;
+        for (uint32_t hx = 0; hx < w64; hx += 64, dx += 32) {
+            const __m512i p = _mm512_loadu_si512((const __m512i*)(prev_in_line + hx));
+            const __m512i c = _mm512_loadu_si512((const __m512i*)(in_ptr + hx));
+            const __m512i s = _mm512_srli_epi16(
+                _mm512_add_epi16(_mm512_add_epi16(_mm512_maddubs_epi16(p, ones), _mm512_maddubs_epi16(c, ones)),
+                                 round_2),
+                2);
+            _mm256_storeu_si256((__m256i*)(out_ptr + dx), _mm512_cvtepi16_epi8(s));
+        }
+        if (out_rem) {
+            const __m512i p = _mm512_maskz_loadu_epi8(in_mask, prev_in_line + w64);
+            const __m512i c = _mm512_maskz_loadu_epi8(in_mask, in_ptr + w64);
+            const __m512i s = _mm512_srli_epi16(
+                _mm512_add_epi16(_mm512_add_epi16(_mm512_maddubs_epi16(p, ones), _mm512_maddubs_epi16(c, ones)),
+                                 round_2),
+                2);
+            _mm256_mask_storeu_epi8(out_ptr + dx, out_mask, _mm512_cvtepi16_epi8(s));
+        }
+        in_ptr += stride2;
+        out_ptr += decim_stride;
+    }
+}
 
 // 64 bytes = 64 / w rows of a w-wide block
 static INLINE __m512i load_rows_64b(const uint8_t* p, const int stride, const int w) {

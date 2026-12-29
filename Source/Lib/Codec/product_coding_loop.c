@@ -9803,17 +9803,26 @@ static void md_encode_block(PictureControlSet* pcs, ModeDecisionContext* ctx, co
     // Fast candidate indices grouped by class (stable), so each class pass of md_stage_0 visits only its own
     uint16_t cand_order[MODE_DECISION_CANDIDATE_MAX_COUNT];
     uint32_t class_start[CAND_CLASS_TOTAL + 1] = {0};
-    for (uint32_t i = 0; i < fast_candidate_total_count; i++) {
-        class_start[ctx->fast_cand_array[i].cand_class + 1]++;
-    }
-    for (int c = 0; c < CAND_CLASS_TOTAL; c++) {
-        class_start[c + 1] += class_start[c];
-    }
-    {
+    if (fast_candidate_total_count == 1) {
+        const uint32_t cls = ctx->fast_cand_array[0].cand_class;
+        for (uint32_t c = cls + 1; c <= CAND_CLASS_TOTAL; c++) {
+            class_start[c] = 1;
+        }
+        cand_order[0] = 0;
+    } else if (fast_candidate_total_count > 1) {
+        uint8_t cand_cls[MODE_DECISION_CANDIDATE_MAX_COUNT];
+        for (uint32_t i = 0; i < fast_candidate_total_count; i++) {
+            const uint8_t cls = (uint8_t)ctx->fast_cand_array[i].cand_class;
+            cand_cls[i]       = cls;
+            class_start[cls + 1]++;
+        }
+        for (int c = 0; c < CAND_CLASS_TOTAL; c++) {
+            class_start[c + 1] += class_start[c];
+        }
         uint32_t fill[CAND_CLASS_TOTAL];
         memcpy(fill, class_start, sizeof(fill));
         for (uint32_t i = 0; i < fast_candidate_total_count; i++) {
-            cand_order[fill[ctx->fast_cand_array[i].cand_class]++] = (uint16_t)i;
+            cand_order[fill[cand_cls[i]]++] = (uint16_t)i;
         }
     }
     uint64_t best_md_stage_cost = (uint64_t)~0;

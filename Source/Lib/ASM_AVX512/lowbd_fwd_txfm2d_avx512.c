@@ -278,6 +278,123 @@ void svt_lbd_fwd_txfm2d_32x32_dct_avx512(int16_t* input, int32_t* output, uint32
     }
 }
 
+static INLINE __m512i round_shift_sqrt2_x32(const __m512i a) {
+    const __m512i zero = _mm512_setzero_si512();
+    const __m512i w    = _mm512_set1_epi32(5793);
+    const __m512i rnd  = _mm512_set1_epi32(1 << 11);
+    const __m512i lo   = _mm512_madd_epi16(_mm512_unpacklo_epi16(a, zero), w);
+    const __m512i hi   = _mm512_madd_epi16(_mm512_unpackhi_epi16(a, zero), w);
+    return _mm512_packs_epi32(_mm512_srai_epi32(_mm512_add_epi32(lo, rnd), 12),
+                              _mm512_srai_epi32(_mm512_add_epi32(hi, rnd), 12));
+}
+
+static INLINE void fdct16_x32_avx512(const __m512i* input, __m512i* output, int cos_bit) {
+    const int16_t* cospi = fwd_cospi_q13_avx512(cos_bit);
+    const __m512i  w32   = _mm512_set1_epi16((int16_t)(cospi[0] * 4));
+    const int16_t *c32 = cospi + 4 * 0, *c16 = cospi + 4 * 1;
+    const int16_t *c8 = cospi + 4 * 2, *c24 = cospi + 4 * 3;
+    const int16_t *c4 = cospi + 4 * 4, *c12 = cospi + 4 * 5;
+    const int16_t *c20 = cospi + 4 * 6, *c28 = cospi + 4 * 7;
+    __m512i        x1[16], x2[16], x3[16], x4[16], x5[16];
+    for (int i = 0; i < 8; i++) {
+        x1[i]     = _mm512_adds_epi16(input[i], input[15 - i]);
+        x1[8 + i] = _mm512_subs_epi16(input[7 - i], input[8 + i]);
+    }
+    for (int i = 0; i < 4; i++) {
+        x2[i]     = _mm512_adds_epi16(x1[i], x1[7 - i]);
+        x2[4 + i] = _mm512_subs_epi16(x1[3 - i], x1[4 + i]);
+    }
+    btf_cospi32_0112_x32(w32, x1[13], x1[10], &x2[13], &x2[10]);
+    btf_cospi32_0112_x32(w32, x1[12], x1[11], &x2[12], &x2[11]);
+    x3[0] = _mm512_adds_epi16(x2[0], x2[3]);
+    x3[1] = _mm512_adds_epi16(x2[1], x2[2]);
+    x3[2] = _mm512_subs_epi16(x2[1], x2[2]);
+    x3[3] = _mm512_subs_epi16(x2[0], x2[3]);
+    btf_cospi32_0112_x32(w32, x2[6], x2[5], &x3[6], &x3[5]);
+    for (int i = 0; i < 2; i++) {
+        x3[8 + i]  = _mm512_adds_epi16(x1[8 + i], x2[11 - i]);
+        x3[10 + i] = _mm512_subs_epi16(x1[9 - i], x2[10 + i]);
+        x3[12 + i] = _mm512_subs_epi16(x1[15 - i], x2[12 + i]);
+        x3[14 + i] = _mm512_adds_epi16(x1[14 + i], x2[13 - i]);
+    }
+    butterfly_x32(x3[0], x3[1], wpair_512(c32, 0, 1), wpair_512(c32, 1, 2), &output[0], &output[8]);
+    butterfly_x32(x3[3], x3[2], wpair_512(c16, 0, 1), wpair_512(c16, 1, 2), &output[4], &output[12]);
+    x4[4] = _mm512_adds_epi16(x2[4], x3[5]);
+    x4[5] = _mm512_subs_epi16(x2[4], x3[5]);
+    x4[6] = _mm512_subs_epi16(x2[7], x3[6]);
+    x4[7] = _mm512_adds_epi16(x2[7], x3[6]);
+    butterfly_x32(x3[14], x3[9], wpair_512(c16, 0, 1), wpair_512(c16, 1, 2), &x4[14], &x4[9]);
+    butterfly_x32(x3[13], x3[10], wpair_512(c16, 1, 2), wpair_512(c16, 2, 3), &x4[13], &x4[10]);
+    butterfly_x32(x4[7], x4[4], wpair_512(c8, 0, 1), wpair_512(c8, 1, 2), &output[2], &output[14]);
+    butterfly_x32(x4[6], x4[5], wpair_512(c24, 1, 0), wpair_512(c24, 0, 3), &output[10], &output[6]);
+    x5[8]  = _mm512_adds_epi16(x3[8], x4[9]);
+    x5[9]  = _mm512_subs_epi16(x3[8], x4[9]);
+    x5[10] = _mm512_subs_epi16(x3[11], x4[10]);
+    x5[11] = _mm512_adds_epi16(x3[11], x4[10]);
+    x5[12] = _mm512_adds_epi16(x3[12], x4[13]);
+    x5[13] = _mm512_subs_epi16(x3[12], x4[13]);
+    x5[14] = _mm512_subs_epi16(x3[15], x4[14]);
+    x5[15] = _mm512_adds_epi16(x3[15], x4[14]);
+    butterfly_x32(x5[15], x5[8], wpair_512(c4, 0, 1), wpair_512(c4, 1, 2), &output[1], &output[15]);
+    butterfly_x32(x5[14], x5[9], wpair_512(c28, 1, 0), wpair_512(c28, 0, 3), &output[9], &output[7]);
+    butterfly_x32(x5[13], x5[10], wpair_512(c20, 0, 1), wpair_512(c20, 1, 2), &output[5], &output[11]);
+    butterfly_x32(x5[12], x5[11], wpair_512(c12, 1, 0), wpair_512(c12, 0, 3), &output[13], &output[3]);
+}
+
+void svt_lbd_fwd_txfm2d_16x32_dct_avx512(int16_t* input, int32_t* output, uint32_t stride) {
+    __m512i       buf[32], cb[32];
+    const __m512i zero = _mm512_setzero_si512();
+    const __m512i rnd  = _mm512_set1_epi16(8);
+    for (int r = 0; r < 32; r++) {
+        buf[r] = _mm512_castsi256_si512(
+            _mm256_slli_epi16(_mm256_loadu_si256((const __m256i*)(input + r * stride)), 2));
+    }
+    fdct32_x32_avx512(buf, cb, 12);
+    for (int k = 0; k < 32; k++) {
+        cb[k] = _mm512_srai_epi16(_mm512_add_epi16(cb[k], rnd), 4);
+    }
+    transpose_32x32_epi16_avx512(cb, buf);
+    fdct16_x32_avx512(buf, cb, 13);
+    for (int k = 0; k < 16; k++) {
+        cb[k] = round_shift_sqrt2_x32(cb[k]);
+    }
+    for (int k = 16; k < 32; k++) {
+        cb[k] = zero;
+    }
+    transpose_32x32_epi16_avx512(cb, buf);
+    for (int r = 0; r < 32; r++) {
+        _mm512_storeu_si512((void*)(output + r * 16), _mm512_cvtepi16_epi32(_mm512_castsi512_si256(buf[r])));
+    }
+}
+
+void svt_lbd_fwd_txfm2d_32x16_dct_avx512(int16_t* input, int32_t* output, uint32_t stride) {
+    __m512i       buf[32], cb[32];
+    const __m512i zero = _mm512_setzero_si512();
+    const __m512i rnd  = _mm512_set1_epi16(8);
+    for (int r = 0; r < 16; r++) {
+        buf[r] = _mm512_slli_epi16(_mm512_loadu_si512((const void*)(input + r * stride)), 2);
+    }
+    fdct16_x32_avx512(buf, cb, 13);
+    for (int k = 0; k < 16; k++) {
+        cb[k] = _mm512_srai_epi16(_mm512_add_epi16(cb[k], rnd), 4);
+    }
+    for (int k = 16; k < 32; k++) {
+        cb[k] = zero;
+    }
+    transpose_32x32_epi16_avx512(cb, buf);
+    fdct32_x32_avx512(buf, cb, 13);
+    for (int k = 0; k < 32; k++) {
+        cb[k] = round_shift_sqrt2_x32(cb[k]);
+    }
+    transpose_32x32_epi16_avx512(cb, buf);
+    for (int r = 0; r < 16; r++) {
+        const __m256i lo = _mm512_castsi512_si256(buf[r]);
+        const __m256i hi = _mm512_extracti64x4_epi64(buf[r], 1);
+        _mm512_storeu_si512((void*)(output + r * 32 + 0), _mm512_cvtepi16_epi32(lo));
+        _mm512_storeu_si512((void*)(output + r * 32 + 16), _mm512_cvtepi16_epi32(hi));
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 64x64 int16 forward DCT (native AVX512BW), port of av1_fdct64_new_avx512.
 //

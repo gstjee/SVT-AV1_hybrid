@@ -68,8 +68,22 @@ static INLINE MvJointType svt_av1_get_mv_joint(const Mv mv) {
     }
 }
 
-int32_t svt_av1_mv_bit_cost(const Mv mv, const Mv ref, const int32_t* mvjcost, const int32_t* const mvcost[2],
-                            int32_t weight);
+static INLINE int32_t svt_av1_mv_bit_cost(const Mv mv, const Mv ref, const int32_t* mvjcost,
+                                          const int32_t* const mvcost[2], int32_t weight) {
+    // Restrict the MV diff to [MV_LOW, MV_UPP] once with a cold unsigned range check
+    // and index the cost tables directly (avoiding svt_mv_cost's redundant second clamp).
+    int x = mv.x - ref.x;
+    int y = mv.y - ref.y;
+    if (__builtin_expect((unsigned)(x - MV_LOW) > (unsigned)(MV_UPP - MV_LOW), 0)) {
+        x = x < MV_LOW ? MV_LOW : MV_UPP;
+    }
+    if (__builtin_expect((unsigned)(y - MV_LOW) > (unsigned)(MV_UPP - MV_LOW), 0)) {
+        y = y < MV_LOW ? MV_LOW : MV_UPP;
+    }
+    const Mv      temp_diff = {{(int16_t)x, (int16_t)y}};
+    const int32_t cost      = mvjcost[svt_av1_get_mv_joint(temp_diff)] + mvcost[0][temp_diff.y] + mvcost[1][temp_diff.x];
+    return ROUND_POWER_OF_TWO(cost * weight, 7);
+}
 int32_t svt_av1_mv_bit_cost_light(const Mv mv, const Mv ref);
 int32_t svt_aom_get_switchable_rate(BlockModeInfo* block_mi, const FrameHeader* const frm_hdr, ModeDecisionContext* ctx,
                                     const bool enable_dual_filter);
